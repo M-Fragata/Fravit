@@ -27,6 +27,29 @@ import {
   getConnectedWallAdjustments,
   snapMovementVector,
 } from '../../cad-core/geometry/wallConnections';
+import {
+  computeCursorProximityDimensions,
+  computeDrawingWallParallelDimensions,
+  computeSelectedWallTempDimensions,
+  computeApertureTempDimensions,
+  cycleWitnessFace,
+  cycleApertureFace,
+  witnessFaceLabel,
+  type TemporaryDimensionItem,
+  type WitnessFaceOverride,
+} from '../../cad-core/geometry/temporaryDimensions';
+
+interface TempDimHitBox {
+  dim: TemporaryDimensionItem;
+  type: 'value' | 'permanent' | 'ref_grip' | 'target_grip';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
+  tooltip?: string;
+}
 
 function distToSegment(p: Point2D, v: Point2D, w: Point2D): number {
   const l2 = (w.x - v.x) ** 2 + (w.y - v.y) ** 2;
@@ -158,6 +181,99 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const startPanMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isSpacePressedRef = useRef<boolean>(false);
   const isAltPressedRef = useRef<boolean>(false);
+
+  // Estados e Refs das Cotas Temporárias Interativas (estilo Autodesk Revit)
+  const [witnessOverrides, setWitnessOverrides] = useState<Record<string, WitnessFaceOverride>>({});
+  const witnessOverridesRef = useRef<Record<string, WitnessFaceOverride>>({});
+  const [editingTempDim, setEditingTempDim] = useState<{
+    dim: TemporaryDimensionItem;
+    screenPos: Point2D;
+    value: string;
+  } | null>(null);
+  const tempDimHitBoxesRef = useRef<TempDimHitBox[]>([]);
+  const hoveredTempControlRef = useRef<TempDimHitBox | null>(null);
+  const [isHoveringTempControl, setIsHoveringTempControl] = useState<boolean>(false);
+
+  const applyTempDimensionEdit = (dim: TemporaryDimensionItem, rawText: string) => {
+    const parsed = parseFloat(rawText.replace(',', '.').trim());
+    if (isNaN(parsed) || parsed < 0) return;
+
+    const deltaVal = parsed - dim.value;
+    if (Math.abs(deltaVal) < 0.0005) return;
+
+    if (
+      (dim.kind === 'wall_parallel' || dim.kind === 'wall_end_gap') &&
+      dim.targetElementId &&
+      dim.moveUnitDir
+    ) {
+      bimStore.moveElements(
+        [dim.targetElementId],
+        {
+          x: dim.moveUnitDir.x * deltaVal,
+          y: dim.moveUnitDir.y * deltaVal,
+        },
+        false
+      );
+    } else if (dim.kind === 'wall_length' && dim.targetElementId) {
+      const targetLen = Math.max(0.2, parsed);
+      const wall = elements.walls.find((w) => w.id === dim.targetElementId);
+      if (!wall) return;
+      const dx = wall.end.x - wall.start.x;
+      const dy = wall.end.y - wall.start.y;
+      const curLen = Math.hypot(dx, dy);
+      if (curLen < 0.01) return;
+      const newEnd: Point2D = {
+        x: wall.start.x + (dx / curLen) * targetLen,
+        y: wall.start.y + (dy / curLen) * targetLen,
+      };
+      bimStore.updateWallEndpoint(wall.id, 'end', newEnd);
+    } else if (
+      dim.kind === 'aperture_offset' &&
+      dim.targetElementId &&
+      (dim.targetElementType === 'door' || dim.targetElementType === 'window') &&
+      dim.moveUnitDir
+    ) {
+      const aperture =
+        dim.targetElementType === 'door'
+          ? elements.doors.find((d) => d.id === dim.targetElementId)
+          : elements.windows.find((w) => w.id === dim.targetElementId);
+      if (!aperture) return;
+      const host = elements.walls.find((w) => w.id === aperture.wallId);
+      if (!host) return;
+
+      const curCenterX = host.start.x + (host.end.x - host.start.x) * aperture.offsetRatio;
+      const curCenterY = host.start.y + (host.end.y - host.start.y) * aperture.offsetRatio;
+      const targetCenter: Point2D = {
+        x: curCenterX + dim.moveUnitDir.x * deltaVal,
+        y: curCenterY + dim.moveUnitDir.y * deltaVal,
+      };
+      bimStore.slideDoorOrWindow(dim.targetElementId, dim.targetElementType, targetCenter);
+    }
+  };
+
+  const makeTempDimensionPermanent = (dim: TemporaryDimensionItem) => {
+    const p1 = dim.permanentStart || dim.refOrigin;
+    const p2 = dim.permanentEnd || dim.targetOrigin;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.02) return;
+
+    const nx = -dy / len;
+    const ny = dx / len;
+    const projOffset = (dim.dimP1.x - p1.x) * nx + (dim.dimP1.y - p1.y) * ny;
+
+    const newDim: DimensionElement = {
+      id: `dim-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      type: 'dimension',
+      start: { ...p1 },
+      end: { ...p2 },
+      offset: Math.abs(projOffset) < 0.005 ? 0 : projOffset,
+      levelId: activeLevelId,
+      view: 'plan',
+    };
+    bimStore.addDimension(newDim);
+  };
 
   // 1. Manter dimensões do Canvas sincronizadas com o container
   useEffect(() => {
@@ -464,7 +580,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const nx = -uy;
           const ny = ux;
 
-          const offset = dim.offset || 0.4;
+          const offset = dim.offset ?? 0.4;
 
           // Ponto deslocado da cota
           const c1World = { x: dim.start.x + nx * offset, y: dim.start.y + ny * offset };
@@ -910,41 +1026,30 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.stroke();
           ctx.restore();
 
-          // Cotas Temporárias do Revit: distâncias laterais até as extremidades da parede
-          const distToStart = Math.max(0, host.ratio * len - halfW);
-          const distToEnd = Math.max(0, len - (host.ratio * len + halfW));
-
-          const drawTempDimension = (
-            pFrom: Point2D,
-            pTo: Point2D,
-            distVal: number,
-            offsetPx: number
-          ) => {
-            if (distVal < 0.05) return;
-            const sf = worldToScreen(pFrom.x, pFrom.y);
-            const st = worldToScreen(pTo.x, pTo.y);
-
-            const vx = -(st.y - sf.y);
-            const vy = st.x - sf.x;
-            const vlen = Math.hypot(vx, vy);
-            if (vlen < 0.01) return;
-            const nx = (vx / vlen) * offsetPx;
-            const ny = (vy / vlen) * offsetPx;
-
-            const dStart = { x: sf.x + nx, y: sf.y + ny };
-            const dEnd = { x: st.x + nx, y: st.y + ny };
-
-            drawRevitDimension(ctx, sf, st, dStart, dEnd, distVal, {
+          // Cotas Temporárias do Revit: distâncias laterais até as extremidades/paredes adjacentes (com desconto da face interna)
+          const doorHoverTempDims = computeApertureTempDimensions(
+            {
+              id: '__hover_door__',
+              type: 'door',
+              wallId: host.wall.id,
+              offsetRatio: host.ratio,
+              width: defaults.door.width,
+            },
+            elements.walls,
+            {},
+            false,
+            zoom
+          );
+          for (const td of doorHoverTempDims) {
+            const s1 = worldToScreen(td.refOrigin.x, td.refOrigin.y);
+            const s2 = worldToScreen(td.targetOrigin.x, td.targetOrigin.y);
+            const sc1 = worldToScreen(td.dimP1.x, td.dimP1.y);
+            const sc2 = worldToScreen(td.dimP2.x, td.dimP2.y);
+            drawRevitDimension(ctx, s1, s2, sc1, sc2, td.value, {
               color: '#38bdf8',
               textColor: '#38bdf8',
             });
-          };
-
-          // Desenha as duas cotas temporárias da porta até as extremidades da parede
-          const doorStartPoint = { x: cx - ux * halfW, y: cy - uy * halfW };
-          const doorEndPoint = { x: cx + ux * halfW, y: cy + uy * halfW };
-          drawTempDimension(host.wall.start, doorStartPoint, distToStart, 26);
-          drawTempDimension(doorEndPoint, host.wall.end, distToEnd, 26);
+          }
 
           // Dica Flutuante
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
@@ -987,82 +1092,30 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineWidth = 4;
           ctx.stroke();
 
-          // Cotas Temporárias do Revit para Janela
-          const distToStart = Math.max(0, host.ratio * len - halfW);
-          const distToEnd = Math.max(0, len - (host.ratio * len + halfW));
-
-          const drawTempDimension = (
-            pFrom: Point2D,
-            pTo: Point2D,
-            distVal: number,
-            offsetPx: number
-          ) => {
-            if (distVal < 0.05) return;
-            const sf = worldToScreen(pFrom.x, pFrom.y);
-            const st = worldToScreen(pTo.x, pTo.y);
-
-            const vx = -(st.y - sf.y);
-            const vy = st.x - sf.x;
-            const vlen = Math.sqrt(vx * vx + vy * vy);
-            if (vlen < 0.01) return;
-            const nx = (vx / vlen) * offsetPx;
-            const ny = (vy / vlen) * offsetPx;
-
-            const dStart = { x: sf.x + nx, y: sf.y + ny };
-            const dEnd = { x: st.x + nx, y: st.y + ny };
-
-            ctx.save();
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1.2;
-
-            // Linhas de chamada
-            ctx.beginPath();
-            ctx.moveTo(sf.x, sf.y);
-            ctx.lineTo(dStart.x, dStart.y);
-            ctx.moveTo(st.x, st.y);
-            ctx.lineTo(dEnd.x, dEnd.y);
-            ctx.stroke();
-
-            // Linha da cota
-            ctx.beginPath();
-            ctx.moveTo(dStart.x, dStart.y);
-            ctx.lineTo(dEnd.x, dEnd.y);
-            ctx.stroke();
-
-            // Ticks a 45°
-            const tk = 4;
-            ctx.beginPath();
-            ctx.moveTo(dStart.x - tk, dStart.y + tk);
-            ctx.lineTo(dStart.x + tk, dStart.y - tk);
-            ctx.moveTo(dEnd.x - tk, dEnd.y + tk);
-            ctx.lineTo(dEnd.x + tk, dEnd.y - tk);
-            ctx.stroke();
-
-            const midDimX = (dStart.x + dEnd.x) / 2;
-            const midDimY = (dStart.y + dEnd.y) / 2;
-            const label = `${distVal.toFixed(2)} m`;
-            ctx.font = '700 11px "JetBrains Mono", monospace';
-            const lw = ctx.measureText(label).width;
-
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.roundRect(midDimX - lw / 2 - 6, midDimY - 10, lw + 12, 20, 4);
-            ctx.fill();
-            ctx.stroke();
-
-            ctx.fillStyle = '#38bdf8';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(label, midDimX, midDimY);
-            ctx.restore();
-          };
-
-          const winStartPoint = { x: cx - ux * halfW, y: cy - uy * halfW };
-          const winEndPoint = { x: cx + ux * halfW, y: cy + uy * halfW };
-          drawTempDimension(host.wall.start, winStartPoint, distToStart, 26);
-          drawTempDimension(winEndPoint, host.wall.end, distToEnd, 26);
+          // Cotas Temporárias do Revit para Janela (com desconto de face interna nas quinas)
+          const winHoverTempDims = computeApertureTempDimensions(
+            {
+              id: '__hover_window__',
+              type: 'window',
+              wallId: host.wall.id,
+              offsetRatio: host.ratio,
+              width: defaults.window.width,
+            },
+            elements.walls,
+            {},
+            false,
+            zoom
+          );
+          for (const td of winHoverTempDims) {
+            const s1 = worldToScreen(td.refOrigin.x, td.refOrigin.y);
+            const s2 = worldToScreen(td.targetOrigin.x, td.targetOrigin.y);
+            const sc1 = worldToScreen(td.dimP1.x, td.dimP1.y);
+            const sc2 = worldToScreen(td.dimP2.x, td.dimP2.y);
+            drawRevitDimension(ctx, s1, s2, sc1, sc2, td.value, {
+              color: '#38bdf8',
+              textColor: '#38bdf8',
+            });
+          }
 
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
           ctx.strokeStyle = '#38bdf8';
@@ -1499,8 +1552,337 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       }
 
+      // ==========================================
+      // G.2 COTAS TEMPORÁRIAS ESTILO AUTODESK REVIT
+      // (Cursor antes do 1º clique, desenho de parede e elemento selecionado)
+      // ==========================================
+      const nextTempHitBoxes: TempDimHitBox[] = [];
+      let activeTempDims: TemporaryDimensionItem[] = [];
+
+      if (
+        activeTool === 'wall' &&
+        !drawingStart &&
+        currentSnapped &&
+        mouse.x > 0 &&
+        mouse.y > 0 &&
+        !isPanningRef.current
+      ) {
+        activeTempDims = computeCursorProximityDimensions(
+          currentSnapped.point,
+          elements.walls,
+          activeLevelId
+        );
+      } else if (
+        activeTool === 'wall' &&
+        drawingStart &&
+        drawMode === 'line' &&
+        snapped &&
+        !isPanningRef.current
+      ) {
+        activeTempDims = computeDrawingWallParallelDimensions(
+          drawingStart,
+          snapped,
+          defaults.wall.thickness,
+          elements.walls,
+          activeLevelId
+        );
+      } else if (
+        activeTool === 'select' &&
+        selectedElementIds.length === 1 &&
+        !dragActionRef.current &&
+        !marqueeBoxRef.current
+      ) {
+        const selId = selectedElementIds[0];
+        const selWall = elements.walls.find((w) => w.id === selId);
+        if (selWall) {
+          activeTempDims = computeSelectedWallTempDimensions(
+            selWall,
+            elements.walls,
+            witnessOverridesRef.current,
+            zoom
+          );
+        } else {
+          const selDoor = elements.doors.find((d) => d.id === selId);
+          if (selDoor) {
+            activeTempDims = computeApertureTempDimensions(
+              selDoor,
+              elements.walls,
+              witnessOverridesRef.current,
+              true,
+              zoom
+            );
+          } else {
+            const selWin = elements.windows.find((w) => w.id === selId);
+            if (selWin) {
+              activeTempDims = computeApertureTempDimensions(
+                selWin,
+                elements.walls,
+                witnessOverridesRef.current,
+                true,
+                zoom
+              );
+            }
+          }
+        }
+      }
+
+      if (activeTempDims.length > 0) {
+        const hoveredCtrl = hoveredTempControlRef.current;
+
+        for (const td of activeTempDims) {
+          const sRef = worldToScreen(td.refOrigin.x, td.refOrigin.y);
+          const sTarget = worldToScreen(td.targetOrigin.x, td.targetOrigin.y);
+          const sc1 = worldToScreen(td.dimP1.x, td.dimP1.y);
+          const sc2 = worldToScreen(td.dimP2.x, td.dimP2.y);
+          const segPx = Math.hypot(sc2.x - sc1.x, sc2.y - sc1.y);
+          if (segPx < 14) continue;
+
+          ctx.save();
+
+          const dxPx = sc2.x - sc1.x;
+          const dyPx = sc2.y - sc1.y;
+          const uPxX = dxPx / segPx;
+          const uPxY = dyPx / segPx;
+
+          // 1. Linhas de chamada (extensão) finas em azul Revit
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash(td.kind === 'cursor_ray' ? [3, 3] : []);
+
+          const extLen1 = Math.hypot(sc1.x - sRef.x, sc1.y - sRef.y);
+          const extLen2 = Math.hypot(sc2.x - sTarget.x, sc2.y - sTarget.y);
+
+          ctx.beginPath();
+          if (extLen1 > 1) {
+            const ex1 = (sc1.x - sRef.x) / extLen1;
+            const ey1 = (sc1.y - sRef.y) / extLen1;
+            ctx.moveTo(sRef.x, sRef.y);
+            ctx.lineTo(sc1.x + ex1 * 6, sc1.y + ey1 * 6);
+          } else {
+            // Pequena linha de testemunho perpendicular na parede atingida
+            ctx.moveTo(sc1.x - (-uPxY) * 8, sc1.y - uPxX * 8);
+            ctx.lineTo(sc1.x + (-uPxY) * 8, sc1.y + uPxX * 8);
+          }
+          if (extLen2 > 1) {
+            const ex2 = (sc2.x - sTarget.x) / extLen2;
+            const ey2 = (sc2.y - sTarget.y) / extLen2;
+            ctx.moveTo(sTarget.x, sTarget.y);
+            ctx.lineTo(sc2.x + ex2 * 6, sc2.y + ey2 * 6);
+          } else if (td.kind !== 'cursor_ray') {
+            ctx.moveTo(sc2.x - (-uPxY) * 8, sc2.y - uPxX * 8);
+            ctx.lineTo(sc2.x + (-uPxY) * 8, sc2.y + uPxX * 8);
+          }
+          ctx.stroke();
+
+          // 2. Linha principal da cota temporária + ticks a 45°
+          ctx.setLineDash(td.kind === 'cursor_ray' ? [4, 3] : []);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(sc1.x - uPxX * 5, sc1.y - uPxY * 5);
+          ctx.lineTo(sc2.x + uPxX * 5, sc2.y + uPxY * 5);
+          ctx.stroke();
+
+          ctx.setLineDash([]);
+          ctx.lineWidth = 1.8;
+          const tk = 4.5;
+          ctx.beginPath();
+          ctx.moveTo(sc1.x - tk, sc1.y + tk);
+          ctx.lineTo(sc1.x + tk, sc1.y - tk);
+          ctx.moveTo(sc2.x - tk, sc2.y + tk);
+          ctx.lineTo(sc2.x + tk, sc2.y - tk);
+          ctx.stroke();
+
+          // 3. Valor numérico (clicável quando editável)
+          const midX = (sc1.x + sc2.x) / 2;
+          const midY = (sc1.y + sc2.y) / 2;
+          const valText = `${td.value.toFixed(2)} m`;
+
+          ctx.font = td.editable
+            ? '700 11px "JetBrains Mono", monospace'
+            : '600 10.5px "JetBrains Mono", monospace';
+          const textW = ctx.measureText(valText).width;
+          const boxW = textW + 12;
+          const boxH = 19;
+          const boxX = midX - boxW / 2;
+          const boxY = midY - boxH / 2;
+
+          const isValueHovered =
+            hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'value';
+
+          ctx.fillStyle = isValueHovered
+            ? 'rgba(30, 58, 138, 0.96)'
+            : td.editable
+            ? 'rgba(15, 23, 42, 0.94)'
+            : 'rgba(11, 15, 25, 0.85)';
+          ctx.strokeStyle = isValueHovered
+            ? '#ffffff'
+            : td.editable
+            ? '#38bdf8'
+            : 'rgba(56, 189, 248, 0.45)';
+          ctx.lineWidth = isValueHovered ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.roundRect(boxX, boxY, boxW, boxH, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = isValueHovered ? '#ffffff' : '#7dd3fc';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(valText, midX, midY);
+
+          if (td.editable) {
+            nextTempHitBoxes.push({
+              dim: td,
+              type: 'value',
+              x: boxX - 2,
+              y: boxY - 2,
+              w: boxW + 4,
+              h: boxH + 4,
+              cx: midX,
+              cy: midY,
+              tooltip: 'Clique para editar a distância',
+            });
+          }
+
+          // 4. Botão mini "Tornar Permanente" (Make Permanent — estilo Revit)
+          if (td.canMakePermanent) {
+            const permW = 18;
+            const permH = 14;
+            const permCx = midX;
+            const permCy = midY + boxH / 2 + 10;
+            const permX = permCx - permW / 2;
+            const permY = permCy - permH / 2;
+
+            const isPermHovered =
+              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'permanent';
+
+            ctx.fillStyle = isPermHovered ? '#2563eb' : 'rgba(15, 23, 42, 0.92)';
+            ctx.strokeStyle = isPermHovered ? '#ffffff' : 'rgba(56, 189, 248, 0.8)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(permX, permY, permW, permH, 3);
+            ctx.fill();
+            ctx.stroke();
+
+            // Símbolo de cota arquitetônica |---|
+            ctx.strokeStyle = isPermHovered ? '#ffffff' : '#7dd3fc';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(permX + 3.5, permY + 3);
+            ctx.lineTo(permX + 3.5, permY + permH - 3);
+            ctx.moveTo(permX + permW - 3.5, permY + 3);
+            ctx.lineTo(permX + permW - 3.5, permY + permH - 3);
+            ctx.moveTo(permX + 3.5, permCy);
+            ctx.lineTo(permX + permW - 3.5, permCy);
+            ctx.stroke();
+
+            nextTempHitBoxes.push({
+              dim: td,
+              type: 'permanent',
+              x: permX - 2,
+              y: permY - 2,
+              w: permW + 4,
+              h: permH + 4,
+              cx: permCx,
+              cy: permCy,
+              tooltip: 'Tornar cota permanente',
+            });
+          }
+
+          // 5. Bolinhas azuis da linha de chamada (Witness Line Grips) para alternar Face Interna / Eixo / Face Externa
+          if (td.refGripWorld) {
+            const gs = worldToScreen(td.refGripWorld.x, td.refGripWorld.y);
+            const isRefHovered =
+              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'ref_grip';
+
+            ctx.fillStyle = isRefHovered ? '#60a5fa' : '#2563eb';
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(gs.x, gs.y, isRefHovered ? 5.5 : 4.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+
+            nextTempHitBoxes.push({
+              dim: td,
+              type: 'ref_grip',
+              x: gs.x - 8,
+              y: gs.y - 8,
+              w: 16,
+              h: 16,
+              cx: gs.x,
+              cy: gs.y,
+              tooltip: `${witnessFaceLabel(td.refWitnessFace || 'inner')} • Clique p/ alternar`,
+            });
+          }
+
+          if (td.targetGripWorld) {
+            const gs = worldToScreen(td.targetGripWorld.x, td.targetGripWorld.y);
+            const isTargetHovered =
+              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'target_grip';
+
+            ctx.fillStyle = isTargetHovered ? '#60a5fa' : '#2563eb';
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(gs.x, gs.y, isTargetHovered ? 5.5 : 4.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+
+            const targetFaceText =
+              td.kind === 'aperture_offset'
+                ? td.targetWitnessFace === 'center'
+                  ? 'Eixo da Esquadria'
+                  : 'Borda / Vão'
+                : witnessFaceLabel(td.targetWitnessFace || 'inner');
+
+            nextTempHitBoxes.push({
+              dim: td,
+              type: 'target_grip',
+              x: gs.x - 8,
+              y: gs.y - 8,
+              w: 16,
+              h: 16,
+              cx: gs.x,
+              cy: gs.y,
+              tooltip: `${targetFaceText} • Clique p/ alternar`,
+            });
+          }
+
+          ctx.restore();
+        }
+
+        // Tooltip flutuante sobre o controle da cota temporária em hover
+        if (hoveredCtrl?.tooltip) {
+          ctx.save();
+          ctx.font = '600 10px "Inter", sans-serif';
+          const tw = ctx.measureText(hoveredCtrl.tooltip).width;
+          const tx = hoveredCtrl.cx + 12;
+          const ty = hoveredCtrl.cy - 24;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(tx, ty, tw + 12, 18, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#e2e8f0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(hoveredCtrl.tooltip, tx + 6, ty + 9);
+          ctx.restore();
+        }
+      }
+
+      tempDimHitBoxesRef.current = nextTempHitBoxes;
+
       // H. Marcadores de Snap Magnético e Identificação de Faces/Extremidades
-      if (currentSnapped) {
+      // (Oculto no modo Selecionar ocioso para manter a tela limpa como no Revit)
+      if (
+        currentSnapped &&
+        (activeTool !== 'select' || dragActionRef.current?.mode === 'stretch_wall_grip')
+      ) {
         const screenSnap = worldToScreen(currentSnapped.point.x, currentSnapped.point.y);
 
         if (currentSnapped.type === 'wall_ext') {
@@ -1890,6 +2272,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     selectedElementIds,
     marqueeBox,
     dragAction,
+    activeLevelId,
+    drawMode,
+    witnessOverrides,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -1918,6 +2303,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         setDimP2(null);
         setSecP1(null);
         setSecP2(null);
+        setEditingTempDim(null);
         bimStore.clearSelection();
         bimStore.setActiveTool('select');
         return;
@@ -2112,12 +2498,70 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
     // Clique Esquerdo (0) para Ações das Ferramentas BIM
     if (e.button === 0) {
-      if (!currentSnapped) return;
-      const clickPoint = currentSnapped.point;
-      const rawWorld = rawWorldMouseRef.current;
+      if (editingTempDim) {
+        setEditingTempDim(null);
+      }
 
-      // 0. SELEÇÃO / INSPEÇÃO / MODIFICAÇÃO (Select / Revit Marquee / Move / Grip Stretch)
+      const rect = e.currentTarget.getBoundingClientRect();
+      const screenClick = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      const rawWorld = screenToWorld(e.clientX, e.clientY);
+      rawWorldMouseRef.current = rawWorld;
+
+      // 0. SELEÇÃO / INSPEÇÃO / MODIFICAÇÃO (Select / Revit Marquee / Move / Grip Stretch / Cotas Temporárias)
       if (activeTool === 'select') {
+        // 0.1. Primeiro checa clique nos controles interativos das Cotas Temporárias (estilo Revit)
+        const hitBoxes = tempDimHitBoxesRef.current;
+        for (const hb of hitBoxes) {
+          if (
+            screenClick.x >= hb.x &&
+            screenClick.x <= hb.x + hb.w &&
+            screenClick.y >= hb.y &&
+            screenClick.y <= hb.y + hb.h
+          ) {
+            e.preventDefault();
+            if (hb.type === 'ref_grip') {
+              const prevOv = witnessOverridesRef.current[hb.dim.id] || {};
+              const nextFace = cycleWitnessFace(prevOv.refFace || hb.dim.refWitnessFace || 'inner');
+              const updated = {
+                ...witnessOverridesRef.current,
+                [hb.dim.id]: { ...prevOv, refFace: nextFace },
+              };
+              witnessOverridesRef.current = updated;
+              setWitnessOverrides(updated);
+              triggerRender();
+              return;
+            }
+            if (hb.type === 'target_grip') {
+              const prevOv = witnessOverridesRef.current[hb.dim.id] || {};
+              const curFace = prevOv.targetFace || hb.dim.targetWitnessFace || 'inner';
+              const nextFace =
+                hb.dim.kind === 'aperture_offset'
+                  ? cycleApertureFace(curFace)
+                  : cycleWitnessFace(curFace);
+              const updated = {
+                ...witnessOverridesRef.current,
+                [hb.dim.id]: { ...prevOv, targetFace: nextFace },
+              };
+              witnessOverridesRef.current = updated;
+              setWitnessOverrides(updated);
+              triggerRender();
+              return;
+            }
+            if (hb.type === 'permanent') {
+              makeTempDimensionPermanent(hb.dim);
+              return;
+            }
+            if (hb.type === 'value') {
+              setEditingTempDim({
+                dim: hb.dim,
+                screenPos: { x: hb.cx, y: hb.cy },
+                value: hb.dim.value.toFixed(2),
+              });
+              return;
+            }
+          }
+        }
+
         const p = rawWorld;
 
         // A. Checa clique em alças (grips) de parede já selecionada para esticar (Stretch)
@@ -2374,6 +2818,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           return;
         }
       }
+
+      if (!currentSnapped) return;
+      const clickPoint = currentSnapped.point;
 
       // 1. PAREDE (Wall)
       if (activeTool === 'wall') {
@@ -2792,6 +3239,31 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       return;
     }
 
+    // Hover sobre controles interativos de Cotas Temporárias no modo Selecionar
+    if (activeTool === 'select') {
+      let foundHover: TempDimHitBox | null = null;
+      for (const hb of tempDimHitBoxesRef.current) {
+        if (
+          screenPos.x >= hb.x &&
+          screenPos.x <= hb.x + hb.w &&
+          screenPos.y >= hb.y &&
+          screenPos.y <= hb.y + hb.h
+        ) {
+          foundHover = hb;
+          break;
+        }
+      }
+      const prevHover = hoveredTempControlRef.current;
+      hoveredTempControlRef.current = foundHover;
+      if (Boolean(foundHover) !== Boolean(prevHover) || foundHover?.dim.id !== prevHover?.dim.id || foundHover?.type !== prevHover?.type) {
+        setIsHoveringTempControl(Boolean(foundHover));
+        triggerRender();
+      }
+    } else if (hoveredTempControlRef.current) {
+      hoveredTempControlRef.current = null;
+      setIsHoveringTempControl(false);
+    }
+
     const snap = computeSnap(rawWorld, drawingStart, elements.walls, snapConfig, zoomRef.current);
     setCurrentSnapped(snap);
 
@@ -3025,6 +3497,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ? 'grabbing'
             : dragAction
             ? 'grabbing'
+            : isHoveringTempControl
+            ? 'pointer'
             : activeTool === 'select'
             ? 'default'
             : 'crosshair',
@@ -3035,6 +3509,64 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         onContextMenu={(e) => e.preventDefault()}
         onAuxClick={(e) => e.preventDefault()}
       />
+
+      {/* Input Inline Flutuante de Edição Direta de Cota Temporária (Estilo Revit) */}
+      {editingTempDim && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            left: editingTempDim.screenPos.x,
+            top: editingTempDim.screenPos.y,
+            transform: 'translate(-50%, -50%)',
+            zIndex: 40,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            background: 'rgba(15, 23, 42, 0.98)',
+            border: '1.5px solid #38bdf8',
+            borderRadius: 6,
+            padding: '2px 6px',
+            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.55)',
+          }}
+        >
+          <input
+            type="text"
+            autoFocus
+            value={editingTempDim.value}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) =>
+              setEditingTempDim((prev) => (prev ? { ...prev, value: e.target.value } : null))
+            }
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                applyTempDimensionEdit(editingTempDim.dim, editingTempDim.value);
+                setEditingTempDim(null);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setEditingTempDim(null);
+              }
+            }}
+            onBlur={() => setEditingTempDim(null)}
+            style={{
+              width: 64,
+              background: 'transparent',
+              border: 'none',
+              outline: 'none',
+              color: '#f8fafc',
+              fontFamily: '"JetBrains Mono", monospace',
+              fontSize: 12,
+              fontWeight: 700,
+              textAlign: 'center',
+            }}
+          />
+          <span style={{ fontSize: 11, color: '#94a3b8', fontFamily: '"JetBrains Mono", monospace' }}>
+            m
+          </span>
+        </div>
+      )}
 
       {/* Caixa de Entrada Numérica Dinâmica Flutuante para Parede */}
       {drawingStart && activeTool === 'wall' && (
