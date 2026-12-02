@@ -28,6 +28,7 @@ import {
   calculateStretchedWall,
   getConnectedWallAdjustments,
 } from '../geometry/wallConnections';
+import { syncDimensionsWithWalls } from '../geometry/associativeDimensions';
 
 export interface BIMState {
   levels: BIMLevel[];
@@ -479,22 +480,28 @@ export const bimStore = {
     emitChange();
   },
 
-  // Atualizar propriedades de qualquer elemento existente
-  updateElement: (id: string, elementType: string, patch: any) => {
+  // Atualizar propriedades de um ou vários elementos do mesmo tipo em lote (Batch Update atômico para Ctrl+Z)
+  updateElements: (ids: string[], elementType: string, patch: any) => {
+    if (ids.length === 0) return;
     const currentClone = structuredClone(currentState.elements);
+    const idSet = new Set(ids);
     let updated = false;
 
     const mapList = <T extends { id: string }>(list: T[]): T[] =>
       list.map((item) => {
-        if (item.id === id) {
+        if (idSet.has(item.id)) {
           updated = true;
           return { ...item, ...patch };
         }
         return item;
       });
 
+    const nextWalls = elementType === 'wall' ? mapList(currentState.elements.walls) : currentState.elements.walls;
+    const rawDimensions = elementType === 'dimension' ? mapList(currentState.elements.dimensions) : currentState.elements.dimensions;
+    const syncedDimensions = elementType === 'wall' ? syncDimensionsWithWalls(rawDimensions, nextWalls) : rawDimensions;
+
     const newElements = {
-      walls: elementType === 'wall' ? mapList(currentState.elements.walls) : currentState.elements.walls,
+      walls: nextWalls,
       doors: elementType === 'door' ? mapList(currentState.elements.doors) : currentState.elements.doors,
       windows: elementType === 'window' ? mapList(currentState.elements.windows) : currentState.elements.windows,
       floors: elementType === 'floor' ? mapList(currentState.elements.floors) : currentState.elements.floors,
@@ -502,7 +509,7 @@ export const bimStore = {
       stairs: elementType === 'stair' ? mapList(currentState.elements.stairs) : currentState.elements.stairs,
       rooms: elementType === 'room' ? mapList(currentState.elements.rooms) : currentState.elements.rooms,
       roomSeparators: elementType === 'roomSeparator' ? mapList(currentState.elements.roomSeparators) : currentState.elements.roomSeparators,
-      dimensions: elementType === 'dimension' ? mapList(currentState.elements.dimensions) : currentState.elements.dimensions,
+      dimensions: syncedDimensions,
       sections: elementType === 'section' ? mapList(currentState.elements.sections) : currentState.elements.sections,
     };
 
@@ -517,6 +524,11 @@ export const bimStore = {
       };
       emitChange();
     }
+  },
+
+  // Atualizar propriedades de qualquer elemento existente
+  updateElement: (id: string, elementType: string, patch: any) => {
+    bimStore.updateElements([id], elementType, patch);
   },
 
   // Mover elementos selecionados em lote (Move / Drag com auto-healing de paredes conectadas)
@@ -635,6 +647,8 @@ export const bimStore = {
       return sec;
     });
 
+    const syncedDimensions = syncDimensionsWithWalls(newDimensions, newWalls);
+
     currentState = {
       ...currentState,
       elements: {
@@ -647,7 +661,7 @@ export const bimStore = {
         roofs: newRoofs,
         stairs: newStairs,
         rooms: newRooms,
-        dimensions: newDimensions,
+        dimensions: syncedDimensions,
         sections: newSections,
       },
       history: {
@@ -680,6 +694,8 @@ export const bimStore = {
     const updatedWinMap = new Map(updatedWindows.map((w) => [w.id, w]));
     const newWindows = currentState.elements.windows.map((w) => updatedWinMap.get(w.id) || w);
 
+    const syncedDimensions = syncDimensionsWithWalls(currentState.elements.dimensions, newWalls);
+
     currentState = {
       ...currentState,
       elements: {
@@ -687,6 +703,7 @@ export const bimStore = {
         walls: newWalls,
         doors: newDoors,
         windows: newWindows,
+        dimensions: syncedDimensions,
       },
       history: {
         past: [...currentState.history.past, currentClone],
@@ -744,24 +761,38 @@ export const bimStore = {
     }
   },
 
-  // Remover elemento pelo ID com histórico de desfazer
-  removeElement: (id: string) => {
+  // Remover múltiplos elementos em lote com histórico atômico e exclusão automática de cotas associadas (Revit)
+  removeElements: (ids: string[]) => {
+    if (ids.length === 0) return;
     const currentClone = structuredClone(currentState.elements);
-    const filterList = <T extends { id: string }>(list: T[]): T[] => list.filter((item) => item.id !== id);
+    const idSet = new Set(ids);
+    const filterList = <T extends { id: string }>(list: T[]): T[] =>
+      list.filter((item) => !idSet.has(item.id));
+
+    const nextWalls = filterList(currentState.elements.walls);
+    const remainingWallIds = new Set(nextWalls.map((w) => w.id));
+    const nextDoors = filterList(currentState.elements.doors).filter((d) =>
+      remainingWallIds.has(d.wallId)
+    );
+    const nextWindows = filterList(currentState.elements.windows).filter((w) =>
+      remainingWallIds.has(w.wallId)
+    );
+    const rawDimensions = filterList(currentState.elements.dimensions);
+    const syncedDimensions = syncDimensionsWithWalls(rawDimensions, nextWalls);
 
     currentState = {
       ...currentState,
-      selectedElementIds: currentState.selectedElementIds.filter((selId) => selId !== id),
+      selectedElementIds: currentState.selectedElementIds.filter((selId) => !idSet.has(selId)),
       elements: {
-        walls: filterList(currentState.elements.walls),
-        doors: filterList(currentState.elements.doors),
-        windows: filterList(currentState.elements.windows),
+        walls: nextWalls,
+        doors: nextDoors,
+        windows: nextWindows,
         floors: filterList(currentState.elements.floors),
         roofs: filterList(currentState.elements.roofs),
         stairs: filterList(currentState.elements.stairs),
         rooms: filterList(currentState.elements.rooms),
         roomSeparators: filterList(currentState.elements.roomSeparators),
-        dimensions: filterList(currentState.elements.dimensions),
+        dimensions: syncedDimensions,
         sections: filterList(currentState.elements.sections),
       },
       history: {
@@ -770,6 +801,11 @@ export const bimStore = {
       },
     };
     emitChange();
+  },
+
+  // Remover elemento pelo ID com histórico de desfazer
+  removeElement: (id: string) => {
+    bimStore.removeElements([id]);
   },
 
   // Adição de Parede com Histórico (Undo)
@@ -951,10 +987,16 @@ export const bimStore = {
 
   // Adição de Cota Alinhada (Dimension)
   addDimension: (dim: DimensionElement) => {
+    bimStore.addDimensions([dim]);
+  },
+
+  // Adição de Cadeia de Cotas Alinhadas em lote (atômico no histórico Ctrl+Z)
+  addDimensions: (dims: DimensionElement[]) => {
+    if (dims.length === 0) return;
     const currentClone = structuredClone(currentState.elements);
     const newElements = {
       ...currentState.elements,
-      dimensions: [...currentState.elements.dimensions, dim],
+      dimensions: [...currentState.elements.dimensions, ...dims],
     };
     currentState = {
       ...currentState,

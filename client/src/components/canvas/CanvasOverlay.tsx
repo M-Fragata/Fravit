@@ -13,6 +13,7 @@ import type {
   RoomElement,
   RoomSeparatorElement,
   DimensionElement,
+  DimensionReference,
   SectionElement,
 } from '../../cad-core/types';
 import {
@@ -38,10 +39,21 @@ import {
   type TemporaryDimensionItem,
   type WitnessFaceOverride,
 } from '../../cad-core/geometry/temporaryDimensions';
+import {
+  captureDimensionReference,
+  resolveDimensionPoints,
+  computeDrivingDimensionEdit,
+} from '../../cad-core/geometry/associativeDimensions';
 
 interface TempDimHitBox {
-  dim: TemporaryDimensionItem;
-  type: 'value' | 'permanent' | 'ref_grip' | 'target_grip';
+  dim?: TemporaryDimensionItem;
+  drivingDim?: {
+    dim: DimensionElement;
+    selectedWallId: string;
+    currentLen: number;
+  };
+  controlKey: string;
+  type: 'value' | 'permanent' | 'ref_grip' | 'target_grip' | 'permanent_drive';
   x: number;
   y: number;
   w: number;
@@ -135,8 +147,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const [numericInput, setNumericInput] = useState<string>('');
   const [doorFlipFacing, setDoorFlipFacing] = useState<boolean>(false);
   const [doorFlipHand, setDoorFlipHand] = useState<boolean>(false);
-  const [dimP1, setDimP1] = useState<Point2D | null>(null);
-  const [dimP2, setDimP2] = useState<Point2D | null>(null);
+  const [dimChain, setDimChain] = useState<{ point: Point2D; ref?: DimensionReference }[]>([]);
   const [secP1, setSecP1] = useState<Point2D | null>(null);
   const [secP2, setSecP2] = useState<Point2D | null>(null);
 
@@ -186,7 +197,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const [witnessOverrides, setWitnessOverrides] = useState<Record<string, WitnessFaceOverride>>({});
   const witnessOverridesRef = useRef<Record<string, WitnessFaceOverride>>({});
   const [editingTempDim, setEditingTempDim] = useState<{
-    dim: TemporaryDimensionItem;
+    dim?: TemporaryDimensionItem;
+    drivingDim?: {
+      dim: DimensionElement;
+      selectedWallId: string;
+      currentLen: number;
+    };
     screenPos: Point2D;
     value: string;
   } | null>(null);
@@ -271,8 +287,104 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       offset: Math.abs(projOffset) < 0.005 ? 0 : projOffset,
       levelId: activeLevelId,
       view: 'plan',
+      startRef: dim.permanentStartRef,
+      endRef: dim.permanentEndRef,
     };
     bimStore.addDimension(newDim);
+  };
+
+  const applyDrivingDimensionEdit = (
+    driving: { dim: DimensionElement; selectedWallId: string; currentLen: number },
+    rawText: string
+  ) => {
+    const parsed = parseFloat(rawText.replace(',', '.').trim());
+    if (isNaN(parsed) || parsed < 0.05) return;
+
+    const action = computeDrivingDimensionEdit(
+      driving.dim,
+      driving.selectedWallId,
+      parsed,
+      elements.walls
+    );
+    if (!action) return;
+
+    if (action.action === 'move') {
+      bimStore.moveElements([action.wallId], action.delta, false);
+    } else if (action.action === 'stretch') {
+      bimStore.updateWallEndpoint(action.wallId, 'end', action.newEnd);
+    }
+  };
+
+  // Finaliza e posiciona uma cadeia contínua de cotas (DI) alinhadas na posição `placePoint`
+  const commitDimChain = (
+    chain: { point: Point2D; ref?: DimensionReference }[],
+    placePoint: Point2D
+  ) => {
+    if (chain.length < 2) return;
+    const baseP0 = chain[0].point;
+    const baseP1 = chain[1].point;
+    const axisDx = baseP1.x - baseP0.x;
+    const axisDy = baseP1.y - baseP0.y;
+    const axisLen = Math.hypot(axisDx, axisDy);
+    if (axisLen < 0.05) return;
+
+    const ux = axisDx / axisLen;
+    const uy = axisDy / axisLen;
+    const nx = -uy;
+    const ny = ux;
+
+    // Ordena os pontos da cadeia ao longo do eixo principal para nunca sobrepor segmentos
+    const sorted = [...chain].sort((a, b) => {
+      const sa = (a.point.x - baseP0.x) * ux + (a.point.y - baseP0.y) * uy;
+      const sb = (b.point.x - baseP0.x) * ux + (b.point.y - baseP0.y) * uy;
+      return sa - sb;
+    });
+
+    const lineNormalCoord = (placePoint.x - baseP0.x) * nx + (placePoint.y - baseP0.y) * ny;
+    const finalOffsetLine =
+      Math.abs(lineNormalCoord) < 0.08
+        ? lineNormalCoord >= 0
+          ? 0.35
+          : -0.35
+        : lineNormalCoord;
+
+    const dimsToAdd: DimensionElement[] = [];
+    const ts = Date.now();
+
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      const segDx = b.point.x - a.point.x;
+      const segDy = b.point.y - a.point.y;
+      const segLen = Math.hypot(segDx, segDy);
+      if (segLen < 0.03) continue;
+
+      const sNx = -segDy / segLen;
+      const sNy = segDx / segLen;
+      // Calcula offset relativo a `a.point` para que a linha de dimensão fique exatamente na mesma reta da cadeia
+      const targetLinePt = {
+        x: baseP0.x + nx * finalOffsetLine,
+        y: baseP0.y + ny * finalOffsetLine,
+      };
+      const segOffset = (targetLinePt.x - a.point.x) * sNx + (targetLinePt.y - a.point.y) * sNy;
+
+      dimsToAdd.push({
+        id: `dim-${ts}-${i}-${Math.random().toString(36).substr(2, 4)}`,
+        type: 'dimension',
+        start: { ...a.point },
+        end: { ...b.point },
+        offset: segOffset,
+        levelId: activeLevelId,
+        view: 'plan',
+        startRef: a.ref,
+        endRef: b.ref,
+      });
+    }
+
+    if (dimsToAdd.length > 0) {
+      bimStore.addDimensions(dimsToAdd);
+    }
+    setDimChain([]);
   };
 
   // 1. Manter dimensões do Canvas sincronizadas com o container
@@ -566,12 +678,30 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.fillText(areaStr, tagScreen.x, tagScreen.y + 12);
       });
 
-      // H. Cotas 2D Existentes no Padrão Revit / NBR
+      // Acumulador de áreas clicáveis (Driving Dimensions permanentes + Cotas Temporárias)
+      const nextTempHitBoxes: TempDimHitBox[] = [];
+      const hoveredCtrlGlobal = hoveredTempControlRef.current;
+
+      // H. Cotas 2D Existentes no Padrão Revit / NBR (Associativas + Driving Dimensions)
+      const singleSelWallId =
+        activeTool === 'select' &&
+        selectedElementIds.length === 1 &&
+        !dragActionRef.current &&
+        !marqueeBoxRef.current &&
+        elements.walls.some((w) => w.id === selectedElementIds[0])
+          ? selectedElementIds[0]
+          : null;
+
       elements.dimensions
         .filter((dim) => !dim.view || dim.view === 'plan')
         .forEach((dim) => {
-          const dx = dim.end.x - dim.start.x;
-          const dy = dim.end.y - dim.start.y;
+          const resolved = resolveDimensionPoints(dim, elements.walls);
+          if (!resolved.valid) return;
+
+          const startPt = resolved.start;
+          const endPt = resolved.end;
+          const dx = endPt.x - startPt.x;
+          const dy = endPt.y - startPt.y;
           const len = Math.sqrt(dx * dx + dy * dy);
           if (len < 0.05) return;
 
@@ -583,15 +713,78 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const offset = dim.offset ?? 0.4;
 
           // Ponto deslocado da cota
-          const c1World = { x: dim.start.x + nx * offset, y: dim.start.y + ny * offset };
-          const c2World = { x: dim.end.x + nx * offset, y: dim.end.y + ny * offset };
+          const c1World = { x: startPt.x + nx * offset, y: startPt.y + ny * offset };
+          const c2World = { x: endPt.x + nx * offset, y: endPt.y + ny * offset };
 
-          const s1 = worldToScreen(dim.start.x, dim.start.y);
-          const s2 = worldToScreen(dim.end.x, dim.end.y);
+          const s1 = worldToScreen(startPt.x, startPt.y);
+          const s2 = worldToScreen(endPt.x, endPt.y);
           const sc1 = worldToScreen(c1World.x, c1World.y);
           const sc2 = worldToScreen(c2World.x, c2World.y);
 
-          drawRevitDimension(ctx, s1, s2, sc1, sc2, len);
+          const isDrivingForSelectedWall =
+            Boolean(singleSelWallId) &&
+            (dim.startRef?.wallId === singleSelWallId || dim.endRef?.wallId === singleSelWallId);
+
+          drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
+            color: isDrivingForSelectedWall ? '#60a5fa' : '#38bdf8',
+            textColor: isDrivingForSelectedWall ? '#93c5fd' : '#f8fafc',
+          });
+
+          // Driving Dimension (Revit): quando uma parede vinculada está selecionada, o valor da cota permanente fica clicável/editável!
+          if (isDrivingForSelectedWall && singleSelWallId) {
+            const ctrlKey = `drive-${dim.id}`;
+            const isHovered = hoveredCtrlGlobal?.controlKey === ctrlKey;
+            const midX = (sc1.x + sc2.x) / 2;
+            const midY = (sc1.y + sc2.y) / 2;
+
+            const extDx = sc1.x - s1.x;
+            const extDy = sc1.y - s1.y;
+            const extLen = Math.hypot(extDx, extDy);
+            const dimDx = sc2.x - sc1.x;
+            const dimDy = sc2.y - sc1.y;
+            const dimLenPx = Math.hypot(dimDx, dimDy) || 1;
+            const extUx = extLen > 0.5 ? extDx / extLen : -dimDy / dimLenPx;
+            const extUy = extLen > 0.5 ? extDy / extLen : dimDx / dimLenPx;
+
+            const textX = midX + extUx * 10;
+            const textY = midY + extUy * 10;
+            const label = `${len.toFixed(2)} m`;
+
+            ctx.save();
+            ctx.font = '700 11px "JetBrains Mono", monospace';
+            const lw = ctx.measureText(label).width;
+            const bw = lw + 12;
+            const bh = 20;
+            const bx = textX - bw / 2;
+            const by = textY - bh / 2;
+
+            ctx.fillStyle = isHovered ? 'rgba(30, 58, 138, 0.98)' : 'rgba(15, 23, 42, 0.95)';
+            ctx.strokeStyle = isHovered ? '#ffffff' : '#60a5fa';
+            ctx.lineWidth = isHovered ? 1.6 : 1.2;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = isHovered ? '#ffffff' : '#93c5fd';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, textX, textY);
+            ctx.restore();
+
+            nextTempHitBoxes.push({
+              drivingDim: { dim, selectedWallId: singleSelWallId, currentLen: len },
+              controlKey: ctrlKey,
+              type: 'permanent_drive',
+              x: bx - 2,
+              y: by - 2,
+              w: bw + 4,
+              h: bh + 4,
+              cx: textX,
+              cy: textY,
+              tooltip: 'Cota Permanente • Clique para editar e mover parede',
+            });
+          }
         });
 
       // I. Linhas de Corte Existentes (Sections NBR)
@@ -1339,12 +1532,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
       }
 
-      // G1. Feedback da Ferramenta COTA ALINHADA (Dimension)
+      // G1. Feedback da Ferramenta COTA ALINHADA (Dimension com Cadeia Contínua estilo Revit)
       if (activeTool === 'dimension' && snapped) {
-        if (dimP1 && !dimP2) {
-          const s1 = worldToScreen(dimP1.x, dimP1.y);
+        if (dimChain.length === 1) {
+          const p1 = dimChain[0].point;
+          const s1 = worldToScreen(p1.x, p1.y);
           const s2 = worldToScreen(snapped.x, snapped.y);
-          const dist = distance(dimP1, snapped);
+          const dist = distance(p1, snapped);
 
           ctx.save();
           ctx.beginPath();
@@ -1355,7 +1549,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.setLineDash([4, 4]);
           ctx.stroke();
 
-          const label = `${dist.toFixed(2)} m • Clique para fixar 2º ponto`;
+          const label = `${dist.toFixed(2)} m • Clique na 2ª parede/ponto`;
           ctx.font = '600 11px "JetBrains Mono", monospace';
           const lw = ctx.measureText(label).width;
           const mx = (s1.x + s2.x) / 2;
@@ -1368,26 +1562,54 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.textAlign = 'center';
           ctx.fillText(label, mx, my - 8);
           ctx.restore();
-        } else if (dimP1 && dimP2) {
-          const dx = dimP2.x - dimP1.x;
-          const dy = dimP2.y - dimP1.y;
-          const len = Math.sqrt(dx * dx + dy * dy);
-          if (len > 0.01) {
-            const nx = -dy / len;
-            const ny = dx / len;
-            const offset = (snapped.x - dimP1.x) * nx + (snapped.y - dimP1.y) * ny;
+        } else if (dimChain.length >= 2) {
+          const p0 = dimChain[0].point;
+          const p1 = dimChain[1].point;
+          const axisDx = p1.x - p0.x;
+          const axisDy = p1.y - p0.y;
+          const axisLen = Math.hypot(axisDx, axisDy);
+          if (axisLen > 0.01) {
+            const ux = axisDx / axisLen;
+            const uy = axisDy / axisLen;
+            const nx = -uy;
+            const ny = ux;
+            const lineOffset = (snapped.x - p0.x) * nx + (snapped.y - p0.y) * ny;
 
-            const c1 = { x: dimP1.x + nx * offset, y: dimP1.y + ny * offset };
-            const c2 = { x: dimP2.x + nx * offset, y: dimP2.y + ny * offset };
-
-            const s1 = worldToScreen(dimP1.x, dimP1.y);
-            const s2 = worldToScreen(dimP2.x, dimP2.y);
-            const sc1 = worldToScreen(c1.x, c1.y);
-            const sc2 = worldToScreen(c2.x, c2.y);
-
-            drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
-              extraNote: 'Clique para fixar posição da cota',
+            const sorted = [...dimChain].sort((a, b) => {
+              const sa = (a.point.x - p0.x) * ux + (a.point.y - p0.y) * uy;
+              const sb = (b.point.x - p0.x) * ux + (b.point.y - p0.y) * uy;
+              return sa - sb;
             });
+
+            for (let i = 0; i < sorted.length - 1; i++) {
+              const aPt = sorted[i].point;
+              const bPt = sorted[i + 1].point;
+              const segLen = distance(aPt, bPt);
+              if (segLen < 0.02) continue;
+
+              const projA = (aPt.x - p0.x) * ux + (aPt.y - p0.y) * uy;
+              const projB = (bPt.x - p0.x) * ux + (bPt.y - p0.y) * uy;
+              const c1 = {
+                x: p0.x + ux * projA + nx * lineOffset,
+                y: p0.y + uy * projA + ny * lineOffset,
+              };
+              const c2 = {
+                x: p0.x + ux * projB + nx * lineOffset,
+                y: p0.y + uy * projB + ny * lineOffset,
+              };
+
+              const s1 = worldToScreen(aPt.x, aPt.y);
+              const s2 = worldToScreen(bPt.x, bPt.y);
+              const sc1 = worldToScreen(c1.x, c1.y);
+              const sc2 = worldToScreen(c2.x, c2.y);
+
+              drawRevitDimension(ctx, s1, s2, sc1, sc2, segLen, {
+                extraNote:
+                  i === sorted.length - 2
+                    ? 'Clique em outra parede p/ encadear • ou no vazio p/ fixar'
+                    : undefined,
+              });
+            }
           }
         }
       }
@@ -1556,7 +1778,6 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       // G.2 COTAS TEMPORÁRIAS ESTILO AUTODESK REVIT
       // (Cursor antes do 1º clique, desenho de parede e elemento selecionado)
       // ==========================================
-      const nextTempHitBoxes: TempDimHitBox[] = [];
       let activeTempDims: TemporaryDimensionItem[] = [];
 
       if (
@@ -1707,8 +1928,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const boxX = midX - boxW / 2;
           const boxY = midY - boxH / 2;
 
-          const isValueHovered =
-            hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'value';
+          const valCtrlKey = `val-${td.id}`;
+          const isValueHovered = hoveredCtrl?.controlKey === valCtrlKey;
 
           ctx.fillStyle = isValueHovered
             ? 'rgba(30, 58, 138, 0.96)'
@@ -1734,6 +1955,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           if (td.editable) {
             nextTempHitBoxes.push({
               dim: td,
+              controlKey: valCtrlKey,
               type: 'value',
               x: boxX - 2,
               y: boxY - 2,
@@ -1754,8 +1976,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             const permX = permCx - permW / 2;
             const permY = permCy - permH / 2;
 
-            const isPermHovered =
-              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'permanent';
+            const permCtrlKey = `perm-${td.id}`;
+            const isPermHovered = hoveredCtrl?.controlKey === permCtrlKey;
 
             ctx.fillStyle = isPermHovered ? '#2563eb' : 'rgba(15, 23, 42, 0.92)';
             ctx.strokeStyle = isPermHovered ? '#ffffff' : 'rgba(56, 189, 248, 0.8)';
@@ -1779,6 +2001,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
             nextTempHitBoxes.push({
               dim: td,
+              controlKey: permCtrlKey,
               type: 'permanent',
               x: permX - 2,
               y: permY - 2,
@@ -1793,8 +2016,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           // 5. Bolinhas azuis da linha de chamada (Witness Line Grips) para alternar Face Interna / Eixo / Face Externa
           if (td.refGripWorld) {
             const gs = worldToScreen(td.refGripWorld.x, td.refGripWorld.y);
-            const isRefHovered =
-              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'ref_grip';
+            const refCtrlKey = `ref-${td.id}`;
+            const isRefHovered = hoveredCtrl?.controlKey === refCtrlKey;
 
             ctx.fillStyle = isRefHovered ? '#60a5fa' : '#2563eb';
             ctx.strokeStyle = '#ffffff';
@@ -1806,6 +2029,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
             nextTempHitBoxes.push({
               dim: td,
+              controlKey: refCtrlKey,
               type: 'ref_grip',
               x: gs.x - 8,
               y: gs.y - 8,
@@ -1819,8 +2043,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           if (td.targetGripWorld) {
             const gs = worldToScreen(td.targetGripWorld.x, td.targetGripWorld.y);
-            const isTargetHovered =
-              hoveredCtrl?.dim.id === td.id && hoveredCtrl?.type === 'target_grip';
+            const targetCtrlKey = `target-${td.id}`;
+            const isTargetHovered = hoveredCtrl?.controlKey === targetCtrlKey;
 
             ctx.fillStyle = isTargetHovered ? '#60a5fa' : '#2563eb';
             ctx.strokeStyle = '#ffffff';
@@ -1839,6 +2063,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
             nextTempHitBoxes.push({
               dim: td,
+              controlKey: targetCtrlKey,
               type: 'target_grip',
               x: gs.x - 8,
               y: gs.y - 8,
@@ -1852,27 +2077,27 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           ctx.restore();
         }
+      }
 
-        // Tooltip flutuante sobre o controle da cota temporária em hover
-        if (hoveredCtrl?.tooltip) {
-          ctx.save();
-          ctx.font = '600 10px "Inter", sans-serif';
-          const tw = ctx.measureText(hoveredCtrl.tooltip).width;
-          const tx = hoveredCtrl.cx + 12;
-          const ty = hoveredCtrl.cy - 24;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.roundRect(tx, ty, tw + 12, 18, 4);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = '#e2e8f0';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(hoveredCtrl.tooltip, tx + 6, ty + 9);
-          ctx.restore();
-        }
+      // Tooltip flutuante sobre qualquer controle de cota em hover (Temporária ou Driving Dimension Permanente)
+      if (hoveredCtrlGlobal?.tooltip && nextTempHitBoxes.some((hb) => hb.controlKey === hoveredCtrlGlobal.controlKey)) {
+        ctx.save();
+        ctx.font = '600 10px "Inter", sans-serif';
+        const tw = ctx.measureText(hoveredCtrlGlobal.tooltip).width;
+        const tx = hoveredCtrlGlobal.cx + 12;
+        const ty = hoveredCtrlGlobal.cy - 24;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(tx, ty, tw + 12, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(hoveredCtrlGlobal.tooltip, tx + 6, ty + 9);
+        ctx.restore();
       }
 
       tempDimHitBoxesRef.current = nextTempHitBoxes;
@@ -2275,6 +2500,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     activeLevelId,
     drawMode,
     witnessOverrides,
+    dimChain,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -2299,8 +2525,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         setDrawingStart(null);
         setPolygonPoints([]);
         setNumericInput('');
-        setDimP1(null);
-        setDimP2(null);
+        setDimChain([]);
         setSecP1(null);
         setSecP2(null);
         setEditingTempDim(null);
@@ -2309,14 +2534,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // Tecla Delete / Backspace: Exclui elementos selecionados se não estiver digitando em campo de texto
+      // Tecla Enter durante Cadeia de Cotas (DI): fixa a cadeia na posição atual do cursor
+      if (e.key === 'Enter' && activeTool === 'dimension' && dimChain.length >= 2 && currentSnapped) {
+        e.preventDefault();
+        commitDimChain(dimChain, currentSnapped.point);
+        return;
+      }
+
+      // Tecla Delete / Backspace: Exclui elementos selecionados em lote (atômico no Ctrl+Z)
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (state.selectedElementIds.length > 0) {
           const activeEl = document.activeElement;
           const isInput = activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
           if (!isInput) {
             e.preventDefault();
-            state.selectedElementIds.forEach((id) => bimStore.removeElement(id));
+            bimStore.removeElements(state.selectedElementIds);
             bimStore.clearSelection();
             return;
           }
@@ -2328,8 +2560,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         setDrawingStart(null);
         setPolygonPoints([]);
         setNumericInput('');
-        setDimP1(null);
-        setDimP2(null);
+        setDimChain([]);
       }
 
       // Atalhos de Teclado de 2 letras no estilo Revit (WA, DR, WN, FL, RO, ST, RM, RS, DI, SC)
@@ -2360,8 +2591,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           setDrawingStart(null);
           setPolygonPoints([]);
           setNumericInput('');
-          setDimP1(null);
-          setDimP2(null);
+          setDimChain([]);
           setSecP1(null);
           setSecP2(null);
           shortcutBufferRef.current = '';
@@ -2519,7 +2749,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             screenClick.y <= hb.y + hb.h
           ) {
             e.preventDefault();
-            if (hb.type === 'ref_grip') {
+            if (hb.type === 'ref_grip' && hb.dim) {
               const prevOv = witnessOverridesRef.current[hb.dim.id] || {};
               const nextFace = cycleWitnessFace(prevOv.refFace || hb.dim.refWitnessFace || 'inner');
               const updated = {
@@ -2531,7 +2761,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               triggerRender();
               return;
             }
-            if (hb.type === 'target_grip') {
+            if (hb.type === 'target_grip' && hb.dim) {
               const prevOv = witnessOverridesRef.current[hb.dim.id] || {};
               const curFace = prevOv.targetFace || hb.dim.targetWitnessFace || 'inner';
               const nextFace =
@@ -2547,15 +2777,23 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               triggerRender();
               return;
             }
-            if (hb.type === 'permanent') {
+            if (hb.type === 'permanent' && hb.dim) {
               makeTempDimensionPermanent(hb.dim);
               return;
             }
-            if (hb.type === 'value') {
+            if (hb.type === 'value' && hb.dim) {
               setEditingTempDim({
                 dim: hb.dim,
                 screenPos: { x: hb.cx, y: hb.cy },
                 value: hb.dim.value.toFixed(2),
+              });
+              return;
+            }
+            if (hb.type === 'permanent_drive' && hb.drivingDim) {
+              setEditingTempDim({
+                drivingDim: hb.drivingDim,
+                screenPos: { x: hb.cx, y: hb.cy },
+                value: hb.drivingDim.currentLen.toFixed(2),
               });
               return;
             }
@@ -3087,37 +3325,71 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 9. COTA ALINHADA (Dimension)
+      // 9. COTA ALINHADA ASSOCIATIVA + CADEIA CONTÍNUA (Dimension - Atalho DI estilo Revit)
       if (activeTool === 'dimension') {
-        if (!dimP1) {
-          setDimP1(clickPoint);
-        } else if (!dimP2) {
-          if (distance(dimP1, clickPoint) > 0.05) {
-            setDimP2(clickPoint);
+        const clickedRef = captureDimensionReference(clickPoint, currentSnapped, elements.walls);
+        const isWallSnap = currentSnapped.type !== 'grid' && Boolean(clickedRef);
+
+        if (dimChain.length === 0) {
+          setDimChain([{ point: { ...clickPoint }, ref: clickedRef }]);
+        } else if (dimChain.length === 1) {
+          if (distance(dimChain[0].point, clickPoint) > 0.05) {
+            // Se ambas as referências são em paredes paralelas diferentes, alinha p2 perpendicularmente a p1
+            let p2Aligned = { ...clickPoint };
+            const r0 = dimChain[0].ref;
+            if (r0 && clickedRef && r0.wallId !== clickedRef.wallId) {
+              const w0 = elements.walls.find((w) => w.id === r0.wallId);
+              const w1 = elements.walls.find((w) => w.id === clickedRef.wallId);
+              if (w0 && w1) {
+                const l0 = Math.hypot(w0.end.x - w0.start.x, w0.end.y - w0.start.y) || 1;
+                const l1 = Math.hypot(w1.end.x - w1.start.x, w1.end.y - w1.start.y) || 1;
+                const u0x = (w0.end.x - w0.start.x) / l0;
+                const u0y = (w0.end.y - w0.start.y) / l0;
+                const u1x = (w1.end.x - w1.start.x) / l1;
+                const u1y = (w1.end.y - w1.start.y) / l1;
+                if (Math.abs(u0x * u1x + u0y * u1y) >= 0.985) {
+                  const n0x = -u0y;
+                  const n0y = u0x;
+                  const perp =
+                    (clickPoint.x - dimChain[0].point.x) * n0x +
+                    (clickPoint.y - dimChain[0].point.y) * n0y;
+                  if (Math.abs(perp) > 0.05) {
+                    p2Aligned = {
+                      x: dimChain[0].point.x + n0x * perp,
+                      y: dimChain[0].point.y + n0y * perp,
+                    };
+                  }
+                }
+              }
+            }
+            setDimChain((prev) => [...prev, { point: p2Aligned, ref: clickedRef }]);
           }
         } else {
-          // 3º clique: calcula offset perpendicular e cria a cota definitiva
-          const dx = dimP2.x - dimP1.x;
-          const dy = dimP2.y - dimP1.y;
-          const len = Math.sqrt(dx * dx + dy * dy);
-          let offset = 0.4;
-          if (len > 0.05) {
-            const nx = -dy / len;
-            const ny = dx / len;
-            offset = (clickPoint.x - dimP1.x) * nx + (clickPoint.y - dimP1.y) * ny;
-            if (Math.abs(offset) < 0.08) offset = offset >= 0 ? 0.35 : -0.35;
+          // Já temos 2+ pontos na cadeia: verifica se clicou em uma nova parede ao longo do eixo para encadear
+          const p0 = dimChain[0].point;
+          const p1 = dimChain[1].point;
+          const axisDx = p1.x - p0.x;
+          const axisDy = p1.y - p0.y;
+          const axisLen = Math.hypot(axisDx, axisDy) || 1;
+          const ux = axisDx / axisLen;
+          const uy = axisDy / axisLen;
+
+          const clickProj = (clickPoint.x - p0.x) * ux + (clickPoint.y - p0.y) * uy;
+          const alreadyHasCoord = dimChain.some((item) => {
+            const itemProj = (item.point.x - p0.x) * ux + (item.point.y - p0.y) * uy;
+            return Math.abs(itemProj - clickProj) <= 0.08;
+          });
+
+          if (isWallSnap && !alreadyHasCoord) {
+            const alignedPt: Point2D = {
+              x: p0.x + ux * clickProj,
+              y: p0.y + uy * clickProj,
+            };
+            setDimChain((prev) => [...prev, { point: alignedPt, ref: clickedRef }]);
+          } else {
+            // Clicou no vazio (ou na mesma linha para confirmar): fixa toda a cadeia alinhada!
+            commitDimChain(dimChain, clickPoint);
           }
-          const newDim: DimensionElement = {
-            id: `dim-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-            type: 'dimension',
-            start: { ...dimP1 },
-            end: { ...dimP2 },
-            offset,
-            levelId: activeLevelId,
-          };
-          bimStore.addDimension(newDim);
-          setDimP1(null);
-          setDimP2(null);
         }
         return;
       }
@@ -3255,7 +3527,10 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       }
       const prevHover = hoveredTempControlRef.current;
       hoveredTempControlRef.current = foundHover;
-      if (Boolean(foundHover) !== Boolean(prevHover) || foundHover?.dim.id !== prevHover?.dim.id || foundHover?.type !== prevHover?.type) {
+      if (
+        Boolean(foundHover) !== Boolean(prevHover) ||
+        foundHover?.controlKey !== prevHover?.controlKey
+      ) {
         setIsHoveringTempControl(Boolean(foundHover));
         triggerRender();
       }
@@ -3542,7 +3817,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               e.stopPropagation();
               if (e.key === 'Enter') {
                 e.preventDefault();
-                applyTempDimensionEdit(editingTempDim.dim, editingTempDim.value);
+                if (editingTempDim.drivingDim) {
+                  applyDrivingDimensionEdit(editingTempDim.drivingDim, editingTempDim.value);
+                } else if (editingTempDim.dim) {
+                  applyTempDimensionEdit(editingTempDim.dim, editingTempDim.value);
+                }
                 setEditingTempDim(null);
               } else if (e.key === 'Escape') {
                 e.preventDefault();

@@ -1,8 +1,10 @@
 import type {
   Point2D,
   WallElement,
+  DimensionReference,
 } from '../types';
 import { distance } from '../snaps/snapEngine';
+import { captureDimensionReference } from './associativeDimensions';
 
 export type WitnessFace = 'inner' | 'center' | 'outer';
 
@@ -40,6 +42,8 @@ export interface TemporaryDimensionItem {
   permanentStart?: Point2D;
   permanentEnd?: Point2D;
   permanentOffset?: number;
+  permanentStartRef?: DimensionReference;
+  permanentEndRef?: DimensionReference;
 }
 
 export function cycleWitnessFace(face: WitnessFace = 'inner'): WitnessFace {
@@ -360,6 +364,8 @@ function findParallelWallDimensions(
       permanentStart: refPt,
       permanentEnd: targetPt,
       permanentOffset: 0.01,
+      permanentStartRef: captureDimensionReference(refPt, null, [other]),
+      permanentEndRef: captureDimensionReference(targetPt, null, [wall]),
     });
   }
 
@@ -461,6 +467,13 @@ export function computeSelectedWallTempDimensions(
       permanentStart: refPt,
       permanentEnd: cfg.pt,
       permanentOffset: visualOffsetM,
+      permanentStartRef: captureDimensionReference(refPt, null, [hit.wall]),
+      permanentEndRef: {
+        wallId: wall.id,
+        face: 'wall_center',
+        anchorKind: cfg.endpoint,
+        alongRatio: cfg.endpoint === 'start' ? 0 : 1,
+      },
     });
   }
 
@@ -492,6 +505,18 @@ export function computeSelectedWallTempDimensions(
     permanentStart: wall.start,
     permanentEnd: wall.end,
     permanentOffset: -lenOffsetM,
+    permanentStartRef: {
+      wallId: wall.id,
+      face: 'wall_center',
+      anchorKind: 'start',
+      alongRatio: 0,
+    },
+    permanentEndRef: {
+      wallId: wall.id,
+      face: 'wall_center',
+      anchorKind: 'end',
+      alongRatio: 1,
+    },
   });
 
   return results;

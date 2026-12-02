@@ -198,6 +198,13 @@ export interface RoomSeparatorElement {
   levelId: string;
 }
 
+export interface DimensionReference {
+  wallId: string;
+  face: 'wall_ext' | 'wall_int' | 'wall_center';
+  anchorKind: 'start' | 'end' | 'face';
+  alongRatio: number;
+}
+
 export interface DimensionElement {
   id: string;
   type: 'dimension';
@@ -207,6 +214,8 @@ export interface DimensionElement {
   levelId: string;
   view?: 'plan' | 'section';
   sectionId?: string;
+  startRef?: DimensionReference;
+  endRef?: DimensionReference;
 }
 
 export interface SectionElement {
