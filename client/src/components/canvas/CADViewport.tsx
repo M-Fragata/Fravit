@@ -59,30 +59,43 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const isDraggingSectionRef = useRef(false);
   const lastSectionMouseRef = useRef({ x: 0, y: 0 });
 
-  // Calcula o zoom mínimo dinâmico para que a viewport nunca ultrapasse os limites do grid (300m x 300m)
+  // Calcula as meias dimensões da área de trabalho proporcionais à tela
+  // (assim no zoom out máximo tanto X quanto Y travam exatamente sem sobra para arrastar!)
+  const getPlanBoundsHalf = useCallback((): { x: number; y: number } => {
+    const w = containerRef.current?.clientWidth || 800;
+    const h = containerRef.current?.clientHeight || 600;
+    if (w >= h) {
+      return { x: WORLD_GRID_HALF, y: WORLD_GRID_HALF * (h / w) };
+    }
+    return { x: WORLD_GRID_HALF * (w / h), y: WORLD_GRID_HALF };
+  }, []);
+
+  // Calcula o zoom mínimo dinâmico exato para preencher 100% da tela com o limite do grid
   const getMinPlanZoom = useCallback((): number => {
     const w = containerRef.current?.clientWidth || 800;
     const h = containerRef.current?.clientHeight || 600;
-    return Math.max(w / WORLD_GRID_SIZE, h / WORLD_GRID_SIZE);
+    return Math.max(w, h) / WORLD_GRID_SIZE;
   }, []);
 
-  // Clampa zoom e pan 2D estritamente dentro da área de trabalho do grid (-150m a +150m)
+  // Clampa zoom e pan 2D estritamente dentro dos limites proporcionais do grid
+  // No zoom out máximo: maxPanX === 0 e maxPanY === 0 (não arrasta em nenhum eixo até dar zoom in!)
   const clampPlanViewport = useCallback(() => {
     const w = containerRef.current?.clientWidth || 800;
     const h = containerRef.current?.clientHeight || 600;
-    const minZoom = Math.max(w / WORLD_GRID_SIZE, h / WORLD_GRID_SIZE);
+    const bounds = getPlanBoundsHalf();
+    const minZoom = Math.max(w, h) / WORLD_GRID_SIZE;
 
     if (zoomRef.current < minZoom) zoomRef.current = minZoom;
     if (zoomRef.current > 300) zoomRef.current = 300;
 
     const halfVisW = w / zoomRef.current / 2;
     const halfVisH = h / zoomRef.current / 2;
-    const maxPanX = Math.max(0, WORLD_GRID_HALF - halfVisW);
-    const maxPanY = Math.max(0, WORLD_GRID_HALF - halfVisH);
+    const maxPanX = Math.max(0, bounds.x - halfVisW);
+    const maxPanY = Math.max(0, bounds.y - halfVisH);
 
     panRef.current.x = Math.max(-maxPanX, Math.min(maxPanX, panRef.current.x));
     panRef.current.y = Math.max(-maxPanY, Math.min(maxPanY, panRef.current.y));
-  }, []);
+  }, [getPlanBoundsHalf]);
 
   // Calcula a caixa envolvente (bounding box) de todos os elementos existentes no projeto
   const getProjectBounds = useCallback(() => {
@@ -393,12 +406,17 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         orthoCam.up.set(0, 1, 0);
         orthoCam.updateProjectionMatrix();
 
+        const curBoundsHalfX = curWidth >= curHeight ? WORLD_GRID_HALF : WORLD_GRID_HALF * (curWidth / curHeight);
+        const curBoundsHalfY = curWidth >= curHeight ? WORLD_GRID_HALF * (curHeight / curWidth) : WORLD_GRID_HALF;
+
         infiniteGrid.update({
           centerX: pan.x,
           centerY: pan.y,
           zoom,
           is3D: false,
           visible: true,
+          boundsHalfX: curBoundsHalfX,
+          boundsHalfY: curBoundsHalfY,
         });
 
         renderer.render(scene, orthoCam);
