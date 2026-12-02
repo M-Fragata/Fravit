@@ -424,11 +424,12 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     };
     animate();
 
-    // Redimensionamento
+    // Redimensionamento (inclui ResizeObserver para acompanhar recolher/expandir do Ribbon)
     const handleResize = () => {
       if (!containerRef.current) return;
       const w = containerRef.current.clientWidth;
       const h = containerRef.current.clientHeight;
+      if (w <= 0 || h <= 0) return;
       const newAspect = w / h;
 
       renderer.setSize(w, h);
@@ -443,13 +444,19 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
       perspCam.aspect = newAspect;
       perspCam.updateProjectionMatrix();
+      triggerRender();
     };
 
     window.addEventListener('resize', handleResize);
+    const resizeObserver = new ResizeObserver(handleResize);
+    if (containerRef.current) {
+      resizeObserver.observe(containerRef.current);
+    }
 
     return () => {
       cancelAnimationFrame(animationId);
       infiniteGrid.dispose();
+      resizeObserver.disconnect();
       window.removeEventListener('resize', handleResize);
       renderer.dispose();
     };

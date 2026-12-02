@@ -22,6 +22,7 @@ import type {
   SnapConfig,
   Sheet,
   SheetViewport,
+  OpenViewTab,
   Point2D,
 } from '../types';
 import {
@@ -39,6 +40,8 @@ export interface BIMState {
   activeSectionId: string | null;
   activeSheetId: string;
   sheets: Sheet[];
+  openViewTabs: OpenViewTab[];
+  activeTabId: string;
   selectedElementIds: string[];
   snapConfig: SnapConfig;
 
@@ -169,6 +172,15 @@ const initialBimState: BIMState = {
       schedulePosition: { x: 460, y: 45 },
     },
   ],
+  openViewTabs: [
+    {
+      id: 'plan:lvl-ground',
+      type: 'plan',
+      targetId: 'lvl-ground',
+      label: 'Planta: Nível 1 - Térreo',
+    },
+  ],
+  activeTabId: 'plan:lvl-ground',
   selectedElementIds: [],
   snapConfig: {
     gridSnap: true,
@@ -225,6 +237,102 @@ function emitChange() {
   }
 }
 
+function buildViewTab(
+  state: BIMState,
+  type: 'plan' | '3d' | 'section' | 'sheet',
+  targetId?: string
+): { tab: OpenViewTab; nextLevelId: string; nextSectionId: string | null; nextSheetId: string } {
+  let nextLevelId = state.activeLevelId;
+  let nextSectionId = state.activeSectionId;
+  let nextSheetId = state.activeSheetId;
+
+  if (type === '3d') {
+    return {
+      tab: { id: '3d', type: '3d', label: '{3D} Vista 3D' },
+      nextLevelId,
+      nextSectionId,
+      nextSheetId,
+    };
+  }
+
+  if (type === 'plan') {
+    const lvl = state.levels.find((l) => l.id === targetId) || state.levels.find((l) => l.id === state.activeLevelId) || state.levels[0];
+    const resolvedId = lvl?.id || state.activeLevelId;
+    nextLevelId = resolvedId;
+    return {
+      tab: {
+        id: `plan:${resolvedId}`,
+        type: 'plan',
+        targetId: resolvedId,
+        label: `Planta: ${lvl?.name || 'Térreo'}`,
+      },
+      nextLevelId,
+      nextSectionId,
+      nextSheetId,
+    };
+  }
+
+  if (type === 'section') {
+    const sec =
+      state.elements.sections.find((s) => s.id === targetId) ||
+      state.elements.sections.find((s) => s.id === state.activeSectionId) ||
+      state.elements.sections[0];
+    const resolvedId = sec?.id || 'default';
+    nextSectionId = sec?.id || null;
+    return {
+      tab: {
+        id: `section:${resolvedId}`,
+        type: 'section',
+        targetId: sec?.id,
+        label: sec ? (sec.name?.toLowerCase().startsWith('corte') ? sec.name : `Corte ${sec.name}`) : 'Cortes',
+      },
+      nextLevelId,
+      nextSectionId,
+      nextSheetId,
+    };
+  }
+
+  const sheet =
+    state.sheets.find((s) => s.id === targetId) ||
+    state.sheets.find((s) => s.id === state.activeSheetId) ||
+    state.sheets[0];
+  const resolvedId = sheet?.id || state.activeSheetId;
+  nextSheetId = resolvedId;
+  return {
+    tab: {
+      id: `sheet:${resolvedId}`,
+      type: 'sheet',
+      targetId: resolvedId,
+      label: `Prancha: ${sheet?.name || 'A101'}`,
+    },
+    nextLevelId,
+    nextSectionId,
+    nextSheetId,
+  };
+}
+
+function withOpenedViewTab(
+  state: BIMState,
+  type: 'plan' | '3d' | 'section' | 'sheet',
+  targetId?: string
+): BIMState {
+  const { tab, nextLevelId, nextSectionId, nextSheetId } = buildViewTab(state, type, targetId);
+  const exists = state.openViewTabs.some((t) => t.id === tab.id);
+  const nextTabs = exists
+    ? state.openViewTabs.map((t) => (t.id === tab.id ? tab : t))
+    : [...state.openViewTabs, tab];
+
+  return {
+    ...state,
+    activeView: type,
+    activeLevelId: nextLevelId,
+    activeSectionId: nextSectionId,
+    activeSheetId: nextSheetId,
+    openViewTabs: nextTabs,
+    activeTabId: tab.id,
+  };
+}
+
 export const bimStore = {
   getState: () => currentState,
 
@@ -253,8 +361,31 @@ export const bimStore = {
     emitChange();
   },
 
+  openViewTab: (type: 'plan' | '3d' | 'section' | 'sheet', targetId?: string) => {
+    currentState = withOpenedViewTab(currentState, type, targetId);
+    emitChange();
+  },
+
+  closeViewTab: (tabId: string) => {
+    if (currentState.openViewTabs.length <= 1) return;
+    const idx = currentState.openViewTabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+
+    const nextTabs = currentState.openViewTabs.filter((t) => t.id !== tabId);
+    if (currentState.activeTabId !== tabId) {
+      currentState = { ...currentState, openViewTabs: nextTabs };
+      emitChange();
+      return;
+    }
+
+    const fallbackTab = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
+    const baseState: BIMState = { ...currentState, openViewTabs: nextTabs };
+    currentState = withOpenedViewTab(baseState, fallbackTab.type, fallbackTab.targetId);
+    emitChange();
+  },
+
   setActiveView: (view: 'plan' | '3d' | 'section' | 'sheet') => {
-    currentState = { ...currentState, activeView: view };
+    currentState = withOpenedViewTab(currentState, view);
     emitChange();
   },
 
@@ -264,18 +395,24 @@ export const bimStore = {
   },
 
   addSheet: (sheet: Sheet) => {
-    currentState = {
+    const nextState: BIMState = {
       ...currentState,
       sheets: [...currentState.sheets, sheet],
       activeSheetId: sheet.id,
     };
+    currentState = withOpenedViewTab(nextState, 'sheet', sheet.id);
     emitChange();
   },
 
   updateSheet: (sheetId: string, patch: Partial<Sheet>) => {
+    const nextSheets = currentState.sheets.map((s) => (s.id === sheetId ? { ...s, ...patch } : s));
+    const nextTabs = currentState.openViewTabs.map((t) =>
+      t.id === `sheet:${sheetId}` && patch.name ? { ...t, label: `Prancha: ${patch.name}` } : t
+    );
     currentState = {
       ...currentState,
-      sheets: currentState.sheets.map((s) => (s.id === sheetId ? { ...s, ...patch } : s)),
+      sheets: nextSheets,
+      openViewTabs: nextTabs,
     };
     emitChange();
   },
@@ -283,11 +420,18 @@ export const bimStore = {
   removeSheet: (sheetId: string) => {
     if (currentState.sheets.length <= 1) return;
     const newSheets = currentState.sheets.filter((s) => s.id !== sheetId);
-    currentState = {
+    const filteredTabs = currentState.openViewTabs.filter((t) => t.id !== `sheet:${sheetId}`);
+    const nextBase: BIMState = {
       ...currentState,
       sheets: newSheets,
       activeSheetId: newSheets[0].id,
+      openViewTabs: filteredTabs,
     };
+    if (currentState.activeTabId === `sheet:${sheetId}` || filteredTabs.length === 0) {
+      currentState = withOpenedViewTab(nextBase, 'plan', nextBase.activeLevelId);
+    } else {
+      currentState = nextBase;
+    }
     emitChange();
   },
 
@@ -779,9 +923,21 @@ export const bimStore = {
     );
     const rawDimensions = filterList(currentState.elements.dimensions);
     const syncedDimensions = syncDimensionsWithWalls(rawDimensions, nextWalls);
+    const nextSections = filterList(currentState.elements.sections);
+    const remainingSectionIds = new Set(nextSections.map((s) => s.id));
 
-    currentState = {
+    const filteredTabs = currentState.openViewTabs.filter(
+      (t) => t.type !== 'section' || !t.targetId || remainingSectionIds.has(t.targetId)
+    );
+    const nextActiveSectionId =
+      currentState.activeSectionId && remainingSectionIds.has(currentState.activeSectionId)
+        ? currentState.activeSectionId
+        : nextSections[0]?.id ?? null;
+
+    const nextBase: BIMState = {
       ...currentState,
+      activeSectionId: nextActiveSectionId,
+      openViewTabs: filteredTabs,
       selectedElementIds: currentState.selectedElementIds.filter((selId) => !idSet.has(selId)),
       elements: {
         walls: nextWalls,
@@ -793,13 +949,20 @@ export const bimStore = {
         rooms: filterList(currentState.elements.rooms),
         roomSeparators: filterList(currentState.elements.roomSeparators),
         dimensions: syncedDimensions,
-        sections: filterList(currentState.elements.sections),
+        sections: nextSections,
       },
       history: {
         past: [...currentState.history.past, currentClone],
         future: [],
       },
     };
+
+    const activeTabStillExists = filteredTabs.some((t) => t.id === currentState.activeTabId);
+    if (!activeTabStillExists || filteredTabs.length === 0) {
+      currentState = withOpenedViewTab(nextBase, 'plan', nextBase.activeLevelId);
+    } else {
+      currentState = nextBase;
+    }
     emitChange();
   },
 
@@ -1046,11 +1209,12 @@ export const bimStore = {
     };
     // Ordena os níveis por elevação crescente
     const nextLevels = [...currentState.levels, newLevel].sort((a, b) => a.elevation - b.elevation);
-    currentState = {
+    const nextState: BIMState = {
       ...currentState,
       levels: nextLevels,
       activeLevelId: newLevel.id,
     };
+    currentState = withOpenedViewTab(nextState, 'plan', newLevel.id);
     emitChange();
   },
 
@@ -1068,9 +1232,14 @@ export const bimStore = {
       );
     }
 
+    const nextTabs = currentState.openViewTabs.map((t) =>
+      t.id === `plan:${levelId}` && updates.name ? { ...t, label: `Planta: ${updates.name}` } : t
+    );
+
     currentState = {
       ...currentState,
       levels: nextLevels,
+      openViewTabs: nextTabs,
       elements: {
         ...currentState.elements,
         walls: updatedWalls,
@@ -1088,10 +1257,12 @@ export const bimStore = {
     const reassign = <T extends { levelId: string }>(items: T[]): T[] =>
       items.map((item) => (item.levelId === levelId ? { ...item, levelId: fallbackLevelId } : item));
 
-    currentState = {
+    const filteredTabs = currentState.openViewTabs.filter((t) => t.id !== `plan:${levelId}`);
+    const nextBase: BIMState = {
       ...currentState,
       levels: nextLevels,
       activeLevelId: currentState.activeLevelId === levelId ? fallbackLevelId : currentState.activeLevelId,
+      openViewTabs: filteredTabs,
       elements: {
         ...currentState.elements,
         walls: reassign(currentState.elements.walls),
@@ -1106,6 +1277,12 @@ export const bimStore = {
         sections: reassign(currentState.elements.sections),
       },
     };
+
+    if (currentState.activeTabId === `plan:${levelId}` || filteredTabs.length === 0) {
+      currentState = withOpenedViewTab(nextBase, 'plan', fallbackLevelId);
+    } else {
+      currentState = nextBase;
+    }
     emitChange();
   },
 
@@ -1152,12 +1329,26 @@ export const bimStore = {
   // Carregar dados de um projeto aberto
   loadProjectData: (bimData: any) => {
     if (!bimData) return;
+    const nextLevels: BIMLevel[] = bimData.levels || currentState.levels;
+    const nextActiveLevelId: string = bimData.activeLevelId || nextLevels[0]?.id || currentState.activeLevelId;
+    const activeLvl = nextLevels.find((l) => l.id === nextActiveLevelId) || nextLevels[0];
+    const initialTab: OpenViewTab = {
+      id: `plan:${nextActiveLevelId}`,
+      type: 'plan',
+      targetId: nextActiveLevelId,
+      label: `Planta: ${activeLvl?.name || 'Térreo'}`,
+    };
+
     currentState = {
       ...currentState,
-      levels: bimData.levels || currentState.levels,
-      activeLevelId: bimData.activeLevelId || currentState.activeLevelId,
+      levels: nextLevels,
+      activeLevelId: nextActiveLevelId,
+      activeView: 'plan',
+      activeSectionId: null,
       activeSheetId: bimData.activeSheetId || (bimData.sheets?.[0]?.id ?? currentState.activeSheetId),
       sheets: bimData.sheets || currentState.sheets,
+      openViewTabs: [initialTab],
+      activeTabId: initialTab.id,
       elements: {
         walls: bimData.elements?.walls || [],
         doors: bimData.elements?.doors || [],

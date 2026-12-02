@@ -4,20 +4,18 @@ import type { Point2D } from '../../cad-core/types';
 import { projectService } from '../../services/api';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
 import { CADViewport } from '../canvas/CADViewport';
-import { CADToolbar } from '../layout/CADToolbar';
+import { CADRibbon } from '../layout/CADRibbon';
 import { CADStatusBar } from '../layout/CADStatusBar';
 import { PropertiesPanel } from '../properties/PropertiesPanel';
 import { SheetView } from '../sheets/SheetView';
 import {
-  ArrowLeft,
-  Save,
-  Download,
   Box,
   Square,
-  Layers,
+  FileText,
   Scissors,
   Plus,
   Trash2,
+  X,
 } from 'lucide-react';
 
 interface EditorPreviewProps {
@@ -34,7 +32,17 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
   const [newLevelElevation, setNewLevelElevation] = useState('2.80');
   const [newLevelHeight, setNewLevelHeight] = useState('2.80');
 
-  const { activeView, levels, activeLevelId, elements, activeSectionId, sheets, activeSheetId } = useBIM();
+  const {
+    activeView,
+    levels,
+    activeLevelId,
+    elements,
+    activeSectionId,
+    sheets,
+    activeSheetId,
+    openViewTabs,
+    activeTabId,
+  } = useBIM();
 
   useEffect(() => {
     let isMounted = true;
@@ -143,7 +151,16 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         };
 
         if (toolMap[buf]) {
-          bimStore.setActiveTool(toolMap[buf]);
+          const nextTool = toolMap[buf];
+          const curView = bimStore.getState().activeView;
+          if (nextTool === 'dimension') {
+            if (curView === 'sheet' || curView === '3d') {
+              bimStore.openViewTab('plan');
+            }
+          } else if (curView !== 'plan') {
+            bimStore.openViewTab('plan');
+          }
+          bimStore.setActiveTool(nextTool);
           (window as any).__revitShortcut = '';
           return;
         }
@@ -178,164 +195,89 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg-main)' }}>
-      {/* Barra Superior do Editor */}
-      <header
-        style={{
-          height: '56px',
-          background: 'var(--bg-surface)',
-          borderBottom: '1px solid var(--border-color)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 20px',
-          zIndex: 30,
-        }}
-      >
-        <div className="flex items-center gap-3">
-          <button
-            className="btn-secondary"
-            onClick={onBack}
-            style={{ padding: '6px 12px', fontSize: '13px' }}
-            title="Voltar ao Painel"
-          >
-            <ArrowLeft size={16} />
-            <span>Projetos</span>
-          </button>
+      {/* Faixa de Opções Superior estilo Revit (Quick Access + Abas + Ferramentas) */}
+      <CADRibbon
+        projectTitle={project.title}
+        levelsCount={levels.length}
+        onBack={onBack}
+        onSave={handleSave}
+        onExportFravit={() =>
+          projectService.exportToFile(project, { ...project.bimData, elements, levels, sheets, activeSheetId })
+        }
+      />
 
-          <div style={{ height: 20, width: 1, background: 'var(--border-color)', margin: '0 4px' }} />
-
-          <div className="logo-badge" style={{ width: 28, height: 28, fontSize: 15, borderRadius: 6 }}>F</div>
-          <div>
-            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-main)', lineHeight: 1.2 }}>
-              {project.title}
-            </div>
-            <div style={{ fontSize: '11px', color: 'var(--cad-cyan)' }}>
-              Fravit BIM Core v1.0 • {levels.length} Níveis
-            </div>
-          </div>
-        </div>
-
-        {/* Abas Centrais de Visualização */}
-        <div
-          style={{
-            display: 'flex',
-            background: 'var(--bg-main)',
-            padding: 4,
-            borderRadius: 'var(--radius-md)',
-            border: '1px solid var(--border-color)',
-            gap: 4,
-          }}
-        >
-          <button
-            onClick={() => bimStore.setActiveView('plan')}
-            style={{
-              padding: '6px 14px',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: activeView === 'plan' ? 'var(--cad-blue)' : 'transparent',
-              color: activeView === 'plan' ? '#fff' : 'var(--text-muted)',
-            }}
-          >
-            <Square size={14} />
-            <span>Planta 2D</span>
-          </button>
-
-          <button
-            onClick={() => bimStore.setActiveView('3d')}
-            style={{
-              padding: '6px 14px',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: activeView === '3d' ? 'var(--cad-blue)' : 'transparent',
-              color: activeView === '3d' ? '#fff' : 'var(--text-muted)',
-            }}
-          >
-            <Box size={14} />
-            <span>Vista 3D</span>
-          </button>
-
-          <button
-            onClick={() => bimStore.setActiveView('section')}
-            style={{
-              padding: '6px 14px',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: activeView === 'section' ? 'var(--cad-blue)' : 'transparent',
-              color: activeView === 'section' ? '#fff' : 'var(--text-muted)',
-            }}
-          >
-            <Scissors size={14} />
-            <span>Cortes (Sections)</span>
-          </button>
-
-          <button
-            onClick={() => bimStore.setActiveView('sheet')}
-            style={{
-              padding: '6px 14px',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: activeView === 'sheet' ? 'var(--cad-blue)' : 'transparent',
-              color: activeView === 'sheet' ? '#fff' : 'var(--text-muted)',
-            }}
-          >
-            <Layers size={14} />
-            <span>Prancha A1</span>
-          </button>
-        </div>
-
-        {/* Ações Direitas */}
-        <div className="flex items-center gap-2">
-          <button
-            className="btn-secondary"
-            style={{ padding: '6px 12px', fontSize: '13px' }}
-            onClick={() => projectService.exportToFile(project, { ...project.bimData, elements, levels, sheets, activeSheetId })}
-            title="Download .fravit"
-          >
-            <Download size={15} />
-            <span>.fravit</span>
-          </button>
-          <button
-            className="btn-primary"
-            style={{ padding: '6px 14px', fontSize: '13px' }}
-            onClick={handleSave}
-          >
-            <Save size={15} />
-            <span>Salvar</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Workspace Completo do CAD */}
-      <div style={{ flex: 1, display: 'flex', position: 'relative', overflow: 'hidden' }}>
-        {/* Barra de Ferramentas CAD à Esquerda */}
-        <CADToolbar />
-
-        {/* Painel de Propriedades Paramétricas à Esquerda */}
+      {/* Workspace Completo do CAD: Propriedades (Esq) | Vistas + Canvas (Centro) | Navegador (Dir) */}
+      <div style={{ flex: 1, display: 'flex', position: 'relative', overflow: 'hidden', minHeight: 0 }}>
+        {/* Painel de Propriedades Paramétricas exclusivamente à Esquerda */}
         <PropertiesPanel />
 
-        {/* Viewport Central Three.js ou Prancha Técnica Interativa */}
-        <main style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
-          {activeView === 'sheet' ? (
-            <SheetView />
-          ) : (
-            <CADViewport onCursorMove={(pos) => setCursorPos(pos)} />
-          )}
+        {/* Coluna Central: Abas de Vistas Abertas + Viewport Three.js / Prancha */}
+        <main style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          {/* Barra de Abas de Vistas Abertas (estilo Revit) */}
+          <div className="view-tabs-bar" role="tablist" aria-label="Vistas Abertas">
+            {openViewTabs.map((tab) => {
+              const isTabActive = activeTabId === tab.id;
+              const TabIcon =
+                tab.type === '3d'
+                  ? Box
+                  : tab.type === 'section'
+                    ? Scissors
+                    : tab.type === 'sheet'
+                      ? FileText
+                      : Square;
+
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isTabActive}
+                  className={`view-tab-item ${isTabActive ? 'active' : ''}`}
+                  onClick={() => bimStore.openViewTab(tab.type, tab.targetId)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && openViewTabs.length > 1) {
+                      e.preventDefault();
+                      bimStore.closeViewTab(tab.id);
+                    }
+                  }}
+                  title={tab.label}
+                >
+                  <TabIcon
+                    size={12}
+                    style={{
+                      color: isTabActive ? 'var(--cad-cyan)' : 'var(--text-dim)',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {tab.label}
+                  </span>
+                  {openViewTabs.length > 1 && (
+                    <button
+                      type="button"
+                      className="view-tab-close"
+                      title="Fechar aba de vista"
+                      aria-label={`Fechar ${tab.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        bimStore.closeViewTab(tab.id);
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Viewport Central Three.js ou Prancha Técnica Interativa */}
+          <div style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 0 }}>
+            {activeView === 'sheet' ? (
+              <SheetView />
+            ) : (
+              <CADViewport onCursorMove={(pos) => setCursorPos(pos)} />
+            )}
+          </div>
         </main>
 
         {/* Navegador de Projeto Lateral à Direita */}
@@ -507,16 +449,11 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
 
               {/* Lista de Níveis com Edição Direta de Elevação e Pé-Direito */}
               {levels.map((lvl) => {
-                const isSelected = activeLevelId === lvl.id && activeView !== 'section';
+                const isSelected = activeView === 'plan' && activeLevelId === lvl.id;
                 return (
                   <div
                     key={lvl.id}
-                    onClick={() => {
-                      bimStore.setActiveLevelId(lvl.id);
-                      if (activeView === 'section') {
-                        bimStore.setActiveView('plan');
-                      }
-                    }}
+                    onClick={() => bimStore.openViewTab('plan', lvl.id)}
                     style={{
                       padding: '8px 10px',
                       borderRadius: 'var(--radius-sm)',
@@ -628,6 +565,39 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
               })}
             </div>
 
+            {/* Vistas 3D */}
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase' }}>
+                  Vistas 3D
+                </span>
+              </div>
+              <div
+                onClick={() => bimStore.openViewTab('3d')}
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: activeView === '3d' ? 'rgba(56, 189, 248, 0.15)' : 'transparent',
+                  border: `1px solid ${activeView === '3d' ? 'var(--cad-cyan)' : 'transparent'}`,
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span
+                  style={{
+                    fontWeight: activeView === '3d' ? 600 : 400,
+                    color: activeView === '3d' ? 'var(--cad-cyan)' : 'inherit',
+                  }}
+                >
+                  {'{3D}'} Vista 3D Padrão
+                </span>
+                <Box size={12} style={{ color: activeView === '3d' ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
+              </div>
+            </div>
+
             {/* Cortes Paramétricos */}
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
@@ -635,7 +605,10 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   Cortes Paramétricos
                 </span>
                 <button
-                  onClick={() => bimStore.setActiveTool('section')}
+                  onClick={() => {
+                    if (activeView !== 'plan') bimStore.openViewTab('plan');
+                    bimStore.setActiveTool('section');
+                  }}
                   title="Criar novo corte (Atalho: SC)"
                   style={{
                     background: 'transparent',
@@ -663,10 +636,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   return (
                     <div
                       key={sec.id}
-                      onClick={() => {
-                        bimStore.setActiveSectionId(sec.id);
-                        bimStore.setActiveView('section');
-                      }}
+                      onClick={() => bimStore.openViewTab('section', sec.id)}
                       style={{
                         padding: '8px 10px',
                         borderRadius: 'var(--radius-sm)',
@@ -700,25 +670,24 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   onClick={() => {
                     const num = sheets.length + 1;
                     const newSheetId = `sheet-${Date.now()}`;
-                    bimStore.addSheet({
-                      id: newSheetId,
-                      name: `A10${num} - Folha ${num}`,
-                      size: 'A1',
-                      orientation: 'landscape',
-                      stamp: {
-                        projectTitle: project?.title || 'PROJETO ARQUITETÔNICO',
-                        clientName: 'CLIENTE',
-                        authorName: 'FRAVIT CAD/BIM',
-                        sheetNumber: `0${num}/0${num}`,
-                        sheetTitle: 'PLANTAS, CORTES E QUADROS',
-                        date: new Date().toLocaleDateString('pt-BR'),
-                        scale: 'INDICADA',
-                      },
-                      viewports: [],
-                      showSchedules: true,
-                    });
-                    bimStore.setActiveView('sheet');
-                  }}
+                      bimStore.addSheet({
+                        id: newSheetId,
+                        name: `A10${num} - Folha ${num}`,
+                        size: 'A1',
+                        orientation: 'landscape',
+                        stamp: {
+                          projectTitle: project?.title || 'PROJETO ARQUITETÔNICO',
+                          clientName: 'CLIENTE',
+                          authorName: 'FRAVIT CAD/BIM',
+                          sheetNumber: `0${num}/0${num}`,
+                          sheetTitle: 'PLANTAS, CORTES E QUADROS',
+                          date: new Date().toLocaleDateString('pt-BR'),
+                          scale: 'INDICADA',
+                        },
+                        viewports: [],
+                        showSchedules: true,
+                      });
+                    }}
                   title="Criar nova prancha"
                   style={{
                     background: 'transparent',
@@ -740,10 +709,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                 return (
                   <div
                     key={s.id}
-                    onClick={() => {
-                      bimStore.setActiveSheetId(s.id);
-                      bimStore.setActiveView('sheet');
-                    }}
+                    onClick={() => bimStore.openViewTab('sheet', s.id)}
                     style={{
                       padding: '8px 10px',
                       borderRadius: 'var(--radius-sm)',
@@ -757,7 +723,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                       marginBottom: 4,
                     }}
                   >
-                    <Layers size={13} style={{ color: isCurrent ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
+                    <FileText size={13} style={{ color: isCurrent ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
                     <span style={{ fontWeight: isCurrent ? 600 : 400, color: isCurrent ? 'var(--cad-cyan)' : 'inherit' }}>
                       {s.name}
                     </span>

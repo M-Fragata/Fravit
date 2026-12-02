@@ -286,3 +286,10 @@ export interface Sheet {
   schedulePosition?: { x: number; y: number };
 }
 
+export interface OpenViewTab {
+  id: string; // ex: 'plan:lvl-ground', '3d', 'section:sec-1', 'sheet:sheet-1'
+  type: 'plan' | '3d' | 'section' | 'sheet';
+  targetId?: string;
+  label: string;
+}
+
