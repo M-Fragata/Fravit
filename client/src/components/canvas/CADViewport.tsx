@@ -10,6 +10,7 @@ import {
   isPointInsideAnyOtherWall,
 } from '../../cad-core/geometry/wallGeometry';
 import { distance } from '../../cad-core/snaps/snapEngine';
+import { createInfiniteGrid } from '../../cad-core/geometry/infiniteGrid';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
 
@@ -98,8 +99,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     orthoCam.up.set(0, 1, 0);
     orthoCameraRef.current = orthoCam;
 
-    // Câmera Perspectiva 3D
-    const perspCam = new THREE.PerspectiveCamera(50, aspect, 0.1, 1000);
+    // Câmera Perspectiva 3D (far ampliado para fade suave do grid infinito no horizonte)
+    const perspCam = new THREE.PerspectiveCamera(50, aspect, 0.1, 2500);
     perspCam.up.set(0, 0, 1);
     perspCameraRef.current = perspCam;
 
@@ -121,11 +122,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     scene.add(wallGroup);
     wallGroupRef.current = wallGroup;
 
-    // Grid técnico suave (sem linha central brilhante que cruza o mapa todo)
-    const grid3D = new THREE.GridHelper(60, 60, 0x1e293b, 0x162032);
-    grid3D.rotation.x = Math.PI / 2;
-    grid3D.position.z = -0.01;
-    scene.add(grid3D);
+    // Grid Infinito Adaptativo (GPU Shader: multi-escala no 2D e fade no horizonte no 3D)
+    const infiniteGrid = createInfiniteGrid();
+    scene.add(infiniteGrid.mesh);
 
     // Eixos Cartesianos compactos: estendem-se por 5 quadrados (5 metros) em cada direção
     const axisGroup = new THREE.Group();
@@ -155,8 +154,23 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         perspCam.position.y = o.target.y + o.radius * Math.sin(o.phi) * Math.cos(o.theta);
         perspCam.position.z = o.target.z + o.radius * Math.cos(o.phi);
         perspCam.lookAt(o.target);
+        infiniteGrid.update({
+          centerX: o.target.x,
+          centerY: o.target.y,
+          zoom: zoomRef.current,
+          is3D: true,
+          visible: true,
+          orbitRadius: o.radius,
+        });
         renderer.render(scene, perspCam);
       } else if (activeView === 'section') {
+        infiniteGrid.update({
+          centerX: 0,
+          centerY: 0,
+          zoom: zoomRef.current,
+          is3D: false,
+          visible: false,
+        });
         const currentSec = elements.sections.find((s) => s.id === activeSectionId) || elements.sections[0];
         if (currentSec) {
           const sDx = currentSec.end.x - currentSec.start.x;
@@ -214,6 +228,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         orthoCam.up.set(0, 1, 0);
         orthoCam.updateProjectionMatrix();
 
+        infiniteGrid.update({
+          centerX: pan.x,
+          centerY: pan.y,
+          zoom,
+          is3D: false,
+          visible: true,
+        });
+
         renderer.render(scene, orthoCam);
       }
     };
@@ -243,6 +265,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
     return () => {
       cancelAnimationFrame(animationId);
+      infiniteGrid.dispose();
       window.removeEventListener('resize', handleResize);
       renderer.dispose();
     };
