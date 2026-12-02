@@ -1,5 +1,15 @@
 import { jsPDF } from 'jspdf';
-import type { Sheet, WallElement, DoorElement, WindowElement, DimensionElement, RoomElement } from '../cad-core/types';
+import type {
+  Sheet,
+  WallElement,
+  DoorElement,
+  WindowElement,
+  ColumnElement,
+  RailingElement,
+  DimensionElement,
+  RoomElement,
+} from '../cad-core/types';
+import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
 
 export const SHEET_DIMENSIONS = {
   A1: { width: 841, height: 594, leftMargin: 25, otherMargin: 10 },
@@ -22,6 +32,8 @@ export const pdfExportService = {
       walls: WallElement[];
       doors: DoorElement[];
       windows: WindowElement[];
+      columns?: ColumnElement[];
+      railings?: RailingElement[];
       dimensions: DimensionElement[];
       rooms: RoomElement[];
     }
@@ -136,25 +148,64 @@ export const pdfExportService = {
       const centerX = vpX + vpW / 2;
       const centerY = vpY + vpH / 2;
 
-      // Desenho dos Elementos da Planta Baixa na Escala
+      // Desenho dos Elementos da Planta Baixa na Escala (Filtrado pelo Nível da Viewport)
       if (vp.type === 'plan') {
+        const matchLvl = (lvlId?: string) => !vp.targetId || !lvlId || lvlId === vp.targetId;
+        const vpWalls = elements.walls.filter((w) => matchLvl(w.levelId));
+        const vpDoors = elements.doors.filter((d) => matchLvl(d.levelId));
+        const vpWindows = elements.windows.filter((w) => matchLvl(w.levelId));
+        const vpColumns = (elements.columns || []).filter((c) => matchLvl(c.levelId));
+        const vpRailings = (elements.railings || []).filter((r) => matchLvl(r.levelId));
+        const vpDims = elements.dimensions.filter((d) => (!d.view || d.view === 'plan') && matchLvl(d.levelId));
+        const vpRooms = elements.rooms.filter((rm) => matchLvl(rm.levelId));
+
         // Paredes com Linhas Fortes de Corte NBR
         doc.setDrawColor(0, 0, 0);
         doc.setFillColor(30, 40, 50);
 
-        elements.walls.forEach((wall) => {
+        vpWalls.forEach((wall) => {
           const wStartX = centerX + wall.start.x * mmPerMeter;
           const wStartY = centerY - wall.start.y * mmPerMeter;
           const wEndX = centerX + wall.end.x * mmPerMeter;
           const wEndY = centerY - wall.end.y * mmPerMeter;
 
-          doc.setLineWidth(0.5);
+          doc.setLineWidth(Math.max(0.4, wall.thickness * mmPerMeter));
           doc.line(wStartX, wStartY, wEndX, wEndY);
         });
 
+        // Pilares estruturais
+        doc.setFillColor(15, 23, 42);
+        vpColumns.forEach((col) => {
+          const cx = centerX + col.position.x * mmPerMeter;
+          const cy = centerY - col.position.y * mmPerMeter;
+          if (col.shape === 'circular') {
+            doc.circle(cx, cy, (col.width / 2) * mmPerMeter, 'F');
+          } else {
+            const w = col.width * mmPerMeter;
+            const d = col.depth * mmPerMeter;
+            doc.rect(cx - w / 2, cy - d / 2, w, d, 'F');
+          }
+        });
+
+        // Guarda-corpos / Muretas
+        doc.setDrawColor(71, 85, 105);
+        vpRailings.forEach((rl) => {
+          doc.setLineWidth(Math.max(0.25, (rl.thickness || 0.06) * mmPerMeter));
+          for (let i = 0; i < rl.points.length - 1; i++) {
+            const p0 = rl.points[i];
+            const p1 = rl.points[i + 1];
+            doc.line(
+              centerX + p0.x * mmPerMeter,
+              centerY - p0.y * mmPerMeter,
+              centerX + p1.x * mmPerMeter,
+              centerY - p1.y * mmPerMeter
+            );
+          }
+        });
+
         // Portas (Folha + Arco de Giro)
-        elements.doors.forEach((door) => {
-          const host = elements.walls.find((w) => w.id === door.wallId);
+        vpDoors.forEach((door) => {
+          const host = vpWalls.find((w) => w.id === door.wallId);
           if (!host) return;
           const dx = host.end.x - host.start.x;
           const dy = host.end.y - host.start.y;
@@ -184,8 +235,8 @@ export const pdfExportService = {
         });
 
         // Janelas (Linhas de Batente e Vidro)
-        elements.windows.forEach((win) => {
-          const host = elements.walls.find((w) => w.id === win.wallId);
+        vpWindows.forEach((win) => {
+          const host = vpWalls.find((w) => w.id === win.wallId);
           if (!host) return;
           const dx = host.end.x - host.start.x;
           const dy = host.end.y - host.start.y;
@@ -209,9 +260,7 @@ export const pdfExportService = {
         });
 
         // Cotas no Padrão Revit
-        elements.dimensions
-          .filter((d) => !d.view || d.view === 'plan')
-          .forEach((dim) => {
+        vpDims.forEach((dim) => {
             const dx = dim.end.x - dim.start.x;
             const dy = dim.end.y - dim.start.y;
             const len = Math.hypot(dx, dy);
@@ -244,11 +293,12 @@ export const pdfExportService = {
             doc.text(len.toFixed(2), (c1X + c2X) / 2, (c1Y + c2Y) / 2 - 1.2, { align: 'center' });
           });
 
-        // Tags de Cômodos com Área m²
-        elements.rooms.forEach((room) => {
+        // Tags de Cômodos com Área m² (ponto interno garantido para ambientes em L/U)
+        vpRooms.forEach((room) => {
           if (room.polygon.length < 3) return;
-          const cx = room.polygon.reduce((acc, p) => acc + p.x, 0) / room.polygon.length;
-          const cy = room.polygon.reduce((acc, p) => acc + p.y, 0) / room.polygon.length;
+          const lp = computeInteriorLabelPoint(room.polygon);
+          const cx = lp.x;
+          const cy = lp.y;
 
           const tX = centerX + cx * mmPerMeter;
           const tY = centerY - cy * mmPerMeter;

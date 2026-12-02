@@ -44,13 +44,19 @@ export type ToolType =
   | 'window'
   | 'floor'
   | 'roof'
+  | 'column'
   | 'stair'
+  | 'railing'
   | 'room'
   | 'roomSeparator'
   | 'dimension'
   | 'section';
 
 export type DrawMode = 'line' | 'rectangle';
+export type RoofStyle = 'flat' | 'shed' | 'gable' | 'hip';
+export type StairLayout = 'straight' | 'l-shaped' | 'u-shaped';
+export type RailingStyle = 'bars' | 'glass' | 'parapet';
+export type ColumnShape = 'rectangular' | 'circular';
 
 export interface WallTypeItem {
   id: string;
@@ -91,6 +97,7 @@ export interface RoofTypeItem {
   name: string;
   pitch: number; // %
   overhang: number; // m
+  roofStyle?: RoofStyle;
   material: string;
 }
 
@@ -103,13 +110,35 @@ export interface StairTypeItem {
   material: string;
 }
 
+export interface ColumnTypeItem {
+  id: string;
+  name: string;
+  shape: ColumnShape;
+  width: number; // m (ou diâmetro se circular)
+  depth: number; // m (ou diâmetro se circular)
+  material: string;
+}
+
+export interface RailingTypeItem {
+  id: string;
+  name: string;
+  height: number; // m
+  style: RailingStyle;
+  postSpacing: number; // m
+  thickness: number; // m
+  material: string;
+}
+
 export interface WallElement {
   id: string;
   type: 'wall';
   start: Point2D;
   end: Point2D;
   thickness: number; // em metros (ex: 0.15)
-  height: number; // em metros (ex: 2.80)
+  height: number; // em metros (ex: 2.80) quando não conectada a topLevelId
+  baseOffset?: number; // deslocamento vertical da base (ex: -0.90m para muro em desnível)
+  topLevelId?: string | null; // restrição superior (Top Constraint)
+  topOffset?: number; // deslocamento relativo ao nível superior
   levelId: string;
   typeName?: string;
   material?: string;
@@ -157,8 +186,29 @@ export interface RoofElement {
   id: string;
   type: 'roof';
   polygon: Point2D[];
-  pitch: number; // inclinação em % ou graus
+  pitch: number; // inclinação em % (ex: 30 = 30%)
   overhang: number; // beiral ex: 0.60
+  roofStyle?: RoofStyle; // flat | shed (1 água) | gable (2 águas) | hip (4 águas)
+  slopeDirectionDeg?: number; // orientação da água / cumeeira em graus (0, 90, 180, 270)
+  baseOffset?: number; // altura de base relativa ao nível (se omitido usa o pé-direito do nível)
+  thickness?: number; // espessura da estrutura/telha (m)
+  levelId: string;
+  typeName?: string;
+  material?: string;
+}
+
+export interface ColumnElement {
+  id: string;
+  type: 'column';
+  position: Point2D;
+  shape: ColumnShape;
+  width: number; // m
+  depth: number; // m
+  rotation?: number; // em graus
+  height: number; // m (quando desconectado)
+  baseOffset?: number;
+  topLevelId?: string | null;
+  topOffset?: number;
   levelId: string;
   typeName?: string;
   material?: string;
@@ -173,6 +223,27 @@ export interface StairElement {
   riserHeight: number; // espelho ex: 0.175
   treadDepth: number; // piso ex: 0.28
   stepsCount: number;
+  layout?: StairLayout; // straight | l-shaped | u-shaped
+  turnDirection?: 'left' | 'right'; // sentido da curva em L ou U
+  totalRise?: number; // altura total a vencer (m) quando desconectada
+  baseOffset?: number; // deslocamento da base (m)
+  topLevelId?: string | null; // nível de chegada conectado
+  landingDepth?: number; // profundidade do patamar (m)
+  hasRailing?: boolean; // guarda-corpo integrado na escada
+  levelId: string;
+  typeName?: string;
+  material?: string;
+}
+
+export interface RailingElement {
+  id: string;
+  type: 'railing';
+  points: Point2D[];
+  height: number; // ex: 1.05m
+  style: RailingStyle; // bars | glass | parapet (mureta)
+  postSpacing: number; // ex: 1.20m
+  thickness?: number; // ex: 0.05m metálico ou 0.12m mureta
+  baseOffset?: number;
   levelId: string;
   typeName?: string;
   material?: string;
@@ -235,7 +306,9 @@ export type BIMElement =
   | WindowElement
   | FloorElement
   | RoofElement
+  | ColumnElement
   | StairElement
+  | RailingElement
   | RoomElement
   | RoomSeparatorElement
   | DimensionElement

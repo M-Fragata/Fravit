@@ -24,6 +24,8 @@ import {
   SHEET_DIMENSIONS,
   SCALE_RATIOS,
 } from '../../services/pdfExportService';
+import { computeInteriorLabelPoint } from '../../cad-core/geometry/roomDetection';
+import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 
 export const SheetView: React.FC = () => {
   const state = useBIM();
@@ -556,14 +558,25 @@ export const SheetView: React.FC = () => {
                   </button>
                 </div>
 
-                {/* Conteúdo Gráfico Técnico 2D em Escala Vetorial */}
+                {/* Conteúdo Gráfico Técnico 2D em Escala Vetorial (Filtrado pelo Nível da Viewport) */}
+                {(() => {
+                  const vpLevelId = vp.targetId || levels[0]?.id;
+                  const vpWalls = vp.type === 'plan' && vpLevelId ? elements.walls.filter((w) => w.levelId === vpLevelId) : elements.walls;
+                  const vpWindows = vp.type === 'plan' && vpLevelId ? elements.windows.filter((w) => w.levelId === vpLevelId) : elements.windows;
+                  const vpDoors = vp.type === 'plan' && vpLevelId ? elements.doors.filter((d) => d.levelId === vpLevelId) : elements.doors;
+                  const vpColumns = vp.type === 'plan' && vpLevelId ? elements.columns.filter((c) => c.levelId === vpLevelId) : elements.columns;
+                  const vpRailings = vp.type === 'plan' && vpLevelId ? elements.railings.filter((r) => r.levelId === vpLevelId) : elements.railings;
+                  const vpStairs = vp.type === 'plan' && vpLevelId ? elements.stairs.filter((s) => s.levelId === vpLevelId) : elements.stairs;
+                  const vpRooms = vp.type === 'plan' && vpLevelId ? elements.rooms.filter((rm) => rm.levelId === vpLevelId) : elements.rooms;
+
+                  return (
                 <svg
                   style={{ width: '100%', height: '100%', overflow: 'hidden' }}
                   viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                 >
                   <g transform={`translate(${vpWMm / 2}, ${vpHMm / 2})`}>
                     {/* Paredes em Planta Baixa com preenchimento forte de corte NBR */}
-                    {elements.walls.map((wall) => {
+                    {vpWalls.map((wall) => {
                       const sx = wall.start.x * mmPerMeter;
                       const sy = -wall.start.y * mmPerMeter;
                       const ex = wall.end.x * mmPerMeter;
@@ -583,9 +596,72 @@ export const SheetView: React.FC = () => {
                       );
                     })}
 
+                    {/* Pilares */}
+                    {vpColumns.map((col) => {
+                      const cx = col.position.x * mmPerMeter;
+                      const cy = -col.position.y * mmPerMeter;
+                      if (col.shape === 'circular') {
+                        return (
+                          <circle
+                            key={col.id}
+                            cx={cx}
+                            cy={cy}
+                            r={(col.width / 2) * mmPerMeter}
+                            fill="#0f172a"
+                            stroke="#0f172a"
+                            strokeWidth={0.4}
+                          />
+                        );
+                      }
+                      const w = col.width * mmPerMeter;
+                      const d = col.depth * mmPerMeter;
+                      return (
+                        <rect
+                          key={col.id}
+                          x={-w / 2}
+                          y={-d / 2}
+                          width={w}
+                          height={d}
+                          transform={`translate(${cx}, ${cy}) rotate(${-(col.rotation || 0)})`}
+                          fill="#0f172a"
+                        />
+                      );
+                    })}
+
+                    {/* Guarda-Corpos / Muretas */}
+                    {vpRailings.map((rl) =>
+                      rl.points.length >= 2 ? (
+                        <polyline
+                          key={rl.id}
+                          points={rl.points.map((pt) => `${pt.x * mmPerMeter},${-pt.y * mmPerMeter}`).join(' ')}
+                          fill="none"
+                          stroke="#475569"
+                          strokeWidth={Math.max(0.8, (rl.thickness || 0.08) * mmPerMeter)}
+                        />
+                      ) : null
+                    )}
+
+                    {/* Escadas */}
+                    {vpStairs.map((st) => {
+                      const geom = computeStairGeometry(st, levels);
+                      return (
+                        <g key={st.id}>
+                          {geom.blocks.map((b, bi) => (
+                            <polygon
+                              key={bi}
+                              points={b.corners.map((c) => `${c.x * mmPerMeter},${-c.y * mmPerMeter}`).join(' ')}
+                              fill="#f1f5f9"
+                              stroke="#475569"
+                              strokeWidth={0.4}
+                            />
+                          ))}
+                        </g>
+                      );
+                    })}
+
                     {/* Janelas */}
-                    {elements.windows.map((win) => {
-                      const host = elements.walls.find((w) => w.id === win.wallId);
+                    {vpWindows.map((win) => {
+                      const host = vpWalls.find((w) => w.id === win.wallId);
                       if (!host) return null;
                       const dx = host.end.x - host.start.x;
                       const dy = host.end.y - host.start.y;
@@ -617,8 +693,8 @@ export const SheetView: React.FC = () => {
                     })}
 
                     {/* Portas com arco de giro */}
-                    {elements.doors.map((door) => {
-                      const host = elements.walls.find((w) => w.id === door.wallId);
+                    {vpDoors.map((door) => {
+                      const host = vpWalls.find((w) => w.id === door.wallId);
                       if (!host) return null;
                       const dx = host.end.x - host.start.x;
                       const dy = host.end.y - host.start.y;
@@ -656,11 +732,12 @@ export const SheetView: React.FC = () => {
                       );
                     })}
 
-                    {/* Ambientes com Nome e m² */}
-                    {elements.rooms.map((room) => {
+                    {/* Ambientes com Nome e m² (em ponto interno real para cômodos em L/U) */}
+                    {vpRooms.map((room) => {
                       if (room.polygon.length < 3) return null;
-                      const cx = (room.polygon.reduce((acc, p) => acc + p.x, 0) / room.polygon.length) * mmPerMeter;
-                      const cy = -(room.polygon.reduce((acc, p) => acc + p.y, 0) / room.polygon.length) * mmPerMeter;
+                      const lp = computeInteriorLabelPoint(room.polygon);
+                      const cx = lp.x * mmPerMeter;
+                      const cy = -lp.y * mmPerMeter;
 
                       return (
                         <g key={room.id} transform={`translate(${cx}, ${cy})`}>
@@ -688,6 +765,8 @@ export const SheetView: React.FC = () => {
                     })}
                   </g>
                 </svg>
+                  );
+                })()}
 
                 {/* Rótulo Técnico Inferior Normativo (NBR 6492) */}
                 <div

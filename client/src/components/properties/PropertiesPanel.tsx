@@ -6,6 +6,10 @@ import type {
   WindowTypeItem,
   FloorTypeItem,
   RoofTypeItem,
+  RoofStyle,
+  StairLayout,
+  RailingStyle,
+  ColumnShape,
   ToolType,
   BIMElement,
   WallElement,
@@ -13,9 +17,14 @@ import type {
   WindowElement,
   FloorElement,
   RoofElement,
+  ColumnElement,
+  StairElement,
+  RailingElement,
   RoomElement,
   SectionElement,
 } from '../../cad-core/types';
+import { getVerticalBounds, getLevelAbove } from '../../cad-core/geometry/levelUtils';
+import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import {
   Sliders,
   Copy,
@@ -35,7 +44,9 @@ const CATEGORY_LABELS: Record<string, string> = {
   window: 'Janelas',
   floor: 'Pisos',
   roof: 'Telhados',
+  column: 'Pilares',
   stair: 'Escadas',
+  railing: 'Guarda-corpos',
   room: 'Ambientes',
   roomSeparator: 'Separadores',
   dimension: 'Cotas',
@@ -67,6 +78,7 @@ export const PropertiesPanel: React.FC = () => {
     defaults,
     levels,
     activeLevelId,
+    underlayLevelId,
     selectedElementIds,
     elements,
     wallTypes,
@@ -75,6 +87,8 @@ export const PropertiesPanel: React.FC = () => {
     floorTypes,
     roofTypes,
     stairTypes,
+    columnTypes,
+    railingTypes,
   } = useBIM();
 
   // Modal / Gaveta de Criação / Edição de Tipo (Type Properties do Revit)
@@ -95,7 +109,9 @@ export const PropertiesPanel: React.FC = () => {
     ...elements.windows,
     ...elements.floors,
     ...elements.roofs,
+    ...elements.columns,
     ...elements.stairs,
+    ...elements.railings,
     ...elements.rooms,
     ...elements.roomSeparators,
     ...elements.dimensions,
@@ -122,6 +138,9 @@ export const PropertiesPanel: React.FC = () => {
   const selectedWindows = sameTypeSelected && selectedElement?.type === 'window' ? (selectedElements as WindowElement[]) : [];
   const selectedFloors = sameTypeSelected && selectedElement?.type === 'floor' ? (selectedElements as FloorElement[]) : [];
   const selectedRoofs = sameTypeSelected && selectedElement?.type === 'roof' ? (selectedElements as RoofElement[]) : [];
+  const selectedColumns = sameTypeSelected && selectedElement?.type === 'column' ? (selectedElements as ColumnElement[]) : [];
+  const selectedStairs = sameTypeSelected && selectedElement?.type === 'stair' ? (selectedElements as StairElement[]) : [];
+  const selectedRailings = sameTypeSelected && selectedElement?.type === 'railing' ? (selectedElements as RailingElement[]) : [];
   const selectedRooms = sameTypeSelected && selectedElement?.type === 'room' ? (selectedElements as RoomElement[]) : [];
   const selectedSections = sameTypeSelected && selectedElement?.type === 'section' ? (selectedElements as SectionElement[]) : [];
 
@@ -415,7 +434,9 @@ export const PropertiesPanel: React.FC = () => {
           currentCategory === 'window' ||
           currentCategory === 'floor' ||
           currentCategory === 'roof' ||
-          currentCategory === 'stair') && (
+          currentCategory === 'column' ||
+          currentCategory === 'stair' ||
+          currentCategory === 'railing') && (
           <div
             style={{
               padding: '10px 12px',
@@ -629,23 +650,27 @@ export const PropertiesPanel: React.FC = () => {
 
             {/* Select de Telhado */}
             {currentCategory === 'roof' && (() => {
-              const commonRoofPitch = selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.pitch, 0.1) : (defaults.roof?.pitch || 10);
+              const commonRoofPitch = selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.pitch, 0.1) : (defaults.roof?.pitch ?? 30);
               const matchedRoofTypeId =
                 commonRoofPitch === ''
                   ? ''
-                  : roofTypes.find((rt) => Math.abs(rt.pitch - commonRoofPitch) < 0.1)?.id || roofTypes[0].id;
+                  : roofTypes.find((rt) => rt.id === defaults.roof?.typeId)?.id ||
+                    roofTypes.find((rt) => Math.abs(rt.pitch - commonRoofPitch) < 0.1)?.id ||
+                    roofTypes[0].id;
               return (
                 <select
                   value={matchedRoofTypeId}
                   onChange={(e) => {
                     const rt = roofTypes.find((t) => t.id === e.target.value);
                     if (rt) {
-                      bimStore.setRoofDefaults(rt.pitch, rt.overhang, rt.id);
+                      bimStore.setRoofDefaults(rt.pitch, rt.overhang, rt.id, { roofStyle: rt.roofStyle });
                       if (selectedRoofs.length > 0) {
                         bimStore.updateElements(selectedCategoryIds, 'roof', {
                           pitch: rt.pitch,
                           overhang: rt.overhang,
+                          roofStyle: rt.roofStyle,
                           typeName: rt.name,
+                          material: rt.material,
                         });
                       }
                     }
@@ -670,10 +695,72 @@ export const PropertiesPanel: React.FC = () => {
               );
             })()}
 
+            {/* Select de Pilar */}
+            {currentCategory === 'column' && (
+              <select
+                value={defaults.column.typeId || columnTypes[0]?.id}
+                onChange={(e) => {
+                  const ct = columnTypes.find((c) => c.id === e.target.value);
+                  if (ct) {
+                    bimStore.setColumnDefaults({
+                      shape: ct.shape,
+                      width: ct.width,
+                      depth: ct.depth,
+                      typeId: ct.id,
+                    });
+                    if (selectedColumns.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'column', {
+                        shape: ct.shape,
+                        width: ct.width,
+                        depth: ct.depth,
+                        typeName: ct.name,
+                        material: ct.material,
+                      });
+                    }
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  background: 'var(--bg-main)',
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-main)',
+                  fontSize: '11px',
+                  padding: '6px 8px',
+                  borderRadius: '4px',
+                }}
+              >
+                {columnTypes.map((ct) => (
+                  <option key={ct.id} value={ct.id}>
+                    {ct.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             {/* Select de Escada */}
             {currentCategory === 'stair' && (
               <select
-                value={stairTypes[0]?.id}
+                value={defaults.stair.typeId || stairTypes[0]?.id}
+                onChange={(e) => {
+                  const st = stairTypes.find((t) => t.id === e.target.value);
+                  if (st) {
+                    bimStore.setStairDefaults({
+                      width: st.width,
+                      riserHeight: st.riserHeight,
+                      treadDepth: st.treadDepth,
+                      typeId: st.id,
+                    });
+                    if (selectedStairs.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'stair', {
+                        width: st.width,
+                        riserHeight: st.riserHeight,
+                        treadDepth: st.treadDepth,
+                        typeName: st.name,
+                        material: st.material,
+                      });
+                    }
+                  }
+                }}
                 style={{
                   width: '100%',
                   background: 'var(--bg-main)',
@@ -687,6 +774,50 @@ export const PropertiesPanel: React.FC = () => {
                 {stairTypes.map((st) => (
                   <option key={st.id} value={st.id}>
                     {st.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {/* Select de Guarda-Corpo / Mureta */}
+            {currentCategory === 'railing' && (
+              <select
+                value={defaults.railing.typeId || railingTypes[0]?.id}
+                onChange={(e) => {
+                  const rt = railingTypes.find((t) => t.id === e.target.value);
+                  if (rt) {
+                    bimStore.setRailingDefaults({
+                      height: rt.height,
+                      style: rt.style,
+                      postSpacing: rt.postSpacing,
+                      thickness: rt.thickness,
+                      typeId: rt.id,
+                    });
+                    if (selectedRailings.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'railing', {
+                        height: rt.height,
+                        style: rt.style,
+                        postSpacing: rt.postSpacing,
+                        thickness: rt.thickness,
+                        typeName: rt.name,
+                        material: rt.material,
+                      });
+                    }
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  background: 'var(--bg-main)',
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-main)',
+                  fontSize: '11px',
+                  padding: '6px 8px',
+                  borderRadius: '4px',
+                }}
+              >
+                {railingTypes.map((rt) => (
+                  <option key={rt.id} value={rt.id}>
+                    {rt.name}
                   </option>
                 ))}
               </select>
@@ -802,17 +933,142 @@ export const PropertiesPanel: React.FC = () => {
             </select>
           </div>
 
-          {(currentCategory === 'wall' || currentCategory === 'door' || currentCategory === 'window') && (
-            <div>
-              <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
-                Restrição Superior (Top Constraint)
+          {/* Subjacência (Underlay) — Propriedade da Vista de Planta no Padrão Revit */}
+          {currentCategory === 'select' && (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(56, 189, 248, 0.05)',
+                border: '1px solid rgba(56, 189, 248, 0.22)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <label style={{ fontSize: '11px', color: 'var(--cad-cyan)', fontWeight: 600 }}>
+                Subjacência (Underlay — Piso Inferior)
               </label>
-              <select style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}>
-                <option value="unconnected">Não Conectada (Altura Livre)</option>
-                <option value="level_up">Conectada ao Nível Superior</option>
+              <select
+                value={underlayLevelId}
+                onChange={(e) => bimStore.setUnderlayLevelId(e.target.value)}
+                style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+              >
+                <option value="auto">Automático (Pavimento Abaixo)</option>
+                <option value="none">Nenhum (Ocultar outros pisos)</option>
+                {levels
+                  .filter((l) => l.id !== activeLevelId)
+                  .map((lvl) => (
+                    <option key={lvl.id} value={lvl.id}>
+                      Referência: {lvl.name} (+{lvl.elevation.toFixed(2)}m)
+                    </option>
+                  ))}
               </select>
+              <span style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.35 }}>
+                Exibe o pavimento de referência em cinza translúcido como guia ao desenhar pavimentos superiores.
+              </span>
             </div>
           )}
+
+          {/* Restrições Verticais Reais (Base Offset + Top Constraint + Top Offset) para Parede e Pilar */}
+          {(currentCategory === 'wall' || currentCategory === 'column') && (() => {
+            const isWall = currentCategory === 'wall';
+            const selItems: Array<WallElement | ColumnElement> = isWall ? selectedWalls : selectedColumns;
+            const defBaseOffset = isWall ? (defaults.wall.baseOffset ?? 0) : (defaults.column.baseOffset ?? 0);
+            const defTopLevel = isWall ? (defaults.wall.topLevelId ?? '') : (defaults.column.topLevelId ?? '');
+            const defTopOffset = isWall ? (defaults.wall.topOffset ?? 0) : (defaults.column.topOffset ?? 0);
+
+            const curBaseOffset = selItems.length > 0 ? getCommonNumber(selItems, (el) => el.baseOffset ?? 0) : defBaseOffset;
+            const curTopLevel = selItems.length > 0 ? getCommonString(selItems, (el) => el.topLevelId ?? '') : defTopLevel;
+            const curTopOffset = selItems.length > 0 ? getCommonNumber(selItems, (el) => el.topOffset ?? 0) : defTopOffset;
+            const refLevelId = selItems.length > 0 ? selItems[0].levelId : activeLevelId;
+            const refLvl = levels.find((l) => l.id === refLevelId);
+            const upperLevels = levels.filter((l) => l.elevation > (refLvl?.elevation ?? -Infinity) + 0.01);
+
+            return (
+              <>
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Deslocamento de Base (Base Offset, m)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    placeholder="<Varia>"
+                    value={curBaseOffset}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val)) return;
+                      if (isWall) {
+                        bimStore.setWallDefaults(defaults.wall.thickness, defaults.wall.height, undefined, { baseOffset: val });
+                        if (selectedWalls.length > 0) bimStore.updateElements(selectedCategoryIds, 'wall', { baseOffset: val });
+                      } else {
+                        bimStore.setColumnDefaults({ baseOffset: val });
+                        if (selectedColumns.length > 0) bimStore.updateElements(selectedCategoryIds, 'column', { baseOffset: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                  <span style={{ fontSize: '10px', color: 'var(--text-dim)', marginTop: 2, display: 'block' }}>
+                    Aceita valores negativos (ex: -0.90m p/ muros em desnível).
+                  </span>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Restrição Superior (Top Constraint)
+                  </label>
+                  <select
+                    value={curTopLevel}
+                    onChange={(e) => {
+                      const val = e.target.value || null;
+                      if (isWall) {
+                        bimStore.setWallDefaults(defaults.wall.thickness, defaults.wall.height, undefined, { topLevelId: val });
+                        if (selectedWalls.length > 0) bimStore.updateElements(selectedCategoryIds, 'wall', { topLevelId: val });
+                      } else {
+                        bimStore.setColumnDefaults({ topLevelId: val });
+                        if (selectedColumns.length > 0) bimStore.updateElements(selectedCategoryIds, 'column', { topLevelId: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                  >
+                    <option value="">Não Conectada (Altura Livre)</option>
+                    {upperLevels.map((ul) => (
+                      <option key={ul.id} value={ul.id}>
+                        Até o nível: {ul.name} (+{ul.elevation.toFixed(2)}m)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {curTopLevel && (
+                  <div>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Deslocamento Superior (Top Offset, m)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      placeholder="<Varia>"
+                      value={curTopOffset}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val)) return;
+                        if (isWall) {
+                          bimStore.setWallDefaults(defaults.wall.thickness, defaults.wall.height, undefined, { topOffset: val });
+                          if (selectedWalls.length > 0) bimStore.updateElements(selectedCategoryIds, 'wall', { topOffset: val });
+                        } else {
+                          bimStore.setColumnDefaults({ topOffset: val });
+                          if (selectedColumns.length > 0) bimStore.updateElements(selectedCategoryIds, 'column', { topOffset: val });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
 
         {/* 5. SEÇÃO DE DIMENSÕES (DIMENSIONS - PADRÃO REVIT) */}
@@ -847,28 +1103,62 @@ export const PropertiesPanel: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
-                  Altura Desconectada (m)
-                </label>
-                <input
-                  type="number"
-                  step="0.10"
-                  min="0.5"
-                  max="10.0"
-                  placeholder="<Varia>"
-                  value={selectedWalls.length > 0 ? getCommonNumber(selectedWalls, (w) => w.height) : defaults.wall.height}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (isNaN(val) || val < 0.2) return;
-                    bimStore.setWallDefaults(defaults.wall.thickness, val);
-                    if (selectedWalls.length > 0) {
-                      bimStore.updateElements(selectedCategoryIds, 'wall', { height: val });
-                    }
-                  }}
-                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
-                />
-              </div>
+              {(() => {
+                const isConnected =
+                  selectedWalls.length > 0
+                    ? selectedWalls.every((w) => Boolean(w.topLevelId))
+                    : Boolean(defaults.wall.topLevelId);
+                const computedH =
+                  selectedWalls.length > 0
+                    ? getVerticalBounds(selectedWalls[0], levels).height
+                    : getVerticalBounds(
+                        {
+                          levelId: activeLevelId,
+                          height: defaults.wall.height,
+                          baseOffset: defaults.wall.baseOffset,
+                          topLevelId: defaults.wall.topLevelId,
+                          topOffset: defaults.wall.topOffset,
+                        },
+                        levels
+                      ).height;
+
+                return (
+                  <div>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      {isConnected ? 'Altura Calculada (Conectada, m)' : 'Altura Desconectada (m)'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.10"
+                      min="0.2"
+                      max="15.0"
+                      disabled={isConnected}
+                      placeholder="<Varia>"
+                      value={
+                        isConnected
+                          ? Number(computedH.toFixed(2))
+                          : selectedWalls.length > 0
+                            ? getCommonNumber(selectedWalls, (w) => w.height)
+                            : defaults.wall.height
+                      }
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val) || val < 0.2) return;
+                        bimStore.setWallDefaults(defaults.wall.thickness, val);
+                        if (selectedWalls.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'wall', { height: val });
+                        }
+                      }}
+                      style={{
+                        width: '100%',
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: '11px',
+                        opacity: isConnected ? 0.65 : 1,
+                      }}
+                    />
+                  </div>
+                );
+              })()}
 
               {selectedWalls.length > 0 && (
                 <div style={{ padding: '6px 8px', background: 'rgba(255,255,255,0.02)', borderRadius: '3px', fontSize: '11px' }}>
@@ -1114,9 +1404,40 @@ export const PropertiesPanel: React.FC = () => {
             </>
           )}
 
-          {/* Dimensões do Telhado */}
+          {/* Dimensões do Telhado (1, 2, 4 Águas, Plano, Beiral, Direção e Altura de Base) */}
           {currentCategory === 'roof' && (
             <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Tipo de Caimento (Águas)
+                </label>
+                <select
+                  value={
+                    selectedRoofs.length > 0
+                      ? getCommonString(selectedRoofs, (r) => r.roofStyle || (r.pitch <= 3 ? 'flat' : 'hip'))
+                      : (defaults.roof?.roofStyle || 'hip')
+                  }
+                  onChange={(e) => {
+                    const style = e.target.value as RoofStyle;
+                    if (!style) return;
+                    bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, { roofStyle: style });
+                    if (selectedRoofs.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'roof', { roofStyle: style });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  {selectedRoofs.length > 0 &&
+                    getCommonString(selectedRoofs, (r) => r.roofStyle || (r.pitch <= 3 ? 'flat' : 'hip')) === '' && (
+                      <option value="">— &lt;Varia&gt; —</option>
+                    )}
+                  <option value="hip">4 Águas (Quatro Águas c/ Cumeeira)</option>
+                  <option value="gable">2 Águas (Duas Águas c/ Oitão)</option>
+                  <option value="shed">1 Água (Meia-Água)</option>
+                  <option value="flat">Laje Plana / Impermeabilizada</option>
+                </select>
+              </div>
+
               <div style={{ display: 'flex', gap: 8 }}>
                 <div style={{ flex: 1 }}>
                   <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
@@ -1125,12 +1446,14 @@ export const PropertiesPanel: React.FC = () => {
                   <input
                     type="number"
                     step="1"
+                    min="0"
+                    max="100"
                     placeholder="<Varia>"
-                    value={selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.pitch, 0.1) : defaults.roof?.pitch || 10}
+                    value={selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.pitch, 0.1) : defaults.roof?.pitch ?? 30}
                     onChange={(e) => {
                       const val = parseFloat(e.target.value);
                       if (isNaN(val) || val < 0) return;
-                      bimStore.setRoofDefaults(val, defaults.roof?.overhang || 0.6);
+                      bimStore.setRoofDefaults(val, defaults.roof?.overhang ?? 0.6);
                       if (selectedRoofs.length > 0) {
                         bimStore.updateElements(selectedCategoryIds, 'roof', { pitch: val });
                       }
@@ -1145,14 +1468,432 @@ export const PropertiesPanel: React.FC = () => {
                   <input
                     type="number"
                     step="0.05"
+                    min="0"
                     placeholder="<Varia>"
-                    value={selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.overhang) : defaults.roof?.overhang || 0.6}
+                    value={selectedRoofs.length > 0 ? getCommonNumber(selectedRoofs, (r) => r.overhang) : defaults.roof?.overhang ?? 0.6}
                     onChange={(e) => {
                       const val = parseFloat(e.target.value);
                       if (isNaN(val) || val < 0) return;
-                      bimStore.setRoofDefaults(defaults.roof?.pitch || 10, val);
+                      bimStore.setRoofDefaults(defaults.roof?.pitch ?? 30, val);
                       if (selectedRoofs.length > 0) {
                         bimStore.updateElements(selectedCategoryIds, 'roof', { overhang: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Orientação da Água / Cumeeira
+                </label>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {[0, 90, 180, 270].map((deg) => {
+                    const curDeg =
+                      selectedRoofs.length > 0
+                        ? getCommonNumber(selectedRoofs, (r) => r.slopeDirectionDeg ?? 0, 0.5)
+                        : (defaults.roof?.slopeDirectionDeg ?? 0);
+                    const isAct = curDeg === deg;
+                    return (
+                      <button
+                        key={deg}
+                        onClick={() => {
+                          bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, { slopeDirectionDeg: deg });
+                          if (selectedRoofs.length > 0) {
+                            bimStore.updateElements(selectedCategoryIds, 'roof', { slopeDirectionDeg: deg });
+                          }
+                        }}
+                        style={{
+                          flex: 1,
+                          padding: '4px 0',
+                          fontSize: '11px',
+                          fontFamily: 'var(--font-mono)',
+                          borderRadius: '4px',
+                          background: isAct ? 'rgba(37, 99, 235, 0.25)' : 'var(--bg-main)',
+                          border: `1px solid ${isAct ? 'var(--cad-blue)' : 'var(--border-color)'}`,
+                          color: isAct ? 'var(--cad-cyan)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {deg}°
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Altura de Base no Nível (m)
+                </label>
+                <input
+                  type="number"
+                  step="0.10"
+                  placeholder="Pé-direito do nível"
+                  value={
+                    selectedRoofs.length > 0
+                      ? getCommonNumber(
+                          selectedRoofs,
+                          (r) => r.baseOffset ?? (levels.find((l) => l.id === r.levelId)?.height || 2.8)
+                        )
+                      : (defaults.roof?.baseOffset ?? (levels.find((l) => l.id === activeLevelId)?.height || 2.8))
+                  }
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (isNaN(val)) return;
+                    bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, { baseOffset: val });
+                    if (selectedRoofs.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'roof', { baseOffset: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                />
+              </div>
+            </>
+          )}
+
+          {/* Dimensões do Pilar (Column) */}
+          {currentCategory === 'column' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Seção Transversal
+                </label>
+                <select
+                  value={selectedColumns.length > 0 ? getCommonString(selectedColumns, (c) => c.shape) : defaults.column.shape}
+                  onChange={(e) => {
+                    const shape = e.target.value as ColumnShape;
+                    if (!shape) return;
+                    bimStore.setColumnDefaults({ shape });
+                    if (selectedColumns.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'column', { shape });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="rectangular">Retangular / Quadrado</option>
+                  <option value="circular">Circular (Ø)</option>
+                </select>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    {(selectedColumns[0]?.shape || defaults.column.shape) === 'circular' ? 'Diâmetro (m)' : 'Largura X (m)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.10"
+                    placeholder="<Varia>"
+                    value={selectedColumns.length > 0 ? getCommonNumber(selectedColumns, (c) => c.width) : defaults.column.width}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val < 0.08) return;
+                      const isCirc = (selectedColumns[0]?.shape || defaults.column.shape) === 'circular';
+                      bimStore.setColumnDefaults(isCirc ? { width: val, depth: val } : { width: val });
+                      if (selectedColumns.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'column', isCirc ? { width: val, depth: val } : { width: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+                {(selectedColumns[0]?.shape || defaults.column.shape) !== 'circular' && (
+                  <div style={{ flex: 1 }}>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Profundidade Y (m)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.10"
+                      placeholder="<Varia>"
+                      value={selectedColumns.length > 0 ? getCommonNumber(selectedColumns, (c) => c.depth) : defaults.column.depth}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val) || val < 0.08) return;
+                        bimStore.setColumnDefaults({ depth: val });
+                        if (selectedColumns.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'column', { depth: val });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Altura (m)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.10"
+                    min="0.3"
+                    disabled={selectedColumns.length > 0 ? selectedColumns.every((c) => Boolean(c.topLevelId)) : Boolean(defaults.column.topLevelId)}
+                    placeholder="<Varia>"
+                    value={selectedColumns.length > 0 ? getCommonNumber(selectedColumns, (c) => getVerticalBounds(c, levels).height) : defaults.column.height}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val < 0.2) return;
+                      bimStore.setColumnDefaults({ height: val });
+                      if (selectedColumns.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'column', { height: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Rotação (°)
+                  </label>
+                  <input
+                    type="number"
+                    step="15"
+                    placeholder="<Varia>"
+                    value={selectedColumns.length > 0 ? getCommonNumber(selectedColumns, (c) => c.rotation || 0, 0.5) : 0}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val)) return;
+                      if (selectedColumns.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'column', { rotation: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Dimensões da Escada (Reta, L, U + Desnível Real + Corrimão) */}
+          {currentCategory === 'stair' && (() => {
+            const curLayout =
+              selectedStairs.length > 0
+                ? getCommonString(selectedStairs, (s) => s.layout || 'straight')
+                : defaults.stair.layout;
+            const curTurn =
+              selectedStairs.length > 0
+                ? getCommonString(selectedStairs, (s) => s.turnDirection || 'right')
+                : defaults.stair.turnDirection;
+            const curWidth =
+              selectedStairs.length > 0 ? getCommonNumber(selectedStairs, (s) => s.width) : defaults.stair.width;
+            const defaultRise =
+              getLevelAbove(levels, selectedStairs[0]?.levelId || activeLevelId)?.elevation !== undefined
+                ? (getLevelAbove(levels, selectedStairs[0]?.levelId || activeLevelId)!.elevation -
+                    (levels.find((l) => l.id === (selectedStairs[0]?.levelId || activeLevelId))?.elevation || 0))
+                : (levels.find((l) => l.id === activeLevelId)?.height || 2.8);
+            const curRise =
+              selectedStairs.length > 0
+                ? getCommonNumber(selectedStairs, (s) => s.totalRise ?? defaultRise)
+                : (defaults.stair.totalRise ?? defaultRise);
+            const curHasRail =
+              selectedStairs.length > 0
+                ? selectedStairs.every((s) => s.hasRailing !== false)
+                : defaults.stair.hasRailing;
+            const sampleGeom =
+              selectedStairs.length > 0 ? computeStairGeometry(selectedStairs[0], levels) : null;
+
+            return (
+              <>
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Formato da Escada
+                  </label>
+                  <select
+                    value={curLayout}
+                    onChange={(e) => {
+                      const layout = e.target.value as StairLayout;
+                      if (!layout) return;
+                      bimStore.setStairDefaults({ layout });
+                      if (selectedStairs.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'stair', { layout });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                  >
+                    <option value="straight">Lance Reto Único</option>
+                    <option value="l-shaped">Em L com Patamar</option>
+                    <option value="u-shaped">Em U com Patamar Duplo</option>
+                  </select>
+                </div>
+
+                {(curLayout === 'l-shaped' || curLayout === 'u-shaped') && (
+                  <div>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Sentido da Curva (Atalho: Espaço)
+                    </label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {(['left', 'right'] as const).map((dir) => (
+                        <button
+                          key={dir}
+                          onClick={() => {
+                            bimStore.setStairDefaults({ turnDirection: dir });
+                            if (selectedStairs.length > 0) {
+                              bimStore.updateElements(selectedCategoryIds, 'stair', { turnDirection: dir });
+                            }
+                          }}
+                          style={{
+                            flex: 1,
+                            padding: '5px 8px',
+                            fontSize: '11px',
+                            borderRadius: '4px',
+                            background: curTurn === dir ? 'rgba(37, 99, 235, 0.25)' : 'var(--bg-main)',
+                            border: `1px solid ${curTurn === dir ? 'var(--cad-blue)' : 'var(--border-color)'}`,
+                            color: curTurn === dir ? 'var(--cad-cyan)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {dir === 'left' ? 'Esquerda' : 'Direita'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ flex: 1 }}>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Largura (m)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.60"
+                      placeholder="<Varia>"
+                      value={curWidth}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val) || val < 0.5) return;
+                        bimStore.setStairDefaults({ width: val });
+                        if (selectedStairs.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'stair', { width: val });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Desnível Total (m)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.20"
+                      placeholder="<Varia>"
+                      value={curRise === '' ? '' : Number(curRise.toFixed(2))}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val) || val < 0.2) return;
+                        bimStore.setStairDefaults({ totalRise: val });
+                        if (selectedStairs.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'stair', { totalRise: val, topLevelId: null });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '11px', color: 'var(--text-main)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={curHasRail}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      bimStore.setStairDefaults({ hasRailing: checked });
+                      if (selectedStairs.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'stair', { hasRailing: checked });
+                      }
+                    }}
+                  />
+                  <span>Incluir guarda-corpo / corrimão 3D</span>
+                </label>
+
+                {sampleGeom && (
+                  <div style={{ padding: '7px 10px', background: 'rgba(56, 189, 248, 0.08)', borderRadius: '4px', border: '1px solid rgba(56, 189, 248, 0.2)', fontSize: '11px', fontFamily: 'var(--font-mono)' }}>
+                    <div style={{ color: 'var(--cad-cyan)', fontWeight: 700 }}>
+                      {sampleGeom.stepsCount} degraus • H={sampleGeom.totalRise.toFixed(2)}m
+                    </div>
+                    <div style={{ color: 'var(--text-muted)', fontSize: '10px', marginTop: 2 }}>
+                      Espelho {(sampleGeom.actualRiser * 100).toFixed(1)}cm • Piso {(sampleGeom.treadDepth * 100).toFixed(1)}cm
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
+          {/* Dimensões do Guarda-Corpo / Mureta (Railing) */}
+          {currentCategory === 'railing' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Estilo Construtivo
+                </label>
+                <select
+                  value={selectedRailings.length > 0 ? getCommonString(selectedRailings, (r) => r.style) : defaults.railing.style}
+                  onChange={(e) => {
+                    const style = e.target.value as RailingStyle;
+                    if (!style) return;
+                    const defaultThick = style === 'parapet' ? 0.12 : 0.05;
+                    bimStore.setRailingDefaults({ style, thickness: defaultThick });
+                    if (selectedRailings.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'railing', { style, thickness: defaultThick });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="parapet">Mureta / Parapeito Alvenaria</option>
+                  <option value="glass">Vidro Temperado + Inox</option>
+                  <option value="bars">Gradil Metálico (Barras)</option>
+                </select>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Altura (m)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.40"
+                    max="2.50"
+                    placeholder="<Varia>"
+                    value={selectedRailings.length > 0 ? getCommonNumber(selectedRailings, (r) => r.height) : defaults.railing.height}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val < 0.3) return;
+                      bimStore.setRailingDefaults({ height: val });
+                      if (selectedRailings.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'railing', { height: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Espessura (m)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.03"
+                    max="0.40"
+                    placeholder="<Varia>"
+                    value={selectedRailings.length > 0 ? getCommonNumber(selectedRailings, (r) => r.thickness || 0.05) : defaults.railing.thickness}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val < 0.02) return;
+                      bimStore.setRailingDefaults({ thickness: val });
+                      if (selectedRailings.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'railing', { thickness: val });
                       }
                     }}
                     style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}

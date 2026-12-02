@@ -9,12 +9,20 @@ import type {
   FloorTypeItem,
   RoofTypeItem,
   StairTypeItem,
+  ColumnTypeItem,
+  RailingTypeItem,
+  RoofStyle,
+  StairLayout,
+  RailingStyle,
+  ColumnShape,
   WallElement,
   DoorElement,
   WindowElement,
   FloorElement,
   RoofElement,
+  ColumnElement,
   StairElement,
+  RailingElement,
   RoomElement,
   RoomSeparatorElement,
   DimensionElement,
@@ -42,6 +50,7 @@ export interface BIMState {
   sheets: Sheet[];
   openViewTabs: OpenViewTab[];
   activeTabId: string;
+  underlayLevelId: string; // 'auto' (nível abaixo) | 'none' | '<levelId>'
   selectedElementIds: string[];
   snapConfig: SnapConfig;
 
@@ -52,14 +61,19 @@ export interface BIMState {
   floorTypes: FloorTypeItem[];
   roofTypes: RoofTypeItem[];
   stairTypes: StairTypeItem[];
+  columnTypes: ColumnTypeItem[];
+  railingTypes: RailingTypeItem[];
 
   // Parâmetros padrão de criação
   defaults: {
-    wall: { thickness: number; height: number; typeId?: string };
+    wall: { thickness: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
     door: { width: number; height: number; typeId?: string };
     window: { width: number; height: number; sillHeight: number; typeId?: string };
     floor: { thickness: number; typeId?: string };
-    roof: { pitch: number; overhang: number; typeId?: string };
+    roof: { pitch: number; overhang: number; roofStyle?: RoofStyle; slopeDirectionDeg?: number; baseOffset?: number; typeId?: string };
+    column: { shape: ColumnShape; width: number; depth: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
+    stair: { width: number; riserHeight: number; treadDepth: number; layout: StairLayout; turnDirection: 'left' | 'right'; totalRise?: number; hasRailing: boolean; typeId?: string };
+    railing: { height: number; style: RailingStyle; postSpacing: number; thickness: number; baseOffset?: number; typeId?: string };
   };
 
   elements: {
@@ -68,7 +82,9 @@ export interface BIMState {
     windows: WindowElement[];
     floors: FloorElement[];
     roofs: RoofElement[];
+    columns: ColumnElement[];
     stairs: StairElement[];
+    railings: RailingElement[];
     rooms: RoomElement[];
     roomSeparators: RoomSeparatorElement[];
     dimensions: DimensionElement[];
@@ -116,16 +132,31 @@ const initialFloorTypes: FloorTypeItem[] = [
 ];
 
 const initialRoofTypes: RoofTypeItem[] = [
-  { id: 'rt-cer-30', name: 'Telhado Cerâmico Colonial (Inclinação 30% • Beiral 0.60m)', pitch: 30, overhang: 0.60, material: 'Telha Cerâmica Vermelha' },
-  { id: 'rt-met-10', name: 'Telhado Fibrocimento / Metálico (Inclinação 10% • Beiral 0.50m)', pitch: 10, overhang: 0.50, material: 'Telha Aluzinco Trapezoidal' },
-  { id: 'rt-sand-5', name: 'Telha Termoacústica Sandwich (Inclinação 5% • Beiral 0.30m)', pitch: 5, overhang: 0.30, material: 'Telha Sandwich EPS' },
-  { id: 'rt-laje-2', name: 'Laje Plana Impermeabilizada (Inclinação 2% • Beiral 0.00m)', pitch: 2, overhang: 0.00, material: 'Manta Asfáltica + Argamassa de Proteção' },
+  { id: 'rt-cer-30', name: 'Telhado Cerâmico 4 Águas (30% • Beiral 0.60m)', pitch: 30, overhang: 0.60, roofStyle: 'hip', material: 'Telha Cerâmica Vermelha' },
+  { id: 'rt-cer-2a', name: 'Telhado Cerâmico 2 Águas (30% • Beiral 0.60m)', pitch: 30, overhang: 0.60, roofStyle: 'gable', material: 'Telha Cerâmica Colonial' },
+  { id: 'rt-met-10', name: 'Telhado Fibrocimento / Metálico 1 Água (10% • Beiral 0.50m)', pitch: 10, overhang: 0.50, roofStyle: 'shed', material: 'Telha Aluzinco Trapezoidal' },
+  { id: 'rt-sand-5', name: 'Telha Termoacústica 1 Água (20% • Beiral 0.40m)', pitch: 20, overhang: 0.40, roofStyle: 'shed', material: 'Telha Sandwich EPS' },
+  { id: 'rt-laje-2', name: 'Laje Plana Impermeabilizada (2% • Beiral 0.00m)', pitch: 2, overhang: 0.00, roofStyle: 'flat', material: 'Manta Asfáltica + Argamassa de Proteção' },
 ];
 
 const initialStairTypes: StairTypeItem[] = [
   { id: 'st-conc', name: 'Escada Moldada em Concreto (Piso 28cm • Espelho 17.5cm)', width: 0.90, riserHeight: 0.175, treadDepth: 0.28, material: 'Concreto com Revestimento Granito' },
   { id: 'st-met', name: 'Escada Metálica Industrial (Piso 26cm • Espelho 18cm)', width: 0.80, riserHeight: 0.18, treadDepth: 0.26, material: 'Aço Estrutural com Chapa Xadrez' },
   { id: 'st-mad', name: 'Escada de Madeira Nobre (Piso 30cm • Espelho 17cm)', width: 1.00, riserHeight: 0.17, treadDepth: 0.30, material: 'Madeira Maciça Ipê' },
+];
+
+const initialColumnTypes: ColumnTypeItem[] = [
+  { id: 'col-15x15', name: 'Pilar Concreto 15×15 cm', shape: 'rectangular', width: 0.15, depth: 0.15, material: 'Concreto Armado FCK 25MPa' },
+  { id: 'col-20x20', name: 'Pilar Concreto 20×20 cm', shape: 'rectangular', width: 0.20, depth: 0.20, material: 'Concreto Armado FCK 25MPa' },
+  { id: 'col-15x30', name: 'Pilar Retangular 15×30 cm', shape: 'rectangular', width: 0.15, depth: 0.30, material: 'Concreto Armado FCK 30MPa' },
+  { id: 'col-circ-20', name: 'Pilar Circular Ø20 cm', shape: 'circular', width: 0.20, depth: 0.20, material: 'Concreto Aparente' },
+  { id: 'col-met-15', name: 'Pilar Metálico 15×15 cm', shape: 'rectangular', width: 0.15, depth: 0.15, material: 'Aço Estrutural ASTM A36' },
+];
+
+const initialRailingTypes: RailingTypeItem[] = [
+  { id: 'rl-parapet', name: 'Mureta / Parapeito Alvenaria (H=1.05m)', height: 1.05, style: 'parapet', postSpacing: 1.5, thickness: 0.12, material: 'Alvenaria com Pintura Acrílica' },
+  { id: 'rl-glass', name: 'Guarda-Corpo Vidro + Inox (H=1.05m)', height: 1.05, style: 'glass', postSpacing: 1.2, thickness: 0.05, material: 'Vidro Temperado 10mm + Inox' },
+  { id: 'rl-bars', name: 'Guarda-Corpo Metálico Gradil (H=1.05m)', height: 1.05, style: 'bars', postSpacing: 1.1, thickness: 0.05, material: 'Tubo Metálico Preto Fosco' },
 ];
 
 const initialBimState: BIMState = {
@@ -181,6 +212,7 @@ const initialBimState: BIMState = {
     },
   ],
   activeTabId: 'plan:lvl-ground',
+  underlayLevelId: 'auto',
   selectedElementIds: [],
   snapConfig: {
     gridSnap: true,
@@ -196,12 +228,17 @@ const initialBimState: BIMState = {
   floorTypes: initialFloorTypes,
   roofTypes: initialRoofTypes,
   stairTypes: initialStairTypes,
+  columnTypes: initialColumnTypes,
+  railingTypes: initialRailingTypes,
   defaults: {
-    wall: { thickness: 0.15, height: 2.8, typeId: 'wt-15-comum' },
+    wall: { thickness: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'wt-15-comum' },
     door: { width: 0.8, height: 2.1, typeId: 'dt-p80' },
     window: { width: 1.2, height: 1.0, sillHeight: 1.1, typeId: 'wt-j120' },
     floor: { thickness: 0.15, typeId: 'ft-laje-15' },
-    roof: { pitch: 10, overhang: 0.6, typeId: 'rt-met-10' },
+    roof: { pitch: 30, overhang: 0.6, roofStyle: 'hip', slopeDirectionDeg: 0, typeId: 'rt-cer-30' },
+    column: { shape: 'rectangular', width: 0.15, depth: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'col-15x15' },
+    stair: { width: 0.9, riserHeight: 0.175, treadDepth: 0.28, layout: 'straight', turnDirection: 'right', hasRailing: true, typeId: 'st-conc' },
+    railing: { height: 1.05, style: 'parapet', postSpacing: 1.2, thickness: 0.12, baseOffset: 0, typeId: 'rl-parapet' },
   },
   elements: {
     walls: [
@@ -215,7 +252,9 @@ const initialBimState: BIMState = {
     windows: [],
     floors: [],
     roofs: [],
+    columns: [],
     stairs: [],
+    railings: [],
     rooms: [],
     roomSeparators: [],
     dimensions: [],
@@ -477,6 +516,11 @@ export const bimStore = {
     emitChange();
   },
 
+  setUnderlayLevelId: (mode: string) => {
+    currentState = { ...currentState, underlayLevelId: mode };
+    emitChange();
+  },
+
   toggleOrtho: () => {
     currentState = {
       ...currentState,
@@ -521,12 +565,23 @@ export const bimStore = {
     emitChange();
   },
 
-  setWallDefaults: (thickness: number, height: number, typeId?: string) => {
+  setWallDefaults: (
+    thickness: number,
+    height: number,
+    typeId?: string,
+    extra?: { baseOffset?: number; topLevelId?: string | null; topOffset?: number }
+  ) => {
     currentState = {
       ...currentState,
       defaults: {
         ...currentState.defaults,
-        wall: { thickness, height, typeId: typeId || currentState.defaults.wall.typeId },
+        wall: {
+          ...currentState.defaults.wall,
+          thickness,
+          height,
+          typeId: typeId || currentState.defaults.wall.typeId,
+          ...(extra ?? {}),
+        },
       },
     };
     emitChange();
@@ -565,13 +620,73 @@ export const bimStore = {
     emitChange();
   },
 
-  setRoofDefaults: (pitch: number, overhang: number, typeId?: string) => {
+  setRoofDefaults: (
+    pitch: number,
+    overhang: number,
+    typeId?: string,
+    extra?: { roofStyle?: RoofStyle; slopeDirectionDeg?: number; baseOffset?: number }
+  ) => {
     currentState = {
       ...currentState,
       defaults: {
         ...currentState.defaults,
-        roof: { pitch, overhang, typeId: typeId || currentState.defaults.roof.typeId },
+        roof: {
+          ...currentState.defaults.roof,
+          pitch,
+          overhang,
+          typeId: typeId || currentState.defaults.roof.typeId,
+          ...(extra ?? {}),
+        },
       },
+    };
+    emitChange();
+  },
+
+  setColumnDefaults: (patch: Partial<BIMState['defaults']['column']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        column: { ...currentState.defaults.column, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setStairDefaults: (patch: Partial<BIMState['defaults']['stair']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        stair: { ...currentState.defaults.stair, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setRailingDefaults: (patch: Partial<BIMState['defaults']['railing']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        railing: { ...currentState.defaults.railing, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  addColumnType: (type: ColumnTypeItem) => {
+    currentState = {
+      ...currentState,
+      columnTypes: [...currentState.columnTypes, type],
+    };
+    emitChange();
+  },
+
+  addRailingType: (type: RailingTypeItem) => {
+    currentState = {
+      ...currentState,
+      railingTypes: [...currentState.railingTypes, type],
     };
     emitChange();
   },
@@ -650,7 +765,9 @@ export const bimStore = {
       windows: elementType === 'window' ? mapList(currentState.elements.windows) : currentState.elements.windows,
       floors: elementType === 'floor' ? mapList(currentState.elements.floors) : currentState.elements.floors,
       roofs: elementType === 'roof' ? mapList(currentState.elements.roofs) : currentState.elements.roofs,
+      columns: elementType === 'column' ? mapList(currentState.elements.columns) : currentState.elements.columns,
       stairs: elementType === 'stair' ? mapList(currentState.elements.stairs) : currentState.elements.stairs,
+      railings: elementType === 'railing' ? mapList(currentState.elements.railings) : currentState.elements.railings,
       rooms: elementType === 'room' ? mapList(currentState.elements.rooms) : currentState.elements.rooms,
       roomSeparators: elementType === 'roomSeparator' ? mapList(currentState.elements.roomSeparators) : currentState.elements.roomSeparators,
       dimensions: syncedDimensions,
@@ -748,6 +865,16 @@ export const bimStore = {
       return rf;
     });
 
+    const newColumns = currentState.elements.columns.map((col) => {
+      if (idSet.has(col.id)) {
+        return {
+          ...col,
+          position: { x: col.position.x + delta.x, y: col.position.y + delta.y },
+        };
+      }
+      return col;
+    });
+
     const newStairs = currentState.elements.stairs.map((st) => {
       if (idSet.has(st.id)) {
         return {
@@ -757,6 +884,16 @@ export const bimStore = {
         };
       }
       return st;
+    });
+
+    const newRailings = currentState.elements.railings.map((rl) => {
+      if (idSet.has(rl.id)) {
+        return {
+          ...rl,
+          points: rl.points.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y })),
+        };
+      }
+      return rl;
     });
 
     const newRooms = currentState.elements.rooms.map((rm) => {
@@ -803,7 +940,9 @@ export const bimStore = {
         roomSeparators: newSeparators,
         floors: newFloors,
         roofs: newRoofs,
+        columns: newColumns,
         stairs: newStairs,
+        railings: newRailings,
         rooms: newRooms,
         dimensions: syncedDimensions,
         sections: newSections,
@@ -945,7 +1084,9 @@ export const bimStore = {
         windows: nextWindows,
         floors: filterList(currentState.elements.floors),
         roofs: filterList(currentState.elements.roofs),
+        columns: filterList(currentState.elements.columns),
         stairs: filterList(currentState.elements.stairs),
+        railings: filterList(currentState.elements.railings),
         rooms: filterList(currentState.elements.rooms),
         roomSeparators: filterList(currentState.elements.roomSeparators),
         dimensions: syncedDimensions,
@@ -1094,12 +1235,48 @@ export const bimStore = {
     emitChange();
   },
 
+  // Adição de Pilar / Coluna
+  addColumn: (col: ColumnElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    const newElements = {
+      ...currentState.elements,
+      columns: [...currentState.elements.columns, col],
+    };
+    currentState = {
+      ...currentState,
+      elements: newElements,
+      history: {
+        past: [...currentState.history.past, currentClone],
+        future: [],
+      },
+    };
+    emitChange();
+  },
+
   // Adição de Escada
   addStair: (stair: StairElement) => {
     const currentClone = structuredClone(currentState.elements);
     const newElements = {
       ...currentState.elements,
       stairs: [...currentState.elements.stairs, stair],
+    };
+    currentState = {
+      ...currentState,
+      elements: newElements,
+      history: {
+        past: [...currentState.history.past, currentClone],
+        future: [],
+      },
+    };
+    emitChange();
+  },
+
+  // Adição de Guarda-Corpo / Mureta
+  addRailing: (railing: RailingElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    const newElements = {
+      ...currentState.elements,
+      railings: [...currentState.elements.railings, railing],
     };
     currentState = {
       ...currentState,
@@ -1270,7 +1447,9 @@ export const bimStore = {
         windows: reassign(currentState.elements.windows),
         floors: reassign(currentState.elements.floors),
         roofs: reassign(currentState.elements.roofs),
+        columns: reassign(currentState.elements.columns),
         stairs: reassign(currentState.elements.stairs),
+        railings: reassign(currentState.elements.railings),
         rooms: reassign(currentState.elements.rooms),
         roomSeparators: reassign(currentState.elements.roomSeparators),
         dimensions: reassign(currentState.elements.dimensions),
@@ -1355,7 +1534,9 @@ export const bimStore = {
         windows: bimData.elements?.windows || [],
         floors: bimData.elements?.floors || [],
         roofs: bimData.elements?.roofs || [],
+        columns: bimData.elements?.columns || [],
         stairs: bimData.elements?.stairs || [],
+        railings: bimData.elements?.railings || [],
         rooms: bimData.elements?.rooms || [],
         roomSeparators: bimData.elements?.roomSeparators || [],
         dimensions: bimData.elements?.dimensions || [],

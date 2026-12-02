@@ -9,19 +9,22 @@ import type {
   WindowElement,
   FloorElement,
   RoofElement,
+  ColumnElement,
   StairElement,
+  RailingElement,
   RoomElement,
   RoomSeparatorElement,
   DimensionElement,
   DimensionReference,
   SectionElement,
 } from '../../cad-core/types';
+import { findNearestHostWall } from '../../cad-core/geometry/wallGeometry';
+import { computeRoofOverlay2D } from '../../cad-core/geometry/roofGeometry';
+import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import {
-  findNearestHostWall,
-  computePolygonArea,
-  detectClosedRoomPolygon,
-  computeStairParameters,
-} from '../../cad-core/geometry/wallGeometry';
+  detectClosedRoomPlanar,
+  computeInteriorLabelPoint,
+} from '../../cad-core/geometry/roomDetection';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
 import {
   calculateStretchedWall,
@@ -142,11 +145,26 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const state = useBIM();
-  const { activeTool, drawMode, activeLevelId, elements, snapConfig, defaults, selectedElementIds } = state;
+  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds } = state;
+
+  // Isolamento estrito por pavimento na Planta 2D (Cortes são planos globais visíveis em todos os níveis)
+  const levelWalls = elements.walls.filter((w) => w.levelId === activeLevelId);
+  const levelDoors = elements.doors.filter((d) => d.levelId === activeLevelId);
+  const levelWindows = elements.windows.filter((w) => w.levelId === activeLevelId);
+  const levelFloors = elements.floors.filter((f) => f.levelId === activeLevelId);
+  const levelRoofs = elements.roofs.filter((r) => r.levelId === activeLevelId);
+  const levelColumns = elements.columns.filter((c) => c.levelId === activeLevelId);
+  const levelStairs = elements.stairs.filter((s) => s.levelId === activeLevelId);
+  const levelRailings = elements.railings.filter((r) => r.levelId === activeLevelId);
+  const levelRooms = elements.rooms.filter((rm) => rm.levelId === activeLevelId);
+  const levelSeparators = elements.roomSeparators.filter((s) => s.levelId === activeLevelId);
+  const levelDimensions = elements.dimensions.filter((d) => d.levelId === activeLevelId);
 
   // Estados de desenho interativo
   const [drawingStart, setDrawingStart] = useState<Point2D | null>(null);
   const [polygonPoints, setPolygonPoints] = useState<Point2D[]>([]);
+  const [railingPoints, setRailingPoints] = useState<Point2D[]>([]);
+  const [columnRotation, setColumnRotation] = useState<number>(0);
   const [currentSnapped, setCurrentSnapped] = useState<SnapResult | null>(null);
   const [numericInput, setNumericInput] = useState<string>('');
   const [doorFlipFacing, setDoorFlipFacing] = useState<boolean>(false);
@@ -432,8 +450,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       // I. ELEMENTOS BIM EXISTENTES (2D NBR)
       // ==========================================
 
-      // A. Pisos Existentes (Hachura / Preenchimento Sutil)
-      elements.floors.forEach((fl) => {
+      // A. Pisos Existentes (Hachura / Preenchimento Sutil - Filtrado por Nível)
+      levelFloors.forEach((fl) => {
         if (fl.polygon.length < 3) return;
         ctx.beginPath();
         const start = worldToScreen(fl.polygon[0].x, fl.polygon[0].y);
@@ -450,27 +468,172 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.stroke();
       });
 
-      // B. Telhados Existentes (Coberturas)
-      elements.roofs.forEach((rf) => {
+      // B. Telhados Existentes (Beiral tracejado, Cumeeira, Espigões e Setas de Caimento %)
+      levelRoofs.forEach((rf) => {
         if (rf.polygon.length < 3) return;
+        const overlay = computeRoofOverlay2D(rf);
+        const eaves = overlay.eavesPolygon;
+        if (eaves.length < 3) return;
+
+        ctx.save();
+        // Contorno de beiral (projeção tracejada)
         ctx.beginPath();
-        const start = worldToScreen(rf.polygon[0].x, rf.polygon[0].y);
+        const start = worldToScreen(eaves[0].x, eaves[0].y);
         ctx.moveTo(start.x, start.y);
-        for (let i = 1; i < rf.polygon.length; i++) {
-          const pt = worldToScreen(rf.polygon[i].x, rf.polygon[i].y);
+        for (let i = 1; i < eaves.length; i++) {
+          const pt = worldToScreen(eaves[i].x, eaves[i].y);
           ctx.lineTo(pt.x, pt.y);
         }
         ctx.closePath();
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.04)';
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.05)';
         ctx.fill();
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.4)';
-        ctx.setLineDash([6, 3]);
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.72)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([7, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
+
+        // Cumeeiras (traço contínuo forte)
+        ctx.strokeStyle = '#f97316';
+        ctx.lineWidth = 2;
+        overlay.ridgeLines.forEach((ln) => {
+          const s = worldToScreen(ln.start.x, ln.start.y);
+          const e = worldToScreen(ln.end.x, ln.end.y);
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+        });
+
+        // Espigões (4 águas)
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.78)';
+        ctx.lineWidth = 1.3;
+        overlay.hipLines.forEach((ln) => {
+          const s = worldToScreen(ln.start.x, ln.start.y);
+          const e = worldToScreen(ln.end.x, ln.end.y);
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+        });
+
+        // Setas de Caimento com porcentagem (%)
+        overlay.slopeArrows.forEach((arrow) => {
+          const s = worldToScreen(arrow.start.x, arrow.start.y);
+          const e = worldToScreen(arrow.end.x, arrow.end.y);
+          const adx = e.x - s.x;
+          const ady = e.y - s.y;
+          const aLen = Math.hypot(adx, ady);
+          if (aLen < 10) return;
+          const ang = Math.atan2(ady, adx);
+
+          ctx.strokeStyle = '#fb923c';
+          ctx.fillStyle = '#fb923c';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+
+          // Ponta da seta
+          const head = 6;
+          ctx.beginPath();
+          ctx.moveTo(e.x, e.y);
+          ctx.lineTo(e.x - head * Math.cos(ang - 0.45), e.y - head * Math.sin(ang - 0.45));
+          ctx.lineTo(e.x - head * Math.cos(ang + 0.45), e.y - head * Math.sin(ang + 0.45));
+          ctx.closePath();
+          ctx.fill();
+
+          const mx = (s.x + e.x) / 2;
+          const my = (s.y + e.y) / 2;
+          ctx.font = '700 10px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillStyle = '#fdba74';
+          ctx.fillText(arrow.label, mx, my - 4);
+        });
+        ctx.restore();
       });
 
-      // C. Separadores de Ambiente (Linha Traço-Ponto Magenta)
-      elements.roomSeparators.forEach((sep) => {
+      // B2. Pilares 2D Existentes (Seção estrutural preenchida com X técnico NBR)
+      levelColumns.forEach((col) => {
+        const sc = worldToScreen(col.position.x, col.position.y);
+        ctx.save();
+        ctx.translate(sc.x, sc.y);
+        if (col.shape === 'circular') {
+          const rPx = Math.max(4, (col.width / 2) * zoom);
+          ctx.beginPath();
+          ctx.arc(0, 0, rPx, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.fill();
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          // Cruz interna
+          ctx.beginPath();
+          ctx.moveTo(-rPx * 0.6, 0);
+          ctx.lineTo(rPx * 0.6, 0);
+          ctx.moveTo(0, -rPx * 0.6);
+          ctx.lineTo(0, rPx * 0.6);
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = '#38bdf8';
+          ctx.stroke();
+        } else {
+          ctx.rotate(-((col.rotation || 0) * Math.PI) / 180);
+          const wPx = Math.max(6, col.width * zoom);
+          const dPx = Math.max(6, col.depth * zoom);
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.fillRect(-wPx / 2, -dPx / 2, wPx, dPx);
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.lineWidth = 1.8;
+          ctx.strokeRect(-wPx / 2, -dPx / 2, wPx, dPx);
+          // Diagonal estrutural X
+          ctx.beginPath();
+          ctx.moveTo(-wPx / 2, -dPx / 2);
+          ctx.lineTo(wPx / 2, dPx / 2);
+          ctx.moveTo(wPx / 2, -dPx / 2);
+          ctx.lineTo(-wPx / 2, dPx / 2);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+        }
+        ctx.restore();
+      });
+
+      // B3. Guarda-Corpos e Muretas 2D Existentes
+      levelRailings.forEach((rl) => {
+        if (rl.points.length < 2) return;
+        ctx.save();
+        const isGlass = rl.style === 'glass';
+        const isParapet = rl.style === 'parapet';
+        ctx.strokeStyle = isGlass ? '#38bdf8' : isParapet ? '#cbd5e1' : '#94a3b8';
+        ctx.lineWidth = isParapet ? Math.max(3, (rl.thickness || 0.12) * zoom) : 2.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        const first = worldToScreen(rl.points[0].x, rl.points[0].y);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < rl.points.length; i++) {
+          const pt = worldToScreen(rl.points[i].x, rl.points[i].y);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.stroke();
+
+        // Montantes (dots) em guarda-corpo metálico ou vidro
+        if (!isParapet) {
+          ctx.fillStyle = '#e2e8f0';
+          rl.points.forEach((p) => {
+            const sp = worldToScreen(p.x, p.y);
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+          });
+        }
+        ctx.restore();
+      });
+
+      // C. Separadores de Ambiente (Linha Traço-Ponto Magenta - Filtrado por Nível)
+      levelSeparators.forEach((sep) => {
         const s = worldToScreen(sep.start.x, sep.start.y);
         const e = worldToScreen(sep.end.x, sep.end.y);
         ctx.save();
@@ -484,9 +647,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       });
 
-      // D. Portas 2D Existentes (Vão, Folha 90° e Arco de Giro NBR)
-      elements.doors.forEach((door) => {
-        const host = elements.walls.find((w) => w.id === door.wallId);
+      // D. Portas 2D Existentes (Vão, Folha 90° e Arco de Giro NBR - Filtrado por Nível)
+      levelDoors.forEach((door) => {
+        const host = levelWalls.find((w) => w.id === door.wallId);
         if (!host) return;
 
         const dx = host.end.x - host.start.x;
@@ -543,9 +706,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       });
 
-      // E. Janelas 2D Existentes (Peitoril e Caixilho Central)
-      elements.windows.forEach((win) => {
-        const host = elements.walls.find((w) => w.id === win.wallId);
+      // E. Janelas 2D Existentes (Peitoril e Caixilho Central - Filtrado por Nível)
+      levelWindows.forEach((win) => {
+        const host = levelWalls.find((w) => w.id === win.wallId);
         if (!host) return;
 
         const dx = host.end.x - host.start.x;
@@ -572,62 +735,77 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       });
 
-      // F. Escadas 2D Existentes (Degraus + Breakline + Seta SOBE)
-      elements.stairs.forEach((st) => {
-        const dx = st.end.x - st.start.x;
-        const dy = st.end.y - st.start.y;
-        const totalLen = Math.sqrt(dx * dx + dy * dy);
-        if (totalLen < 0.2) return;
+      // F. Escadas 2D Existentes (Reta, em L ou em U com patamar + Linha de Subida + SOBE)
+      levelStairs.forEach((st) => {
+        const computed = computeStairGeometry(st, levels);
+        if (computed.blocks.length === 0) return;
 
-        const ux = dx / totalLen;
-        const uy = dy / totalLen;
-        const perpX = -uy * ((st.width || 0.9) / 2);
-        const perpY = ux * ((st.width || 0.9) / 2);
+        ctx.save();
+        // Contorno de cada degrau e patamar
+        computed.blocks.forEach((b) => {
+          ctx.beginPath();
+          const c0 = worldToScreen(b.corners[0].x, b.corners[0].y);
+          ctx.moveTo(c0.x, c0.y);
+          for (let i = 1; i < b.corners.length; i++) {
+            const ci = worldToScreen(b.corners[i].x, b.corners[i].y);
+            ctx.lineTo(ci.x, ci.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = b.isLanding ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.06)';
+          ctx.fill();
+          ctx.strokeStyle = b.isLanding ? '#cbd5e1' : '#94a3b8';
+          ctx.lineWidth = b.isLanding ? 1.5 : 1.1;
+          ctx.stroke();
+        });
 
-        const steps = Math.max(2, Math.round(2.8 / (st.riserHeight || 0.175)));
-        const stepLen = totalLen / steps;
+        // Linha de subida (walkline) com círculo inicial e seta final
+        if (computed.walkLine.length >= 2) {
+          const wStart = worldToScreen(computed.walkLine[0].x, computed.walkLine[0].y);
+          const wLast = worldToScreen(
+            computed.walkLine[computed.walkLine.length - 1].x,
+            computed.walkLine[computed.walkLine.length - 1].y
+          );
+          const wPrev = worldToScreen(
+            computed.walkLine[computed.walkLine.length - 2].x,
+            computed.walkLine[computed.walkLine.length - 2].y
+          );
 
-        // Degraus
-        ctx.strokeStyle = '#94a3b8';
-        ctx.lineWidth = 1.2;
-        for (let s = 0; s <= steps; s++) {
-          const stepDist = s * stepLen;
-          const cx = st.start.x + ux * stepDist;
-          const cy = st.start.y + uy * stepDist;
-          const left = worldToScreen(cx + perpX, cy + perpY);
-          const right = worldToScreen(cx - perpX, cy - perpY);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.fillStyle = '#38bdf8';
+          ctx.lineWidth = 1.7;
+          ctx.beginPath();
+          ctx.arc(wStart.x, wStart.y, 4, 0, Math.PI * 2);
+          ctx.stroke();
 
           ctx.beginPath();
-          ctx.moveTo(left.x, left.y);
-          ctx.lineTo(right.x, right.y);
+          ctx.moveTo(wStart.x, wStart.y);
+          for (let i = 1; i < computed.walkLine.length; i++) {
+            const wp = worldToScreen(computed.walkLine[i].x, computed.walkLine[i].y);
+            ctx.lineTo(wp.x, wp.y);
+          }
           ctx.stroke();
+
+          // Ponta da seta de subida
+          const ang = Math.atan2(wLast.y - wPrev.y, wLast.x - wPrev.x);
+          const head = 7;
+          ctx.beginPath();
+          ctx.moveTo(wLast.x, wLast.y);
+          ctx.lineTo(wLast.x - head * Math.cos(ang - 0.45), wLast.y - head * Math.sin(ang - 0.45));
+          ctx.lineTo(wLast.x - head * Math.cos(ang + 0.45), wLast.y - head * Math.sin(ang + 0.45));
+          ctx.closePath();
+          ctx.fill();
+
+          const midPt = computed.walkLine[Math.floor(computed.walkLine.length / 2)];
+          const midScreen = worldToScreen(midPt.x, midPt.y);
+          ctx.font = '700 10px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`SOBE (${computed.stepsCount}d)`, midScreen.x, midScreen.y - 8);
         }
-
-        // Linha de Subida com Seta
-        const startScreen = worldToScreen(st.start.x, st.start.y);
-        const endScreen = worldToScreen(st.end.x, st.end.y);
-
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        ctx.arc(startScreen.x, startScreen.y, 4, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(startScreen.x, startScreen.y);
-        ctx.lineTo(endScreen.x, endScreen.y);
-        ctx.stroke();
-
-        // Texto SOBE
-        const midScreen = worldToScreen((st.start.x + st.end.x) / 2, (st.start.y + st.end.y) / 2);
-        ctx.fillStyle = '#38bdf8';
-        ctx.font = '700 11px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText('SOBE', midScreen.x + 16, midScreen.y - 6);
+        ctx.restore();
       });
 
-      // G. Ambientes 2D Existentes (Tags com Nome e m²)
-      elements.rooms.forEach((room) => {
+      // G. Ambientes 2D Existentes (Tags com Nome e m² em ponto garantidamente interno - suporta L/U!)
+      levelRooms.forEach((room) => {
         if (room.polygon.length < 3) return;
 
         // Fundo do Ambiente
@@ -642,17 +820,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.fillStyle = 'rgba(34, 197, 94, 0.05)';
         ctx.fill();
 
-        // Centroide para a Tag
-        let avgX = 0;
-        let avgY = 0;
-        for (const pt of room.polygon) {
-          avgX += pt.x;
-          avgY += pt.y;
-        }
-        avgX /= room.polygon.length;
-        avgY /= room.polygon.length;
-
-        const tagScreen = worldToScreen(avgX, avgY);
+        const labelPt = computeInteriorLabelPoint(room.polygon);
+        const tagScreen = worldToScreen(labelPt.x, labelPt.y);
 
         // Tag Revit / NBR do Ambiente
         const title = room.name.toUpperCase();
@@ -687,20 +856,20 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const nextTempHitBoxes: TempDimHitBox[] = [];
       const hoveredCtrlGlobal = hoveredTempControlRef.current;
 
-      // H. Cotas 2D Existentes no Padrão Revit / NBR (Associativas + Driving Dimensions)
+      // H. Cotas 2D Existentes no Padrão Revit / NBR (Associativas + Driving Dimensions - Filtrado por Nível)
       const singleSelWallId =
         activeTool === 'select' &&
         selectedElementIds.length === 1 &&
         !dragActionRef.current &&
         !marqueeBoxRef.current &&
-        elements.walls.some((w) => w.id === selectedElementIds[0])
+        levelWalls.some((w) => w.id === selectedElementIds[0])
           ? selectedElementIds[0]
           : null;
 
-      elements.dimensions
+      levelDimensions
         .filter((dim) => !dim.view || dim.view === 'plan')
         .forEach((dim) => {
-          const resolved = resolveDimensionPoints(dim, elements.walls);
+          const resolved = resolveDimensionPoints(dim, levelWalls);
           if (!resolved.valid) return;
 
           const startPt = resolved.start;
@@ -892,7 +1061,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       if (selectedElementIds && selectedElementIds.length > 0) {
         ctx.save();
         // 1. Paredes Selecionadas
-        elements.walls.forEach((wall) => {
+        levelWalls.forEach((wall) => {
           if (!selectedElementIds.includes(wall.id)) return;
           const s = worldToScreen(wall.start.x, wall.start.y);
           const e = worldToScreen(wall.end.x, wall.end.y);
@@ -917,7 +1086,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // 2. Separadores Selecionados
-        elements.roomSeparators.forEach((sep) => {
+        levelSeparators.forEach((sep) => {
           if (!selectedElementIds.includes(sep.id)) return;
           const s = worldToScreen(sep.start.x, sep.start.y);
           const e = worldToScreen(sep.end.x, sep.end.y);
@@ -930,7 +1099,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // 3. Pisos Selecionados
-        elements.floors.forEach((fl) => {
+        levelFloors.forEach((fl) => {
           if (!selectedElementIds.includes(fl.id) || fl.polygon.length < 3) return;
           ctx.beginPath();
           const first = worldToScreen(fl.polygon[0].x, fl.polygon[0].y);
@@ -948,7 +1117,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // 4. Ambientes Selecionados
-        elements.rooms.forEach((rm) => {
+        levelRooms.forEach((rm) => {
           if (!selectedElementIds.includes(rm.id) || rm.polygon.length < 3) return;
           ctx.beginPath();
           const first = worldToScreen(rm.polygon[0].x, rm.polygon[0].y);
@@ -966,27 +1135,69 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // 5. Telhados Selecionados
-        elements.roofs.forEach((rf) => {
+        levelRoofs.forEach((rf) => {
           if (!selectedElementIds.includes(rf.id) || rf.polygon.length < 3) return;
+          const ov = computeRoofOverlay2D(rf);
+          const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
           ctx.beginPath();
-          const first = worldToScreen(rf.polygon[0].x, rf.polygon[0].y);
+          const first = worldToScreen(poly[0].x, poly[0].y);
           ctx.moveTo(first.x, first.y);
-          for (let i = 1; i < rf.polygon.length; i++) {
-            const pt = worldToScreen(rf.polygon[i].x, rf.polygon[i].y);
+          for (let i = 1; i < poly.length; i++) {
+            const pt = worldToScreen(poly[i].x, poly[i].y);
             ctx.lineTo(pt.x, pt.y);
           }
           ctx.closePath();
-          ctx.fillStyle = 'rgba(234, 88, 12, 0.15)';
+          ctx.fillStyle = 'rgba(234, 88, 12, 0.16)';
           ctx.fill();
           ctx.strokeStyle = '#f97316';
           ctx.lineWidth = 2.5;
           ctx.stroke();
         });
 
+        // 5B. Pilares Selecionados
+        levelColumns.forEach((col) => {
+          if (!selectedElementIds.includes(col.id)) return;
+          const sc = worldToScreen(col.position.x, col.position.y);
+          ctx.save();
+          ctx.translate(sc.x, sc.y);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
+          ctx.lineWidth = 2.5;
+          if (col.shape === 'circular') {
+            const r = Math.max(7, (col.width / 2) * zoom + 3);
+            ctx.beginPath();
+            ctx.arc(0, 0, r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.rotate(-((col.rotation || 0) * Math.PI) / 180);
+            const w = Math.max(10, col.width * zoom + 6);
+            const d = Math.max(10, col.depth * zoom + 6);
+            ctx.fillRect(-w / 2, -d / 2, w, d);
+            ctx.strokeRect(-w / 2, -d / 2, w, d);
+          }
+          ctx.restore();
+        });
+
+        // 5C. Guarda-Corpos Selecionados
+        levelRailings.forEach((rl) => {
+          if (!selectedElementIds.includes(rl.id) || rl.points.length < 2) return;
+          ctx.beginPath();
+          const p0 = worldToScreen(rl.points[0].x, rl.points[0].y);
+          ctx.moveTo(p0.x, p0.y);
+          for (let i = 1; i < rl.points.length; i++) {
+            const pi = worldToScreen(rl.points[i].x, rl.points[i].y);
+            ctx.lineTo(pi.x, pi.y);
+          }
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 5;
+          ctx.stroke();
+        });
+
         // 6. Portas Selecionadas
-        elements.doors.forEach((door) => {
+        levelDoors.forEach((door) => {
           if (!selectedElementIds.includes(door.id)) return;
-          const host = elements.walls.find((w) => w.id === door.wallId);
+          const host = levelWalls.find((w) => w.id === door.wallId);
           if (!host) return;
           const dx = host.end.x - host.start.x;
           const dy = host.end.y - host.start.y;
@@ -1005,9 +1216,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // 7. Janelas Selecionadas
-        elements.windows.forEach((win) => {
+        levelWindows.forEach((win) => {
           if (!selectedElementIds.includes(win.id)) return;
-          const host = elements.walls.find((w) => w.id === win.wallId);
+          const host = levelWalls.find((w) => w.id === win.wallId);
           if (!host) return;
           const dx = host.end.x - host.start.x;
           const dy = host.end.y - host.start.y;
@@ -1025,21 +1236,29 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.restore();
         });
 
-        // 8. Escadas Selecionadas
-        elements.stairs.forEach((st) => {
+        // 8. Escadas Selecionadas (destaca todos os lances e patamar)
+        levelStairs.forEach((st) => {
           if (!selectedElementIds.includes(st.id)) return;
-          const s = worldToScreen(st.start.x, st.start.y);
-          const e = worldToScreen(st.end.x, st.end.y);
+          const computed = computeStairGeometry(st, levels);
           ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.stroke();
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.2)';
+          ctx.lineWidth = 2.5;
+          computed.blocks.forEach((b) => {
+            ctx.beginPath();
+            const c0 = worldToScreen(b.corners[0].x, b.corners[0].y);
+            ctx.moveTo(c0.x, c0.y);
+            for (let i = 1; i < b.corners.length; i++) {
+              const ci = worldToScreen(b.corners[i].x, b.corners[i].y);
+              ctx.lineTo(ci.x, ci.y);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          });
         });
 
         // 9. Cotas Selecionadas
-        elements.dimensions.forEach((dim) => {
+        levelDimensions.forEach((dim) => {
           if (!selectedElementIds.includes(dim.id)) return;
           const s = worldToScreen(dim.start.x, dim.start.y);
           const e = worldToScreen(dim.end.x, dim.end.y);
@@ -1169,9 +1388,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
       }
 
-      // B. Ferramenta PORTA (Ghost Preview na Parede mais próxima)
+      // B. Ferramenta PORTA (Ghost Preview na Parede mais próxima do nível ativo)
       if (activeTool === 'door') {
-        const host = findNearestHostWall(rawWorld, elements.walls, 1.2);
+        const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
           const dx = host.wall.end.x - host.wall.start.x;
           const dy = host.wall.end.y - host.wall.start.y;
@@ -1233,7 +1452,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               offsetRatio: host.ratio,
               width: defaults.door.width,
             },
-            elements.walls,
+            levelWalls,
             {},
             false,
             zoom
@@ -1266,9 +1485,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
       }
 
-      // C. Ferramenta JANELA (Ghost Preview na Parede)
+      // C. Ferramenta JANELA (Ghost Preview na Parede do nível ativo)
       if (activeTool === 'window') {
-        const host = findNearestHostWall(rawWorld, elements.walls, 1.2);
+        const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
           const dx = host.wall.end.x - host.wall.start.x;
           const dy = host.wall.end.y - host.wall.start.y;
@@ -1299,7 +1518,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               offsetRatio: host.ratio,
               width: defaults.window.width,
             },
-            elements.walls,
+            levelWalls,
             {},
             false,
             zoom
@@ -1471,39 +1690,160 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       }
 
-      // E. Ferramenta ESCADA (Rubberband com Degraus e Blondel)
+      // D3. Ferramenta PILAR (Preview ao vivo sob o cursor com rotação no Espaço)
+      if (activeTool === 'column' && snapped) {
+        const sc = worldToScreen(snapped.x, snapped.y);
+        const colDef = defaults.column;
+        ctx.save();
+        ctx.translate(sc.x, sc.y);
+        if (colDef.shape === 'circular') {
+          const rPx = Math.max(5, (colDef.width / 2) * zoom);
+          ctx.beginPath();
+          ctx.arc(0, 0, rPx, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
+          ctx.fill();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else {
+          ctx.rotate(-(columnRotation * Math.PI) / 180);
+          const wPx = Math.max(8, colDef.width * zoom);
+          const dPx = Math.max(8, colDef.depth * zoom);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
+          ctx.fillRect(-wPx / 2, -dPx / 2, wPx, dPx);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(-wPx / 2, -dPx / 2, wPx, dPx);
+        }
+        ctx.restore();
+
+        const tip =
+          colDef.shape === 'circular'
+            ? `Pilar Ø${Math.round(colDef.width * 100)}cm • Clique para posicionar`
+            : `Pilar ${Math.round(colDef.width * 100)}×${Math.round(colDef.depth * 100)}cm (${columnRotation}°) • [Espaço] girar`;
+        ctx.save();
+        ctx.font = '600 11px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(tip).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(sc.x - tw / 2 - 8, sc.y - 34, tw + 16, 22, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tip, sc.x, sc.y - 23);
+        ctx.restore();
+      }
+
+      // D4. Ferramenta GUARDA-CORPO / MURETA (Polilinha em construção)
+      if (activeTool === 'railing' && snapped && railingPoints.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        const first = worldToScreen(railingPoints[0].x, railingPoints[0].y);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < railingPoints.length; i++) {
+          const pt = worldToScreen(railingPoints[i].x, railingPoints[i].y);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        const snapScreen = worldToScreen(snapped.x, snapped.y);
+        ctx.lineTo(snapScreen.x, snapScreen.y);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const lastPt = railingPoints[railingPoints.length - 1];
+        const segLen = distance(lastPt, snapped);
+        const midX = (worldToScreen(lastPt.x, lastPt.y).x + snapScreen.x) / 2;
+        const midY = (worldToScreen(lastPt.x, lastPt.y).y + snapScreen.y) / 2;
+        const tip = `Guarda-corpo • ${segLen.toFixed(2)}m • [Enter] concluir`;
+        ctx.font = '600 11px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(tip).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(midX - tw / 2 - 8, midY - 26, tw + 16, 20, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tip, midX, midY - 16);
+        ctx.restore();
+      }
+
+      // E. Ferramenta ESCADA (Preview completo: Reta, em L ou em U + Desnível real + Blondel)
       if (activeTool === 'stair' && drawingStart && snapped) {
+        const previewStair: StairElement = {
+          id: '__preview_stair__',
+          type: 'stair',
+          start: drawingStart,
+          end: snapped,
+          width: defaults.stair.width,
+          riserHeight: defaults.stair.riserHeight,
+          treadDepth: defaults.stair.treadDepth,
+          stepsCount: 16,
+          layout: defaults.stair.layout,
+          turnDirection: defaults.stair.turnDirection,
+          totalRise: defaults.stair.totalRise,
+          hasRailing: defaults.stair.hasRailing,
+          levelId: activeLevelId,
+        };
+        const previewGeom = computeStairGeometry(previewStair, levels);
         const s = worldToScreen(drawingStart.x, drawingStart.y);
         const e = worldToScreen(snapped.x, snapped.y);
-        const dist = distance(drawingStart, snapped);
-        const stairData = computeStairParameters(2.8, 0.28);
+        const blondel = 2 * previewGeom.actualRiser + previewGeom.treadDepth;
 
-        ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.lineTo(e.x, e.y);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2;
-        ctx.stroke();
+        ctx.save();
+        previewGeom.blocks.forEach((b) => {
+          ctx.beginPath();
+          const c0 = worldToScreen(b.corners[0].x, b.corners[0].y);
+          ctx.moveTo(c0.x, c0.y);
+          for (let i = 1; i < b.corners.length; i++) {
+            const ci = worldToScreen(b.corners[i].x, b.corners[i].y);
+            ctx.lineTo(ci.x, ci.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = b.isLanding ? 'rgba(56, 189, 248, 0.22)' : 'rgba(56, 189, 248, 0.1)';
+          ctx.fill();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+        });
 
-        const badge = `${dist.toFixed(2)}m • ${stairData.stepsCount} degraus (Espelho ${(stairData.riserHeight * 100).toFixed(1)}cm • Blondel: ${(stairData.blondelValue * 100).toFixed(0)}cm)`;
+        const layoutLbl =
+          defaults.stair.layout === 'l-shaped'
+            ? `Em L (${defaults.stair.turnDirection === 'left' ? 'Esq' : 'Dir'})`
+            : defaults.stair.layout === 'u-shaped'
+              ? `Em U (${defaults.stair.turnDirection === 'left' ? 'Esq' : 'Dir'})`
+              : 'Reta';
+        const badge = `${layoutLbl} • H=${previewGeom.totalRise.toFixed(2)}m • ${previewGeom.stepsCount}d (Esp ${(previewGeom.actualRiser * 100).toFixed(1)}cm • Blondel ${(blondel * 100).toFixed(0)}cm)`;
         ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 1;
         ctx.font = '600 11px "JetBrains Mono", monospace';
         const bw = ctx.measureText(badge).width;
         ctx.beginPath();
-        ctx.roundRect((s.x + e.x) / 2 - bw / 2, (s.y + e.y) / 2 - 28, bw + 16, 22, 4);
+        ctx.roundRect((s.x + e.x) / 2 - bw / 2 - 8, (s.y + e.y) / 2 - 30, bw + 16, 22, 4);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = '#38bdf8';
         ctx.textAlign = 'center';
-        ctx.fillText(badge, (s.x + e.x) / 2 + 8, (s.y + e.y) / 2 - 14);
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badge, (s.x + e.x) / 2, (s.y + e.y) / 2 - 19);
+        ctx.restore();
       }
 
-      // F. Ferramenta AMBIENTE (Detecção sob o Cursor)
+      // F. Ferramenta AMBIENTE (Detecção Planar Real: Retângulos, L, U e Separadores no Nível Ativo)
       if (activeTool === 'room') {
-        const detectedPoly = detectClosedRoomPolygon(rawWorld, elements.walls);
-        if (detectedPoly && detectedPoly.length >= 3) {
+        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators);
+        if (detected && detected.polygon.length >= 3) {
+          const detectedPoly = detected.polygon;
           ctx.beginPath();
           const first = worldToScreen(detectedPoly[0].x, detectedPoly[0].y);
           ctx.moveTo(first.x, first.y);
@@ -1512,15 +1852,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.lineTo(pt.x, pt.y);
           }
           ctx.closePath();
-          ctx.fillStyle = 'rgba(34, 197, 94, 0.15)';
+          ctx.fillStyle = 'rgba(34, 197, 94, 0.16)';
           ctx.fill();
           ctx.strokeStyle = '#22c55e';
           ctx.lineWidth = 2;
           ctx.stroke();
 
-          const area = computePolygonArea(detectedPoly);
           const mouseScreen = worldToScreen(rawWorld.x, rawWorld.y);
-          const label = `Clique para criar Ambiente • ${area.toFixed(2)} m²`;
+          const label = `Clique para criar Ambiente • ${detected.areaM2.toFixed(2)} m²`;
 
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
           ctx.strokeStyle = '#22c55e';
@@ -1795,7 +2134,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       ) {
         activeTempDims = computeCursorProximityDimensions(
           currentSnapped.point,
-          elements.walls,
+          levelWalls,
           activeLevelId
         );
       } else if (
@@ -1809,7 +2148,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           drawingStart,
           snapped,
           defaults.wall.thickness,
-          elements.walls,
+          levelWalls,
           activeLevelId
         );
       } else if (
@@ -1819,30 +2158,30 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         !marqueeBoxRef.current
       ) {
         const selId = selectedElementIds[0];
-        const selWall = elements.walls.find((w) => w.id === selId);
+        const selWall = levelWalls.find((w) => w.id === selId);
         if (selWall) {
           activeTempDims = computeSelectedWallTempDimensions(
             selWall,
-            elements.walls,
+            levelWalls,
             witnessOverridesRef.current,
             zoom
           );
         } else {
-          const selDoor = elements.doors.find((d) => d.id === selId);
+          const selDoor = levelDoors.find((d) => d.id === selId);
           if (selDoor) {
             activeTempDims = computeApertureTempDimensions(
               selDoor,
-              elements.walls,
+              levelWalls,
               witnessOverridesRef.current,
               true,
               zoom
             );
           } else {
-            const selWin = elements.windows.find((w) => w.id === selId);
+            const selWin = levelWindows.find((w) => w.id === selId);
             if (selWin) {
               activeTempDims = computeApertureTempDimensions(
                 selWin,
-                elements.walls,
+                levelWalls,
                 witnessOverridesRef.current,
                 true,
                 zoom
@@ -2313,7 +2652,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineWidth = 2.5;
 
           const selSet = new Set(selectedElementIds);
-          elements.walls.forEach((w) => {
+          levelWalls.forEach((w) => {
             if (selSet.has(w.id)) {
               const sp1 = worldToScreen(w.start.x + dDx, w.start.y + dDy);
               const sp2 = worldToScreen(w.end.x + dDx, w.end.y + dDy);
@@ -2328,13 +2667,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const isDisjoin = isAltPressedRef.current || currentDrag.disjoin;
           if (!isDisjoin) {
             const conn = getConnectedWallAdjustments(
-              elements.walls,
+              levelWalls,
               selectedElementIds,
               { x: dDx, y: dDy },
               false
             );
             for (const [wId, adj] of conn.adjustedWalls.entries()) {
-              const origW = elements.walls.find((w) => w.id === wId);
+              const origW = levelWalls.find((w) => w.id === wId);
               if (!origW) continue;
               const pStart = adj.start || origW.start;
               const pEnd = adj.end || origW.end;
@@ -2385,7 +2724,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             }
           }
 
-          elements.roomSeparators.forEach((sep) => {
+          levelSeparators.forEach((sep) => {
             if (selSet.has(sep.id)) {
               const sp1 = worldToScreen(sep.start.x + dDx, sep.start.y + dDy);
               const sp2 = worldToScreen(sep.end.x + dDx, sep.end.y + dDy);
@@ -2395,7 +2734,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               ctx.stroke();
             }
           });
-          elements.floors.forEach((fl) => {
+          levelFloors.forEach((fl) => {
             if (selSet.has(fl.id) && fl.polygon.length >= 3) {
               ctx.beginPath();
               const f0 = worldToScreen(fl.polygon[0].x + dDx, fl.polygon[0].y + dDy);
@@ -2408,7 +2747,39 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               ctx.stroke();
             }
           });
-          elements.rooms.forEach((rm) => {
+          levelRoofs.forEach((rf) => {
+            if (selSet.has(rf.id) && rf.polygon.length >= 3) {
+              ctx.beginPath();
+              const f0 = worldToScreen(rf.polygon[0].x + dDx, rf.polygon[0].y + dDy);
+              ctx.moveTo(f0.x, f0.y);
+              for (let i = 1; i < rf.polygon.length; i++) {
+                const pt = worldToScreen(rf.polygon[i].x + dDx, rf.polygon[i].y + dDy);
+                ctx.lineTo(pt.x, pt.y);
+              }
+              ctx.closePath();
+              ctx.stroke();
+            }
+          });
+          levelColumns.forEach((col) => {
+            if (selSet.has(col.id)) {
+              const sc = worldToScreen(col.position.x + dDx, col.position.y + dDy);
+              const r = Math.max(6, (Math.max(col.width, col.depth) / 2) * zoom);
+              ctx.strokeRect(sc.x - r, sc.y - r, r * 2, r * 2);
+            }
+          });
+          levelRailings.forEach((rl) => {
+            if (selSet.has(rl.id) && rl.points.length >= 2) {
+              ctx.beginPath();
+              const p0 = worldToScreen(rl.points[0].x + dDx, rl.points[0].y + dDy);
+              ctx.moveTo(p0.x, p0.y);
+              for (let i = 1; i < rl.points.length; i++) {
+                const pi = worldToScreen(rl.points[i].x + dDx, rl.points[i].y + dDy);
+                ctx.lineTo(pi.x, pi.y);
+              }
+              ctx.stroke();
+            }
+          });
+          levelRooms.forEach((rm) => {
             if (selSet.has(rm.id) && rm.polygon.length >= 3) {
               ctx.beginPath();
               const f0 = worldToScreen(rm.polygon[0].x + dDx, rm.polygon[0].y + dDy);
@@ -2422,7 +2793,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             }
           });
         } else if (currentDrag.mode === 'stretch_wall_grip' && currentDrag.wallId) {
-          const wall = elements.walls.find((w) => w.id === currentDrag.wallId);
+          const wall = levelWalls.find((w) => w.id === currentDrag.wallId);
           if (wall) {
             // Calcula estiramento com bloqueio ao atingir portas/janelas existentes
             const { newWall } = calculateStretchedWall(
@@ -2503,9 +2874,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     marqueeBox,
     dragAction,
     activeLevelId,
+    levels,
     drawMode,
     witnessOverrides,
     dimChain,
+    railingPoints,
+    columnRotation,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -2529,6 +2903,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         e.preventDefault();
         setDrawingStart(null);
         setPolygonPoints([]);
+        setRailingPoints([]);
         setNumericInput('');
         setDimChain([]);
         setSecP1(null);
@@ -2543,6 +2918,26 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       if (e.key === 'Enter' && activeTool === 'dimension' && dimChain.length >= 2 && currentSnapped) {
         e.preventDefault();
         commitDimChain(dimChain, currentSnapped.point);
+        return;
+      }
+
+      // Tecla Enter durante Guarda-Corpo (RG): conclui a polilinha de guarda-corpo
+      if (e.key === 'Enter' && activeTool === 'railing' && railingPoints.length >= 2) {
+        e.preventDefault();
+        const rlDef = defaults.railing;
+        const newRailing: RailingElement = {
+          id: `railing-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'railing',
+          points: [...railingPoints],
+          height: rlDef.height,
+          style: rlDef.style,
+          postSpacing: rlDef.postSpacing,
+          thickness: rlDef.thickness,
+          baseOffset: rlDef.baseOffset || 0,
+          levelId: activeLevelId,
+        };
+        bimStore.addRailing(newRailing);
+        setRailingPoints([]);
         return;
       }
 
@@ -2564,11 +2959,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         setDrawingStart(null);
         setPolygonPoints([]);
+        setRailingPoints([]);
         setNumericInput('');
         setDimChain([]);
       }
 
-      // Atalhos de Teclado de 2 letras no estilo Revit (WA, DR, WN, FL, RO, ST, RM, RS, DI, SC)
+      // Atalhos de Teclado de 2 letras no estilo Revit (WA, DR, WN, FL, RO, CL, ST, RG, RM, RS, DI, SC)
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && /[a-zA-Z]/.test(e.key)) {
         // Se estiver no meio de entrada numérica para parede, letras não entram no numericInput
         shortcutBufferRef.current += e.key.toLowerCase();
@@ -2584,7 +2980,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           wn: 'window',
           fl: 'floor',
           ro: 'roof',
+          cl: 'column',
           st: 'stair',
+          rg: 'railing',
           rm: 'room',
           rs: 'roomSeparator',
           di: 'dimension',
@@ -2595,6 +2993,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           bimStore.setActiveTool(toolMap[buf]);
           setDrawingStart(null);
           setPolygonPoints([]);
+          setRailingPoints([]);
           setNumericInput('');
           setDimChain([]);
           setSecP1(null);
@@ -2623,8 +3022,16 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             setDoorFlipFacing(false);
             setDoorFlipHand(false);
           }
+        } else if (activeTool === 'column') {
+          e.preventDefault();
+          setColumnRotation((prev) => (prev + 90) % 360);
+        } else if (activeTool === 'stair') {
+          e.preventDefault();
+          bimStore.setStairDefaults({
+            turnDirection: defaults.stair.turnDirection === 'right' ? 'left' : 'right',
+          });
         } else if (activeTool === 'select' && state.selectedElementIds.length > 0) {
-          const selDoor = elements.doors.find((d) => state.selectedElementIds.includes(d.id));
+          const selDoor = levelDoors.find((d) => state.selectedElementIds.includes(d.id));
           if (selDoor) {
             e.preventDefault();
             bimStore.flipDoor(selDoor.id);
@@ -2673,6 +3080,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               end: finalPoint,
               thickness: defaults.wall.thickness,
               height: defaults.wall.height,
+              baseOffset: defaults.wall.baseOffset || 0,
+              topLevelId: defaults.wall.topLevelId ?? null,
+              topOffset: defaults.wall.topOffset || 0,
               levelId: activeLevelId,
             };
             bimStore.addWall(newWall);
@@ -2715,6 +3125,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     doorFlipHand,
     state.selectedElementIds,
     elements.doors,
+    railingPoints,
   ]);
 
   // Manipulação de Ponteiro com setPointerCapture para Pan Confiável com Scroll e Botão Direito
@@ -2822,7 +3233,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         // A. Checa clique em alças (grips) de parede já selecionada para esticar (Stretch)
         if (state.selectedElementIds.length > 0) {
           const gripDist = 14 / zoomRef.current;
-          for (const wall of elements.walls) {
+          for (const wall of levelWalls) {
             if (!state.selectedElementIds.includes(wall.id)) continue;
             if (distance(p, wall.start) <= gripDist) {
               setDragAction({
@@ -2869,9 +3280,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
         let foundId: string | null = null;
 
-        // B. Checa Portas
-        for (const door of elements.doors) {
-          const host = elements.walls.find((w) => w.id === door.wallId);
+        // B. Checa Portas (nível ativo)
+        for (const door of levelDoors) {
+          const host = levelWalls.find((w) => w.id === door.wallId);
           if (!host) continue;
           const dx = host.end.x - host.start.x;
           const dy = host.end.y - host.start.y;
@@ -2885,10 +3296,10 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // C. Checa Janelas
+        // C. Checa Janelas (nível ativo)
         if (!foundId) {
-          for (const win of elements.windows) {
-            const host = elements.walls.find((w) => w.id === win.wallId);
+          for (const win of levelWindows) {
+            const host = levelWalls.find((w) => w.id === win.wallId);
             if (!host) continue;
             const dx = host.end.x - host.start.x;
             const dy = host.end.y - host.start.y;
@@ -2903,9 +3314,20 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // D. Checa Paredes
+        // C2. Checa Pilares (nível ativo)
         if (!foundId) {
-          for (const wall of elements.walls) {
+          for (const col of levelColumns) {
+            const hitR = Math.max(0.25, Math.max(col.width, col.depth) / 2 + 0.12);
+            if (distance(p, col.position) <= hitR) {
+              foundId = col.id;
+              break;
+            }
+          }
+        }
+
+        // D. Checa Paredes (nível ativo)
+        if (!foundId) {
+          for (const wall of levelWalls) {
             const d = distToSegment(p, wall.start, wall.end);
             if (d <= wall.thickness / 2 + 0.25) {
               foundId = wall.id;
@@ -2914,9 +3336,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // E. Checa Separadores de Ambiente
+        // D2. Checa Guarda-corpos / Muretas (nível ativo)
         if (!foundId) {
-          for (const sep of elements.roomSeparators) {
+          for (const rl of levelRailings) {
+            for (let i = 0; i < rl.points.length - 1; i++) {
+              if (distToSegment(p, rl.points[i], rl.points[i + 1]) <= 0.25) {
+                foundId = rl.id;
+                break;
+              }
+            }
+            if (foundId) break;
+          }
+        }
+
+        // E. Checa Separadores de Ambiente (nível ativo)
+        if (!foundId) {
+          for (const sep of levelSeparators) {
             const d = distToSegment(p, sep.start, sep.end);
             if (d <= 0.25) {
               foundId = sep.id;
@@ -2925,9 +3360,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // F. Checa Ambientes (Rooms)
+        // F. Checa Ambientes (nível ativo)
         if (!foundId) {
-          for (const rm of elements.rooms) {
+          for (const rm of levelRooms) {
             if (isPointInsidePolygon(p, rm.polygon)) {
               foundId = rm.id;
               break;
@@ -2935,9 +3370,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // G. Checa Pisos
+        // G. Checa Pisos (nível ativo)
         if (!foundId) {
-          for (const fl of elements.floors) {
+          for (const fl of levelFloors) {
             if (isPointInsidePolygon(p, fl.polygon)) {
               foundId = fl.id;
               break;
@@ -2945,30 +3380,32 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // H. Checa Telhados
+        // H. Checa Telhados (nível ativo)
         if (!foundId) {
-          for (const rf of elements.roofs) {
-            if (isPointInsidePolygon(p, rf.polygon)) {
+          for (const rf of levelRoofs) {
+            const ov = computeRoofOverlay2D(rf);
+            const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
+            if (isPointInsidePolygon(p, poly)) {
               foundId = rf.id;
               break;
             }
           }
         }
 
-        // I. Checa Escadas
+        // I. Checa Escadas (nível ativo — testa todos os lances e patamar)
         if (!foundId) {
-          for (const st of elements.stairs) {
-            const d = distToSegment(p, st.start, st.end);
-            if (d <= st.width / 2 + 0.25) {
+          for (const st of levelStairs) {
+            const geom = computeStairGeometry(st, levels);
+            if (geom.blocks.some((b) => isPointInsidePolygon(p, b.corners))) {
               foundId = st.id;
               break;
             }
           }
         }
 
-        // J. Checa Cotas
+        // J. Checa Cotas (nível ativo)
         if (!foundId) {
-          for (const dim of elements.dimensions) {
+          for (const dim of levelDimensions) {
             const d = distToSegment(p, dim.start, dim.end);
             if (d <= 0.35) {
               foundId = dim.id;
@@ -3091,11 +3528,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             if (Math.abs(x2 - x1) > 0.1 && Math.abs(y2 - y1) > 0.1) {
               const th = defaults.wall.thickness;
               const h = defaults.wall.height;
+              const baseOff = defaults.wall.baseOffset || 0;
+              const topLvl = defaults.wall.topLevelId ?? null;
+              const topOff = defaults.wall.topOffset || 0;
               const lvl = activeLevelId;
-              const w1: WallElement = { id: `wall-${Date.now()}-1`, type: 'wall', start: { x: x1, y: y1 }, end: { x: x2, y: y1 }, thickness: th, height: h, levelId: lvl };
-              const w2: WallElement = { id: `wall-${Date.now()}-2`, type: 'wall', start: { x: x2, y: y1 }, end: { x: x2, y: y2 }, thickness: th, height: h, levelId: lvl };
-              const w3: WallElement = { id: `wall-${Date.now()}-3`, type: 'wall', start: { x: x2, y: y2 }, end: { x: x1, y: y2 }, thickness: th, height: h, levelId: lvl };
-              const w4: WallElement = { id: `wall-${Date.now()}-4`, type: 'wall', start: { x: x1, y: y2 }, end: { x: x1, y: y1 }, thickness: th, height: h, levelId: lvl };
+              const w1: WallElement = { id: `wall-${Date.now()}-1`, type: 'wall', start: { x: x1, y: y1 }, end: { x: x2, y: y1 }, thickness: th, height: h, baseOffset: baseOff, topLevelId: topLvl, topOffset: topOff, levelId: lvl };
+              const w2: WallElement = { id: `wall-${Date.now()}-2`, type: 'wall', start: { x: x2, y: y1 }, end: { x: x2, y: y2 }, thickness: th, height: h, baseOffset: baseOff, topLevelId: topLvl, topOffset: topOff, levelId: lvl };
+              const w3: WallElement = { id: `wall-${Date.now()}-3`, type: 'wall', start: { x: x2, y: y2 }, end: { x: x1, y: y2 }, thickness: th, height: h, baseOffset: baseOff, topLevelId: topLvl, topOffset: topOff, levelId: lvl };
+              const w4: WallElement = { id: `wall-${Date.now()}-4`, type: 'wall', start: { x: x1, y: y2 }, end: { x: x1, y: y1 }, thickness: th, height: h, baseOffset: baseOff, topLevelId: topLvl, topOffset: topOff, levelId: lvl };
               bimStore.addWall(w1);
               bimStore.addWall(w2);
               bimStore.addWall(w3);
@@ -3112,6 +3552,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                 end: { ...clickPoint },
                 thickness: defaults.wall.thickness,
                 height: defaults.wall.height,
+                baseOffset: defaults.wall.baseOffset || 0,
+                topLevelId: defaults.wall.topLevelId ?? null,
+                topOffset: defaults.wall.topOffset || 0,
                 levelId: activeLevelId,
               };
               bimStore.addWall(newWall);
@@ -3123,9 +3566,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 2. PORTA (Door)
+      // 2. PORTA (Door — hospeda apenas em paredes do nível ativo)
       if (activeTool === 'door') {
-        const host = findNearestHostWall(rawWorld, elements.walls, 1.2);
+        const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
           const newDoor: DoorElement = {
             id: `door-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -3143,9 +3586,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 3. JANELA (Window)
+      // 3. JANELA (Window — hospeda apenas em paredes do nível ativo)
       if (activeTool === 'window') {
-        const host = findNearestHostWall(rawWorld, elements.walls, 1.2);
+        const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
           const newWin: WindowElement = {
             id: `win-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -3210,8 +3653,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 5. TELHADO (Roof)
+      // 5. TELHADO INCLINADO REAL (Roof — 1, 2, 4 águas e plano com beiral)
       if (activeTool === 'roof') {
+        const roofType = state.roofTypes.find((rt) => rt.id === defaults.roof?.typeId);
         if (drawMode === 'rectangle') {
           if (!drawingStart) {
             setDrawingStart(clickPoint);
@@ -3230,8 +3674,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                   { x: x2, y: y2 },
                   { x: x1, y: y2 },
                 ],
-                pitch: defaults.roof?.pitch || 10,
-                overhang: defaults.roof?.overhang || 0.6,
+                pitch: defaults.roof?.pitch ?? 30,
+                overhang: defaults.roof?.overhang ?? 0.6,
+                roofStyle: defaults.roof?.roofStyle ?? roofType?.roofStyle ?? 'hip',
+                slopeDirectionDeg: defaults.roof?.slopeDirectionDeg ?? 0,
+                baseOffset: defaults.roof?.baseOffset,
+                typeName: roofType?.name,
+                material: roofType?.material,
                 levelId: activeLevelId,
               };
               bimStore.addRoof(newRoof);
@@ -3244,8 +3693,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               id: `roof-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
               type: 'roof',
               polygon: [...polygonPoints],
-              pitch: defaults.roof?.pitch || 10,
-              overhang: defaults.roof?.overhang || 0.6,
+              pitch: defaults.roof?.pitch ?? 30,
+              overhang: defaults.roof?.overhang ?? 0.6,
+              roofStyle: defaults.roof?.roofStyle ?? roofType?.roofStyle ?? 'hip',
+              slopeDirectionDeg: defaults.roof?.slopeDirectionDeg ?? 0,
+              baseOffset: defaults.roof?.baseOffset,
+              typeName: roofType?.name,
+              material: roofType?.material,
               levelId: activeLevelId,
             };
             bimStore.addRoof(newRoof);
@@ -3257,42 +3711,80 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 6. ESCADA (Stair)
+      // 5B. PILAR (Column — 1 clique com rotação no Espaço)
+      if (activeTool === 'column') {
+        const colDef = defaults.column;
+        const colType = state.columnTypes.find((c) => c.id === colDef.typeId);
+        const newCol: ColumnElement = {
+          id: `col-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'column',
+          position: { ...clickPoint },
+          shape: colDef.shape,
+          width: colDef.width,
+          depth: colDef.depth,
+          rotation: columnRotation,
+          height: colDef.height,
+          baseOffset: colDef.baseOffset || 0,
+          topLevelId: colDef.topLevelId ?? null,
+          topOffset: colDef.topOffset || 0,
+          typeName: colType?.name,
+          material: colType?.material,
+          levelId: activeLevelId,
+        };
+        bimStore.addColumn(newCol);
+        return;
+      }
+
+      // 5C. GUARDA-CORPO / MURETA (Railing — polilinha multi-trecho)
+      if (activeTool === 'railing') {
+        setRailingPoints((prev) => [...prev, { ...clickPoint }]);
+        return;
+      }
+
+      // 6. ESCADA PARAMÉTRICA REAL (Stair — Reta, L ou U com altura real do pavimento)
       if (activeTool === 'stair') {
         if (!drawingStart) {
           setDrawingStart(clickPoint);
         } else {
-          const stairParams = computeStairParameters(2.8, 0.28);
-          const newStair: StairElement = {
-            id: `stair-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-            type: 'stair',
-            start: { ...drawingStart },
-            end: { ...clickPoint },
-            width: 0.9,
-            riserHeight: stairParams.riserHeight,
-            treadDepth: stairParams.treadDepth,
-            stepsCount: stairParams.stepsCount,
-            levelId: activeLevelId,
-          };
-          bimStore.addStair(newStair);
+          if (distance(drawingStart, clickPoint) > 0.25) {
+            const stDef = defaults.stair;
+            const draft: StairElement = {
+              id: `stair-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+              type: 'stair',
+              start: { ...drawingStart },
+              end: { ...clickPoint },
+              width: stDef.width,
+              riserHeight: stDef.riserHeight,
+              treadDepth: stDef.treadDepth,
+              stepsCount: 16,
+              layout: stDef.layout,
+              turnDirection: stDef.turnDirection,
+              totalRise: stDef.totalRise,
+              hasRailing: stDef.hasRailing,
+              levelId: activeLevelId,
+            };
+            const computed = computeStairGeometry(draft, levels);
+            draft.stepsCount = computed.stepsCount;
+            draft.riserHeight = computed.actualRiser;
+            bimStore.addStair(draft);
+          }
           setDrawingStart(null);
         }
         return;
       }
 
-      // 7. AMBIENTE (Room)
+      // 7. AMBIENTE (Room — Detecção Planar Real para Retângulos, L, U e Separadores no Nível Ativo)
       if (activeTool === 'room') {
-        const poly = detectClosedRoomPolygon(rawWorld, elements.walls);
-        if (poly && poly.length >= 3) {
-          const area = computePolygonArea(poly);
+        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators);
+        if (detected && detected.polygon.length >= 3) {
           const defaultNames = ['Sala de Estar', 'Cozinha', 'Quarto 01', 'Quarto 02', 'Banheiro', 'Varanda'];
-          const chosenName = defaultNames[elements.rooms.length % defaultNames.length];
+          const chosenName = defaultNames[levelRooms.length % defaultNames.length];
           const newRoom: RoomElement = {
             id: `room-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
             type: 'room',
             name: chosenName,
-            polygon: poly,
-            areaM2: area,
+            polygon: detected.polygon,
+            areaM2: detected.areaM2,
             levelId: activeLevelId,
           };
           bimStore.addRoom(newRoom);
@@ -3344,7 +3836,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
       // 9. COTA ALINHADA ASSOCIATIVA + CADEIA CONTÍNUA (Dimension - Atalho DI estilo Revit)
       if (activeTool === 'dimension') {
-        const clickedRef = captureDimensionReference(clickPoint, currentSnapped, elements.walls);
+        const clickedRef = captureDimensionReference(clickPoint, currentSnapped, levelWalls);
         const isWallSnap = currentSnapped.type !== 'grid' && Boolean(clickedRef);
 
         if (dimChain.length === 0) {
@@ -3355,8 +3847,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             let p2Aligned = { ...clickPoint };
             const r0 = dimChain[0].ref;
             if (r0 && clickedRef && r0.wallId !== clickedRef.wallId) {
-              const w0 = elements.walls.find((w) => w.id === r0.wallId);
-              const w1 = elements.walls.find((w) => w.id === clickedRef.wallId);
+              const w0 = levelWalls.find((w) => w.id === r0.wallId);
+              const w1 = levelWalls.find((w) => w.id === clickedRef.wallId);
               if (w0 && w1) {
                 const l0 = Math.hypot(w0.end.x - w0.start.x, w0.end.y - w0.start.y) || 1;
                 const l1 = Math.hypot(w1.end.x - w1.start.x, w1.end.y - w1.start.y) || 1;
@@ -3503,7 +3995,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           rawDelta,
           dragActionRef.current.startWorld,
           state.selectedElementIds,
-          elements.walls,
+          levelWalls,
           zoomRef.current,
           e.shiftKey,
           snapConfig.orthoMode
@@ -3514,7 +4006,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         };
         guideAxis = snapRes.guideAxis;
       } else if (dragActionRef.current.mode === 'stretch_wall_grip') {
-        const snap = computeSnap(rawWorld, null, elements.walls, snapConfig, zoomRef.current);
+        const snap = computeSnap(rawWorld, null, levelWalls, snapConfig, zoomRef.current);
         if (snap) targetWorld = snap.point;
       }
 
@@ -3557,7 +4049,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       setIsHoveringTempControl(false);
     }
 
-    const snap = computeSnap(rawWorld, drawingStart, elements.walls, snapConfig, zoomRef.current);
+    const snap = computeSnap(rawWorld, drawingStart, levelWalls, snapConfig, zoomRef.current);
     setCurrentSnapped(snap);
 
     if (onCursorMove) {
@@ -3586,8 +4078,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         const isCrossing = box.current.x < box.start.x;
         const hitIds: string[] = [];
 
-        // 1. Paredes
-        elements.walls.forEach((wall) => {
+        // 1. Paredes (nível ativo)
+        levelWalls.forEach((wall) => {
           if (isCrossing) {
             if (
               lineSegmentIntersectsBox(wall.start, wall.end, minX, maxX, minY, maxY) ||
@@ -3602,9 +4094,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 2. Portas
-        elements.doors.forEach((door) => {
-          const host = elements.walls.find((w) => w.id === door.wallId);
+        // 2. Portas (nível ativo)
+        levelDoors.forEach((door) => {
+          const host = levelWalls.find((w) => w.id === door.wallId);
           if (!host) return;
           const cx = host.start.x + (host.end.x - host.start.x) * door.offsetRatio;
           const cy = host.start.y + (host.end.y - host.start.y) * door.offsetRatio;
@@ -3613,9 +4105,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 3. Janelas
-        elements.windows.forEach((win) => {
-          const host = elements.walls.find((w) => w.id === win.wallId);
+        // 3. Janelas (nível ativo)
+        levelWindows.forEach((win) => {
+          const host = levelWalls.find((w) => w.id === win.wallId);
           if (!host) return;
           const cx = host.start.x + (host.end.x - host.start.x) * win.offsetRatio;
           const cy = host.start.y + (host.end.y - host.start.y) * win.offsetRatio;
@@ -3624,8 +4116,32 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 4. Separadores de Ambiente
-        elements.roomSeparators.forEach((sep) => {
+        // 3B. Pilares (nível ativo)
+        levelColumns.forEach((col) => {
+          if (isPointInBox(col.position, minX, maxX, minY, maxY)) {
+            hitIds.push(col.id);
+          }
+        });
+
+        // 3C. Guarda-corpos (nível ativo)
+        levelRailings.forEach((rl) => {
+          if (rl.points.length < 2) return;
+          if (isCrossing) {
+            let hit = false;
+            for (let i = 0; i < rl.points.length - 1; i++) {
+              if (lineSegmentIntersectsBox(rl.points[i], rl.points[i + 1], minX, maxX, minY, maxY)) {
+                hit = true;
+                break;
+              }
+            }
+            if (hit) hitIds.push(rl.id);
+          } else if (rl.points.every((pt) => isPointInBox(pt, minX, maxX, minY, maxY))) {
+            hitIds.push(rl.id);
+          }
+        });
+
+        // 4. Separadores de Ambiente (nível ativo)
+        levelSeparators.forEach((sep) => {
           if (isCrossing) {
             if (
               lineSegmentIntersectsBox(sep.start, sep.end, minX, maxX, minY, maxY) ||
@@ -3640,8 +4156,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 5. Pisos
-        elements.floors.forEach((fl) => {
+        // 5. Pisos (nível ativo)
+        levelFloors.forEach((fl) => {
           if (isCrossing) {
             if (polygonIntersectsBox(fl.polygon, minX, maxX, minY, maxY)) {
               hitIds.push(fl.id);
@@ -3653,8 +4169,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 6. Telhados
-        elements.roofs.forEach((rf) => {
+        // 6. Telhados (nível ativo)
+        levelRoofs.forEach((rf) => {
           if (isCrossing) {
             if (polygonIntersectsBox(rf.polygon, minX, maxX, minY, maxY)) {
               hitIds.push(rf.id);
@@ -3666,8 +4182,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 7. Ambientes
-        elements.rooms.forEach((rm) => {
+        // 7. Ambientes (nível ativo)
+        levelRooms.forEach((rm) => {
           if (isCrossing) {
             if (polygonIntersectsBox(rm.polygon, minX, maxX, minY, maxY)) {
               hitIds.push(rm.id);
@@ -3679,24 +4195,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 8. Escadas
-        elements.stairs.forEach((st) => {
-          if (isCrossing) {
-            if (
-              lineSegmentIntersectsBox(st.start, st.end, minX, maxX, minY, maxY) ||
-              (isPointInBox(st.start, minX, maxX, minY, maxY) && isPointInBox(st.end, minX, maxX, minY, maxY))
-            ) {
-              hitIds.push(st.id);
-            }
-          } else {
-            if (isPointInBox(st.start, minX, maxX, minY, maxY) && isPointInBox(st.end, minX, maxX, minY, maxY)) {
+        // 8. Escadas (nível ativo)
+        levelStairs.forEach((st) => {
+          const geom = computeStairGeometry(st, levels);
+          const poly = geom.boundingPolygon;
+          if (poly.length >= 3) {
+            if (isCrossing) {
+              if (polygonIntersectsBox(poly, minX, maxX, minY, maxY)) hitIds.push(st.id);
+            } else if (poly.every((pt) => isPointInBox(pt, minX, maxX, minY, maxY))) {
               hitIds.push(st.id);
             }
           }
         });
 
-        // 9. Cotas
-        elements.dimensions.forEach((dim) => {
+        // 9. Cotas (nível ativo)
+        levelDimensions.forEach((dim) => {
           if (isCrossing) {
             if (
               lineSegmentIntersectsBox(dim.start, dim.end, minX, maxX, minY, maxY) ||
@@ -3940,12 +4453,18 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                     levelId: activeLevelId,
                   });
                 } else {
+                  const roofType = state.roofTypes.find((rt) => rt.id === defaults.roof?.typeId);
                   bimStore.addRoof({
                     id: `roof-${Date.now()}`,
                     type: 'roof',
                     polygon: [...polygonPoints],
-                    pitch: 10,
-                    overhang: 0.6,
+                    pitch: defaults.roof?.pitch ?? 30,
+                    overhang: defaults.roof?.overhang ?? 0.6,
+                    roofStyle: defaults.roof?.roofStyle ?? roofType?.roofStyle ?? 'hip',
+                    slopeDirectionDeg: defaults.roof?.slopeDirectionDeg ?? 0,
+                    baseOffset: defaults.roof?.baseOffset,
+                    typeName: roofType?.name,
+                    material: roofType?.material,
                     levelId: activeLevelId,
                   });
                 }
@@ -3954,6 +4473,53 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               style={{ padding: '4px 10px', fontSize: '12px' }}
             >
               Concluir Contorno
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Barra de Ajuda / Conclusão para Polilinha de Guarda-Corpo / Mureta */}
+      {activeTool === 'railing' && railingPoints.length > 0 && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 24,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'rgba(20, 27, 38, 0.95)',
+            border: '1px solid var(--border-color)',
+            borderRadius: 'var(--radius-md)',
+            padding: '8px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            boxShadow: 'var(--shadow-lg)',
+          }}
+        >
+          <span style={{ fontSize: '12px', color: 'var(--text-main)' }}>
+            Guarda-corpo • {railingPoints.length} {railingPoints.length === 1 ? 'ponto' : 'pontos'} • [Enter] para concluir
+          </span>
+          {railingPoints.length >= 2 && (
+            <button
+              className="btn-primary"
+              onClick={() => {
+                const rlDef = defaults.railing;
+                bimStore.addRailing({
+                  id: `railing-${Date.now()}`,
+                  type: 'railing',
+                  points: [...railingPoints],
+                  height: rlDef.height,
+                  style: rlDef.style,
+                  postSpacing: rlDef.postSpacing,
+                  thickness: rlDef.thickness,
+                  baseOffset: rlDef.baseOffset || 0,
+                  levelId: activeLevelId,
+                });
+                setRailingPoints([]);
+              }}
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+            >
+              Concluir Guarda-Corpo
             </button>
           )}
         </div>

@@ -15,6 +15,13 @@ import {
   WORLD_GRID_SIZE,
   WORLD_GRID_HALF,
 } from '../../cad-core/geometry/infiniteGrid';
+import {
+  getVerticalBounds,
+  getRoofBaseZ,
+  resolveUnderlayLevelId,
+} from '../../cad-core/geometry/levelUtils';
+import { buildRoofGeometry3D } from '../../cad-core/geometry/roofGeometry';
+import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
 import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation } from 'lucide-react';
@@ -27,7 +34,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const threeMountRef = useRef<HTMLDivElement>(null);
   const state = useBIM();
-  const { activeView, elements, levels, activeSectionId } = state;
+  const { activeView, elements, levels, activeLevelId, underlayLevelId, activeSectionId } = state;
 
   // Refs mutáveis para garantir sincronização de alta precisão entre Three.js e CanvasOverlay (evitando closure staleness)
   const panRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -97,7 +104,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     panRef.current.y = Math.max(-maxPanY, Math.min(maxPanY, panRef.current.y));
   }, [getPlanBoundsHalf]);
 
-  // Calcula a caixa envolvente (bounding box) de todos os elementos existentes no projeto
+  // Calcula a caixa envolvente (bounding box) dos elementos do nível ativo (ou projeto todo no 3D/fallback)
   const getProjectBounds = useCallback(() => {
     let minX = Infinity;
     let maxX = -Infinity;
@@ -111,31 +118,61 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       if (pt.y > maxY) maxY = pt.y;
     };
 
-    elements.walls.forEach((w) => {
-      expand(w.start);
-      expand(w.end);
-    });
-    elements.floors.forEach((f) => f.polygon.forEach(expand));
-    elements.roofs.forEach((r) => r.polygon.forEach(expand));
-    elements.stairs.forEach((s) => {
-      expand(s.start);
-      expand(s.end);
-    });
-    elements.rooms.forEach((rm) => rm.polygon.forEach(expand));
-    elements.roomSeparators.forEach((rs) => {
-      expand(rs.start);
-      expand(rs.end);
-    });
-    elements.dimensions.forEach((d) => {
-      if (!d.view || d.view === 'plan') {
-        expand(d.start);
-        expand(d.end);
-      }
-    });
-    elements.sections.forEach((s) => {
-      expand(s.start);
-      expand(s.end);
-    });
+    const collectFrom = (filterByLevel: boolean) => {
+      const match = (lvlId: string) => !filterByLevel || lvlId === activeLevelId;
+      elements.walls.forEach((w) => {
+        if (!match(w.levelId)) return;
+        expand(w.start);
+        expand(w.end);
+      });
+      elements.floors.forEach((f) => {
+        if (!match(f.levelId)) return;
+        f.polygon.forEach(expand);
+      });
+      elements.roofs.forEach((r) => {
+        if (!match(r.levelId)) return;
+        r.polygon.forEach(expand);
+      });
+      elements.columns.forEach((c) => {
+        if (!match(c.levelId)) return;
+        expand({ x: c.position.x - c.width / 2, y: c.position.y - c.depth / 2 });
+        expand({ x: c.position.x + c.width / 2, y: c.position.y + c.depth / 2 });
+      });
+      elements.stairs.forEach((s) => {
+        if (!match(s.levelId)) return;
+        expand(s.start);
+        expand(s.end);
+      });
+      elements.railings.forEach((rl) => {
+        if (!match(rl.levelId)) return;
+        rl.points.forEach(expand);
+      });
+      elements.rooms.forEach((rm) => {
+        if (!match(rm.levelId)) return;
+        rm.polygon.forEach(expand);
+      });
+      elements.roomSeparators.forEach((rs) => {
+        if (!match(rs.levelId)) return;
+        expand(rs.start);
+        expand(rs.end);
+      });
+      elements.dimensions.forEach((d) => {
+        if (!match(d.levelId)) return;
+        if (!d.view || d.view === 'plan') {
+          expand(d.start);
+          expand(d.end);
+        }
+      });
+      elements.sections.forEach((s) => {
+        expand(s.start);
+        expand(s.end);
+      });
+    };
+
+    collectFrom(activeView === 'plan');
+    if (!isFinite(minX) && activeView === 'plan') {
+      collectFrom(false);
+    }
 
     if (!isFinite(minX)) return null;
     return {
@@ -148,7 +185,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       width: Math.max(0.5, maxX - minX),
       height: Math.max(0.5, maxY - minY),
     };
-  }, [elements]);
+  }, [elements, activeView, activeLevelId]);
 
   // Enquadrar Projeto (Zoom Extents / Fit - Padrão Revit ZE / ZF / Duplo clique no scroll)
   const zoomToFitProject = useCallback(() => {
@@ -568,13 +605,47 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       color: 0x334155,
       roughness: 0.9,
     });
-    const roofMaterial = new THREE.MeshStandardMaterial({
-      color: 0x475569,
-      roughness: 0.6,
+    const roofTileMaterial = new THREE.MeshStandardMaterial({
+      color: 0x9c4a32, // Telha cerâmica colonial quente
+      roughness: 0.65,
+      metalness: 0.05,
+    });
+    const roofMetalMaterial = new THREE.MeshStandardMaterial({
+      color: 0x52657a, // Telha metálica / fibrocimento / laje
+      roughness: 0.55,
+      metalness: 0.15,
+    });
+    const column3DMaterial = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.5,
+      metalness: 0.08,
+    });
+    const column2DMaterial = new THREE.MeshBasicMaterial({
+      color: 0x1e293b,
     });
     const stairMaterial = new THREE.MeshStandardMaterial({
       color: 0x64748b,
       roughness: 0.5,
+    });
+    const handrailMaterial = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.3,
+      metalness: 0.65,
+    });
+    const parapetMaterial = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.65,
+    });
+    const underlayFillMaterial = new THREE.MeshBasicMaterial({
+      color: 0x334155,
+      transparent: true,
+      opacity: 0.18,
+      depthWrite: false,
+    });
+    const underlayEdgeMaterial = new THREE.LineBasicMaterial({
+      color: 0x64748b,
+      transparent: true,
+      opacity: 0.45,
     });
 
     const addMeshWithEdges = (
@@ -583,7 +654,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       x: number,
       y: number,
       z: number,
-      rotZ: number = 0
+      rotZ: number = 0,
+      edgeAngle: number = 15
     ) => {
       const mesh = new THREE.Mesh(geom, mat);
       mesh.position.set(x, y, z);
@@ -591,15 +663,94 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       mesh.castShadow = is3D;
       mesh.receiveShadow = is3D;
 
-      const edges = new THREE.EdgesGeometry(geom);
+      const edges = new THREE.EdgesGeometry(geom, edgeAngle);
       const edgeLine = new THREE.LineSegments(edges, is3D ? edgeMaterial3D : edgeMaterial2D);
       mesh.add(edgeLine);
       group.add(mesh);
       return mesh;
     };
 
+    const addCylinderSegment3D = (
+      p1: { x: number; y: number; z: number },
+      p2: { x: number; y: number; z: number },
+      radius: number,
+      mat: THREE.Material
+    ) => {
+      const v1 = new THREE.Vector3(p1.x, p1.y, p1.z);
+      const v2 = new THREE.Vector3(p2.x, p2.y, p2.z);
+      const dir = new THREE.Vector3().subVectors(v2, v1);
+      const len = dir.length();
+      if (len < 0.01) return;
+      const geom = new THREE.CylinderGeometry(radius, radius, len, 8);
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.copy(v1).addScaledVector(dir, 0.5);
+      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+      mesh.castShadow = is3D;
+      group.add(mesh);
+    };
+
+    // Isolamento de Pavimento na Planta 2D (3D e Cortes sempre exibem todos os pavimentos)
+    const visibleFloors = is3D ? elements.floors : elements.floors.filter((f) => f.levelId === activeLevelId);
+    const visibleRoofs = is3D ? elements.roofs : elements.roofs.filter((r) => r.levelId === activeLevelId);
+    const visibleColumns = is3D ? elements.columns : elements.columns.filter((c) => c.levelId === activeLevelId);
+    const visibleStairs = is3D ? elements.stairs : elements.stairs.filter((s) => s.levelId === activeLevelId);
+    const visibleRailings = is3D ? elements.railings : elements.railings.filter((r) => r.levelId === activeLevelId);
+    const visibleWalls = is3D ? elements.walls : elements.walls.filter((w) => w.levelId === activeLevelId);
+
+    // 0. SUBJACÊNCIA (UNDERLAY) NA PLANTA 2D — Exibe o pavimento inferior em cinza translúcido (não selecionável)
+    const resolvedUnderlayId = !is3D ? resolveUnderlayLevelId(underlayLevelId, activeLevelId, levels) : null;
+    if (resolvedUnderlayId) {
+      const uZ = -0.04;
+      elements.walls
+        .filter((w) => w.levelId === resolvedUnderlayId)
+        .forEach((wall) => {
+          const dx = wall.end.x - wall.start.x;
+          const dy = wall.end.y - wall.start.y;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.02) return;
+          const geom = new THREE.BoxGeometry(len, wall.thickness, 0.01);
+          const mesh = new THREE.Mesh(geom, underlayFillMaterial);
+          mesh.position.set((wall.start.x + wall.end.x) / 2, (wall.start.y + wall.end.y) / 2, uZ);
+          mesh.rotation.z = Math.atan2(dy, dx);
+          mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom), underlayEdgeMaterial));
+          group.add(mesh);
+        });
+
+      elements.columns
+        .filter((c) => c.levelId === resolvedUnderlayId)
+        .forEach((col) => {
+          const geom =
+            col.shape === 'circular'
+              ? new THREE.CylinderGeometry(col.width / 2, col.width / 2, 0.01, 16)
+              : new THREE.BoxGeometry(col.width, col.depth, 0.01);
+          const mesh = new THREE.Mesh(geom, underlayFillMaterial);
+          mesh.position.set(col.position.x, col.position.y, uZ);
+          if (col.shape === 'circular') {
+            mesh.rotation.x = Math.PI / 2;
+          } else {
+            mesh.rotation.z = ((col.rotation || 0) * Math.PI) / 180;
+          }
+          mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom), underlayEdgeMaterial));
+          group.add(mesh);
+        });
+
+      elements.stairs
+        .filter((s) => s.levelId === resolvedUnderlayId)
+        .forEach((st) => {
+          const computed = computeStairGeometry(st, levels);
+          computed.blocks.forEach((b) => {
+            const geom = new THREE.BoxGeometry(b.length, b.width, 0.01);
+            const mesh = new THREE.Mesh(geom, underlayFillMaterial);
+            mesh.position.set(b.cx, b.cy, uZ);
+            mesh.rotation.z = b.angle;
+            mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom), underlayEdgeMaterial));
+            group.add(mesh);
+          });
+        });
+    }
+
     // A. PISOS / LAJES (Floors) com Elevação por Nível
-    elements.floors.forEach((fl) => {
+    visibleFloors.forEach((fl) => {
       if (fl.polygon.length < 3) return;
       const shape = new THREE.Shape();
       shape.moveTo(fl.polygon[0].x, fl.polygon[0].y);
@@ -612,7 +763,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const extrudeSettings = { depth: thickness, bevelEnabled: false };
       const geom = new THREE.ExtrudeGeometry(shape, extrudeSettings);
       const baseElev = is3D ? getLevelElevation(fl.levelId) : 0;
-      const elev = baseElev + (fl.elevationOffset || 0) - (is3D ? thickness : 0.05);
+      const elev = baseElev + (fl.elevationOffset || 0) - (is3D ? thickness : 0.02);
 
       const mesh = new THREE.Mesh(geom, floorMaterial);
       mesh.position.set(0, 0, elev);
@@ -624,72 +775,165 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       group.add(mesh);
     });
 
-    // B. TELHADOS / COBERTURAS (Roofs) com Elevação por Nível
-    elements.roofs.forEach((rf) => {
-      if (rf.polygon.length < 3) return;
-      const shape = new THREE.Shape();
-      shape.moveTo(rf.polygon[0].x, rf.polygon[0].y);
-      for (let i = 1; i < rf.polygon.length; i++) {
-        shape.lineTo(rf.polygon[i].x, rf.polygon[i].y);
-      }
-      shape.closePath();
+    // B. TELHADOS / COBERTURAS INCLINADOS REAIS (1, 2, 4 águas e plano com beiral)
+    if (is3D) {
+      visibleRoofs.forEach((rf) => {
+        if (rf.polygon.length < 3) return;
+        const roofBaseZ = getRoofBaseZ(rf, levels);
+        const geom = buildRoofGeometry3D(rf, roofBaseZ);
+        if (!geom) return;
 
-      const thickness = 0.2;
-      const geom = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
-      const baseElev = is3D ? getLevelElevation(rf.levelId) : 0;
-      const mesh = new THREE.Mesh(geom, roofMaterial);
-      mesh.position.set(0, 0, baseElev + (is3D ? 2.8 : 0.1));
-      mesh.castShadow = is3D;
-      mesh.receiveShadow = is3D;
+        const isCeramic = (rf.material || rf.typeName || '').toLowerCase().includes('cerâm') ||
+          (rf.material || rf.typeName || '').toLowerCase().includes('colonial');
+        const mesh = new THREE.Mesh(geom, isCeramic ? roofTileMaterial : roofMetalMaterial);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        const edges = new THREE.EdgesGeometry(geom, 18);
+        mesh.add(new THREE.LineSegments(edges, edgeMaterial3D));
+        group.add(mesh);
+      });
+    }
 
-      const edges = new THREE.EdgesGeometry(geom);
-      mesh.add(new THREE.LineSegments(edges, is3D ? edgeMaterial3D : edgeMaterial2D));
-      group.add(mesh);
-    });
+    // B2. PILARES ESTRUTURAIS / ARQUITETÔNICOS (Columns)
+    visibleColumns.forEach((col) => {
+      const { baseZ, height: colHeight } = getVerticalBounds(col, levels);
+      const h = is3D ? colHeight : 0.05;
+      const zCenter = is3D ? baseZ + colHeight / 2 : 0.025;
 
-    // C. ESCADAS PARAMÉTRICAS (Fórmula de Blondel) com Elevação por Nível
-    elements.stairs.forEach((st) => {
-      const dx = st.end.x - st.start.x;
-      const dy = st.end.y - st.start.y;
-      const totalLen = Math.sqrt(dx * dx + dy * dy);
-      if (totalLen < 0.2) return;
-
-      const angle = Math.atan2(dy, dx);
-      const totalRise = 2.8;
-      const steps = Math.max(2, Math.round(totalRise / (st.riserHeight || 0.175)));
-      const riser = totalRise / steps;
-      const stepLength = totalLen / steps;
-      const width = st.width || 0.9;
-      const baseElev = is3D ? getLevelElevation(st.levelId) : 0;
-
-      for (let s = 0; s < steps; s++) {
-        const distFromStart = (s + 0.5) * stepLength;
-        const sx = st.start.x + (dx / totalLen) * distFromStart;
-        const sy = st.start.y + (dy / totalLen) * distFromStart;
-
-        const stepGeom = new THREE.BoxGeometry(stepLength, width, is3D ? riser * (s + 1) : 0.05);
+      if (col.shape === 'circular') {
+        const radius = Math.max(0.05, (col.width || 0.2) / 2);
+        const geom = new THREE.CylinderGeometry(radius, radius, h, 20);
+        const mesh = new THREE.Mesh(geom, is3D ? column3DMaterial : column2DMaterial);
+        mesh.position.set(col.position.x, col.position.y, zCenter);
+        mesh.rotation.x = Math.PI / 2;
+        mesh.castShadow = is3D;
+        mesh.receiveShadow = is3D;
+        mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom, 24), is3D ? edgeMaterial3D : edgeMaterial2D));
+        group.add(mesh);
+      } else {
+        const geom = new THREE.BoxGeometry(col.width || 0.15, col.depth || 0.15, h);
         addMeshWithEdges(
-          stepGeom,
-          stairMaterial,
-          sx,
-          sy,
-          baseElev + (is3D ? (riser * (s + 1)) / 2 : 0.02),
-          angle
+          geom,
+          is3D ? column3DMaterial : column2DMaterial,
+          col.position.x,
+          col.position.y,
+          zCenter,
+          ((col.rotation || 0) * Math.PI) / 180
         );
       }
     });
 
-    // D. PAREDES COM VÃOS DE PORTAS E JANELAS + DINTÉIS + PEITORIS
-    elements.walls.forEach((wall) => {
+    // C. ESCADAS PARAMÉTRICAS REAIS (Reta, L com patamar, U com patamar + Desnível real + Corrimão)
+    visibleStairs.forEach((st) => {
+      const computed = computeStairGeometry(st, levels);
+      const baseElev = is3D ? getLevelElevation(st.levelId) + (st.baseOffset || 0) : 0;
+
+      computed.blocks.forEach((b) => {
+        const bh = is3D ? Math.max(0.06, b.topZ - b.bottomZ) : 0.04;
+        const bz = is3D ? baseElev + (b.bottomZ + b.topZ) / 2 : 0.02;
+        const stepGeom = new THREE.BoxGeometry(b.length, b.width, bh);
+        addMeshWithEdges(stepGeom, stairMaterial, b.cx, b.cy, bz, b.angle);
+      });
+
+      if (is3D && computed.railPaths3D.length > 0) {
+        computed.railPaths3D.forEach((path) => {
+          for (let i = 0; i < path.length - 1; i++) {
+            const pA = { x: path[i].x, y: path[i].y, z: baseElev + path[i].z };
+            const pB = { x: path[i + 1].x, y: path[i + 1].y, z: baseElev + path[i + 1].z };
+            addCylinderSegment3D(pA, pB, 0.022, handrailMaterial);
+
+            // Montantes verticais no início e fim do trecho
+            addCylinderSegment3D({ x: pA.x, y: pA.y, z: pA.z - 0.92 }, pA, 0.016, handrailMaterial);
+            if (i === path.length - 2) {
+              addCylinderSegment3D({ x: pB.x, y: pB.y, z: pB.z - 0.92 }, pB, 0.016, handrailMaterial);
+            }
+          }
+        });
+      }
+    });
+
+    // C2. GUARDA-CORPOS E MURETAS (Railings)
+    visibleRailings.forEach((rl) => {
+      if (rl.points.length < 2) return;
+      const baseElev = is3D ? getLevelElevation(rl.levelId) + (rl.baseOffset || 0) : 0;
+      const h = rl.height || 1.05;
+      const thick = rl.thickness || (rl.style === 'parapet' ? 0.12 : 0.05);
+      const postSpacing = Math.max(0.4, rl.postSpacing || 1.2);
+
+      for (let i = 0; i < rl.points.length - 1; i++) {
+        const p0 = rl.points[i];
+        const p1 = rl.points[i + 1];
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 0.05) continue;
+        const ang = Math.atan2(dy, dx);
+        const mx = (p0.x + p1.x) / 2;
+        const my = (p0.y + p1.y) / 2;
+
+        if (!is3D) {
+          const geom2D = new THREE.BoxGeometry(segLen, Math.max(0.05, thick), 0.03);
+          addMeshWithEdges(geom2D, wall2DMaterial, mx, my, 0.022, ang);
+          continue;
+        }
+
+        if (rl.style === 'parapet') {
+          // Mureta / Parapeito de alvenaria + rufo superior
+          const bodyGeom = new THREE.BoxGeometry(segLen, thick, h);
+          addMeshWithEdges(bodyGeom, parapetMaterial, mx, my, baseElev + h / 2, ang);
+          const capGeom = new THREE.BoxGeometry(segLen + 0.02, thick + 0.03, 0.035);
+          addMeshWithEdges(capGeom, sillMaterial, mx, my, baseElev + h + 0.018, ang);
+        } else {
+          // Corrimão superior + base + montantes
+          const topRailGeom = new THREE.BoxGeometry(segLen, 0.045, 0.04);
+          addMeshWithEdges(topRailGeom, handrailMaterial, mx, my, baseElev + h - 0.02, ang);
+
+          const botRailGeom = new THREE.BoxGeometry(segLen, 0.035, 0.03);
+          addMeshWithEdges(botRailGeom, handrailMaterial, mx, my, baseElev + 0.06, ang);
+
+          const posts = Math.max(1, Math.ceil(segLen / postSpacing));
+          for (let k = 0; k <= posts; k++) {
+            const t = k / posts;
+            const px = p0.x + dx * t;
+            const py = p0.y + dy * t;
+            const postGeom = new THREE.BoxGeometry(0.04, 0.04, h);
+            addMeshWithEdges(postGeom, handrailMaterial, px, py, baseElev + h / 2, ang);
+          }
+
+          if (rl.style === 'glass') {
+            const panelGeom = new THREE.BoxGeometry(Math.max(0.05, segLen - 0.04), 0.015, Math.max(0.2, h - 0.14));
+            addMeshWithEdges(panelGeom, glassMaterial, mx, my, baseElev + 0.08 + (h - 0.14) / 2, ang);
+          } else {
+            // Gradil de barras verticais
+            const bars = Math.max(2, Math.floor(segLen / 0.15));
+            for (let b = 1; b < bars; b++) {
+              const t = b / bars;
+              const bx = p0.x + dx * t;
+              const by = p0.y + dy * t;
+              const barGeom = new THREE.BoxGeometry(0.018, 0.018, Math.max(0.2, h - 0.12));
+              const barMesh = new THREE.Mesh(barGeom, handrailMaterial);
+              barMesh.position.set(bx, by, baseElev + 0.06 + (h - 0.12) / 2);
+              barMesh.rotation.z = ang;
+              group.add(barMesh);
+            }
+          }
+        }
+      }
+    });
+
+    // D. PAREDES COM VÃOS DE PORTAS E JANELAS + DINTÉIS + PEITORIS + BASE OFFSET / TOP CONSTRAINT
+    visibleWalls.forEach((wall) => {
       const dx = wall.end.x - wall.start.x;
       const dy = wall.end.y - wall.start.y;
       const wallLen = Math.sqrt(dx * dx + dy * dy);
       if (wallLen < 0.02) return;
 
       const angle = Math.atan2(dy, dx);
-      const wallHeight = wall.height;
+      const vBounds = getVerticalBounds(wall, levels);
+      const wallHeight = vBounds.height;
       const wallThickness = wall.thickness;
-      const baseElev = is3D ? getLevelElevation(wall.levelId) : 0;
+      const baseElev = is3D ? vBounds.baseZ : 0;
+      const sameLevelWalls = visibleWalls.filter((w) => w.levelId === wall.levelId);
       const openings = getWallOpenings(wall, elements.doors, elements.windows);
       const solidSegments = getSolidWallSegments(wall, openings);
 
@@ -703,11 +947,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         const isWallEnd = sIdx === solidSegments.length - 1;
 
         const startAnalysis = isWallStart
-          ? analyzeWallEndpoint(wall.start, wall, elements.walls)
+          ? analyzeWallEndpoint(wall.start, wall, sameLevelWalls)
           : { connected: false, isDominant: false, drawCap: false, extendAmount: 0, connectedSide: 0 as const };
 
         const endAnalysis = isWallEnd
-          ? analyzeWallEndpoint(wall.end, wall, elements.walls)
+          ? analyzeWallEndpoint(wall.end, wall, sameLevelWalls)
           : { connected: false, isDominant: false, drawCap: false, extendAmount: 0, connectedSide: 0 as const };
 
         let segStart = { ...seg.start };
@@ -738,7 +982,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.receiveShadow = is3D;
         group.add(mesh);
 
-        // Arestas Técnicas Abertas (em coordenadas mundiais com recorte das paredes conectadas)
+        // Arestas Técnicas Abertas (em coordenadas mundiais com recorte das paredes conectadas do mesmo nível)
         const topZ = baseElev + (is3D ? wallHeight : 0.022);
         const botZ = baseElev + (is3D ? 0.001 : -0.022);
         const edgePoints: THREE.Vector3[] = [];
@@ -746,7 +990,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         // Linha longitudinal 1: Lado +halfW (Mundial)
         const p0_plus = { x: segStart.x + normX * halfW, y: segStart.y + normY * halfW };
         const p1_plus = { x: segEnd.x + normX * halfW, y: segEnd.y + normY * halfW };
-        const visiblePlus = clipSegmentByWalls(p0_plus, p1_plus, wall.id, elements.walls);
+        const visiblePlus = clipSegmentByWalls(p0_plus, p1_plus, wall.id, sameLevelWalls);
         visiblePlus.forEach((sub) => {
           edgePoints.push(new THREE.Vector3(sub.start.x, sub.start.y, topZ), new THREE.Vector3(sub.end.x, sub.end.y, topZ));
           if (is3D) {
@@ -757,7 +1001,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         // Linha longitudinal 2: Lado -halfW (Mundial)
         const p0_minus = { x: segStart.x - normX * halfW, y: segStart.y - normY * halfW };
         const p1_minus = { x: segEnd.x - normX * halfW, y: segEnd.y - normY * halfW };
-        const visibleMinus = clipSegmentByWalls(p0_minus, p1_minus, wall.id, elements.walls);
+        const visibleMinus = clipSegmentByWalls(p0_minus, p1_minus, wall.id, sameLevelWalls);
         visibleMinus.forEach((sub) => {
           edgePoints.push(new THREE.Vector3(sub.start.x, sub.start.y, topZ), new THREE.Vector3(sub.end.x, sub.end.y, topZ));
           if (is3D) {
@@ -766,7 +1010,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         });
 
         // Tampa da ponta inicial: SÓ desenha se for ponta livre no ar (sem parede conectada ou encostada)
-        if (isWallStart && !isPointInsideAnyOtherWall(wall.start, wall.id, elements.walls)) {
+        if (isWallStart && !isPointInsideAnyOtherWall(wall.start, wall.id, sameLevelWalls)) {
           const c0 = { x: segStart.x - normX * halfW, y: segStart.y - normY * halfW };
           const c1 = { x: segStart.x + normX * halfW, y: segStart.y + normY * halfW };
           edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
@@ -778,7 +1022,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         }
 
         // Tampa da ponta final: SÓ desenha se for ponta livre no ar (sem parede conectada ou encostada)
-        if (isWallEnd && !isPointInsideAnyOtherWall(wall.end, wall.id, elements.walls)) {
+        if (isWallEnd && !isPointInsideAnyOtherWall(wall.end, wall.id, sameLevelWalls)) {
           const c0 = { x: segEnd.x - normX * halfW, y: segEnd.y - normY * halfW };
           const c1 = { x: segEnd.x + normX * halfW, y: segEnd.y + normY * halfW };
           edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
@@ -797,6 +1041,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       });
 
       // 2. Vãos com Dintel, Peitoril, Janelas e Portas
+      const levelBaseElev = is3D ? getLevelElevation(wall.levelId) : 0;
+      const openingBaseElev = is3D ? Math.max(baseElev, levelBaseElev) : 0;
+      const belowDoorH = is3D ? Math.max(0, openingBaseElev - baseElev) : 0;
+      const availWallH = Math.max(0.1, baseElev + wallHeight - openingBaseElev);
+
       openings.forEach((op) => {
         const opCenterX = wall.start.x + (dx / wallLen) * (op.centerRatio * wallLen);
         const opCenterY = wall.start.y + (dy / wallLen) * (op.centerRatio * wallLen);
@@ -805,13 +1054,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           const win = op.element as any;
           const sillH = win.sillHeight || 1.1;
           const winH = win.height || 1.0;
-          const dintelH = Math.max(0, wallHeight - (sillH + winH));
+          const totalSillH = belowDoorH + sillH;
+          const dintelH = Math.max(0, availWallH - (sillH + winH));
 
           if (is3D) {
-            // Peitoril da Janela
-            if (sillH > 0.02) {
-              const sillGeom = new THREE.BoxGeometry(op.width, wallThickness, sillH);
-              addMeshWithEdges(sillGeom, sillMaterial, opCenterX, opCenterY, baseElev + sillH / 2, angle);
+            // Peitoril da Janela (incluindo embasamento se baseOffset < 0)
+            if (totalSillH > 0.02) {
+              const sillGeom = new THREE.BoxGeometry(op.width, wallThickness, totalSillH);
+              addMeshWithEdges(sillGeom, sillMaterial, opCenterX, opCenterY, baseElev + totalSillH / 2, angle);
             }
 
             // Dintel (Viga acima da janela)
@@ -822,14 +1072,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 wall3DMaterial,
                 opCenterX,
                 opCenterY,
-                baseElev + sillH + winH + dintelH / 2,
+                openingBaseElev + sillH + winH + dintelH / 2,
                 angle
               );
             }
 
             // Esquadria da Janela (Frame)
             const frameGeom = new THREE.BoxGeometry(op.width, wallThickness * 0.5, winH);
-            addMeshWithEdges(frameGeom, frameMaterial, opCenterX, opCenterY, baseElev + sillH + winH / 2, angle);
+            addMeshWithEdges(frameGeom, frameMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle);
 
             // Vidro Translúcido
             const glassGeom = new THREE.BoxGeometry(
@@ -837,7 +1087,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
               0.02,
               Math.max(0.1, winH - 0.08)
             );
-            addMeshWithEdges(glassGeom, glassMaterial, opCenterX, opCenterY, baseElev + sillH + winH / 2, angle);
+            addMeshWithEdges(glassGeom, glassMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle);
           } else {
             // Representação 2D da Janela (peitoril + linhas de vidro centrais)
             const sillGeom2D = new THREE.BoxGeometry(op.width, wallThickness, 0.02);
@@ -849,9 +1099,15 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         } else if (op.type === 'door') {
           const door = op.element as any;
           const doorH = door.height || 2.1;
-          const dintelH = Math.max(0, wallHeight - doorH);
+          const dintelH = Math.max(0, availWallH - doorH);
 
           if (is3D) {
+            // Embasamento sob a porta se a parede tiver baseOffset negativo
+            if (belowDoorH > 0.02) {
+              const subGeom = new THREE.BoxGeometry(op.width, wallThickness, belowDoorH);
+              addMeshWithEdges(subGeom, wall3DMaterial, opCenterX, opCenterY, baseElev + belowDoorH / 2, angle);
+            }
+
             // Dintel acima da Porta
             if (dintelH > 0.02) {
               const dintelGeom = new THREE.BoxGeometry(op.width, wallThickness, dintelH);
@@ -860,7 +1116,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 wall3DMaterial,
                 opCenterX,
                 opCenterY,
-                baseElev + doorH + dintelH / 2,
+                openingBaseElev + doorH + dintelH / 2,
                 angle
               );
             }
@@ -874,8 +1130,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             const ly = wall.start.y + (dy / wallLen) * leftDist;
             const rx = wall.start.x + (dx / wallLen) * rightDist;
             const ry = wall.start.y + (dy / wallLen) * rightDist;
-            addMeshWithEdges(postGeom, frameMaterial, lx, ly, baseElev + doorH / 2, angle);
-            addMeshWithEdges(postGeom, frameMaterial, rx, ry, baseElev + doorH / 2, angle);
+            addMeshWithEdges(postGeom, frameMaterial, lx, ly, openingBaseElev + doorH / 2, angle);
+            addMeshWithEdges(postGeom, frameMaterial, rx, ry, openingBaseElev + doorH / 2, angle);
 
             // Folha da Porta (aberta a ~75 graus, respeitando flipFacing e flipHand)
             const leafWidth = op.width - postW * 2;
@@ -891,7 +1147,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
               doorLeafMaterial,
               hingeX,
               hingeY,
-              baseElev + doorH / 2,
+              openingBaseElev + doorH / 2,
               angle + swingAngle
             );
           } else {
@@ -906,9 +1162,13 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     elements.windows,
     elements.floors,
     elements.roofs,
+    elements.columns,
     elements.stairs,
+    elements.railings,
     elements.sections,
     levels,
+    activeLevelId,
+    underlayLevelId,
     activeView,
     activeSectionId,
   ]);
