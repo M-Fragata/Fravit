@@ -123,6 +123,8 @@ interface CanvasOverlayProps {
   panRef: React.MutableRefObject<Point2D>;
   zoomRef: React.MutableRefObject<number>;
   triggerRender: () => void;
+  clampPan?: () => void;
+  onZoomToFit?: () => void;
   screenToWorld: (x: number, y: number) => Point2D;
   worldToScreen: (x: number, y: number) => Point2D;
   onCursorMove?: (worldPos: Point2D) => void;
@@ -132,6 +134,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   panRef,
   zoomRef,
   triggerRender,
+  clampPan,
+  onZoomToFit,
   screenToWorld,
   worldToScreen,
   onCursorMove,
@@ -192,6 +196,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const startPanMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isSpacePressedRef = useRef<boolean>(false);
   const isAltPressedRef = useRef<boolean>(false);
+  const lastMiddleClickTimeRef = useRef<number>(0);
 
   // Estados e Refs das Cotas Temporárias Interativas (estilo Autodesk Revit)
   const [witnessOverrides, setWitnessOverrides] = useState<Record<string, WitnessFaceOverride>>({});
@@ -2714,6 +2719,18 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
   // Manipulação de Ponteiro com setPointerCapture para Pan Confiável com Scroll e Botão Direito
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // Duplo clique no botão do meio (scroll): Enquadrar Projeto (Zoom Extents - padrão Revit/AutoCAD)
+    if (e.button === 1 && onZoomToFit) {
+      const now = Date.now();
+      if (now - lastMiddleClickTimeRef.current < 350) {
+        lastMiddleClickTimeRef.current = 0;
+        e.preventDefault();
+        onZoomToFit();
+        return;
+      }
+      lastMiddleClickTimeRef.current = now;
+    }
+
     // Botão do meio (1), botão direito (2) ou Tecla Espaço para Pan
     if (e.button === 1 || e.button === 2 || isSpacePressedRef.current) {
       e.preventDefault();
@@ -3447,7 +3464,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     const screenPos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
     mousePosScreenRef.current = screenPos;
 
-    // Pan ativo
+    // Pan ativo (travado estritamente dentro dos limites do grid 300m x 300m)
     if (isPanningRef.current) {
       const dx = (e.clientX - startPanMouseRef.current.x) / zoomRef.current;
       const dy = (e.clientY - startPanMouseRef.current.y) / zoomRef.current;
@@ -3456,6 +3473,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       panRef.current.y += dy;
       startPanMouseRef.current = { x: e.clientX, y: e.clientY };
 
+      if (clampPan) clampPan();
       triggerRender();
       return;
     }

@@ -10,9 +10,14 @@ import {
   isPointInsideAnyOtherWall,
 } from '../../cad-core/geometry/wallGeometry';
 import { distance } from '../../cad-core/snaps/snapEngine';
-import { createInfiniteGrid } from '../../cad-core/geometry/infiniteGrid';
+import {
+  createInfiniteGrid,
+  WORLD_GRID_SIZE,
+  WORLD_GRID_HALF,
+} from '../../cad-core/geometry/infiniteGrid';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
+import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation } from 'lucide-react';
 
 interface CADViewportProps {
   onCursorMove?: (worldPos: Point2D) => void;
@@ -53,6 +58,166 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const sectionPanRef = useRef({ u: 0, z: 1.4 });
   const isDraggingSectionRef = useRef(false);
   const lastSectionMouseRef = useRef({ x: 0, y: 0 });
+
+  // Calcula o zoom mínimo dinâmico para que a viewport nunca ultrapasse os limites do grid (300m x 300m)
+  const getMinPlanZoom = useCallback((): number => {
+    const w = containerRef.current?.clientWidth || 800;
+    const h = containerRef.current?.clientHeight || 600;
+    return Math.max(w / WORLD_GRID_SIZE, h / WORLD_GRID_SIZE);
+  }, []);
+
+  // Clampa zoom e pan 2D estritamente dentro da área de trabalho do grid (-150m a +150m)
+  const clampPlanViewport = useCallback(() => {
+    const w = containerRef.current?.clientWidth || 800;
+    const h = containerRef.current?.clientHeight || 600;
+    const minZoom = Math.max(w / WORLD_GRID_SIZE, h / WORLD_GRID_SIZE);
+
+    if (zoomRef.current < minZoom) zoomRef.current = minZoom;
+    if (zoomRef.current > 300) zoomRef.current = 300;
+
+    const halfVisW = w / zoomRef.current / 2;
+    const halfVisH = h / zoomRef.current / 2;
+    const maxPanX = Math.max(0, WORLD_GRID_HALF - halfVisW);
+    const maxPanY = Math.max(0, WORLD_GRID_HALF - halfVisH);
+
+    panRef.current.x = Math.max(-maxPanX, Math.min(maxPanX, panRef.current.x));
+    panRef.current.y = Math.max(-maxPanY, Math.min(maxPanY, panRef.current.y));
+  }, []);
+
+  // Calcula a caixa envolvente (bounding box) de todos os elementos existentes no projeto
+  const getProjectBounds = useCallback(() => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    const expand = (pt: Point2D) => {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    };
+
+    elements.walls.forEach((w) => {
+      expand(w.start);
+      expand(w.end);
+    });
+    elements.floors.forEach((f) => f.polygon.forEach(expand));
+    elements.roofs.forEach((r) => r.polygon.forEach(expand));
+    elements.stairs.forEach((s) => {
+      expand(s.start);
+      expand(s.end);
+    });
+    elements.rooms.forEach((rm) => rm.polygon.forEach(expand));
+    elements.roomSeparators.forEach((rs) => {
+      expand(rs.start);
+      expand(rs.end);
+    });
+    elements.dimensions.forEach((d) => {
+      if (!d.view || d.view === 'plan') {
+        expand(d.start);
+        expand(d.end);
+      }
+    });
+    elements.sections.forEach((s) => {
+      expand(s.start);
+      expand(s.end);
+    });
+
+    if (!isFinite(minX)) return null;
+    return {
+      minX,
+      maxX,
+      minY,
+      maxY,
+      cx: (minX + maxX) / 2,
+      cy: (minY + maxY) / 2,
+      width: Math.max(0.5, maxX - minX),
+      height: Math.max(0.5, maxY - minY),
+    };
+  }, [elements]);
+
+  // Enquadrar Projeto (Zoom Extents / Fit - Padrão Revit ZE / ZF / Duplo clique no scroll)
+  const zoomToFitProject = useCallback(() => {
+    const bounds = getProjectBounds();
+    const w = containerRef.current?.clientWidth || 800;
+    const h = containerRef.current?.clientHeight || 600;
+
+    if (activeView === '3d') {
+      if (bounds) {
+        orbitRef.current.target.set(bounds.cx, bounds.cy, 1.4);
+        const diag = Math.hypot(bounds.width, bounds.height);
+        orbitRef.current.radius = Math.max(8, Math.min(140, diag * 1.35));
+      } else {
+        orbitRef.current.target.set(0, 0, 1.4);
+        orbitRef.current.radius = 18;
+      }
+      triggerRender();
+      return;
+    }
+
+    if (activeView === 'section') {
+      sectionPanRef.current = { u: 0, z: 1.4 };
+      zoomRef.current = 55;
+      triggerRender();
+      return;
+    }
+
+    if (bounds) {
+      const marginFactor = 1.28;
+      const fitZoomX = w / (bounds.width * marginFactor);
+      const fitZoomY = h / (bounds.height * marginFactor);
+      const targetZoom = Math.min(fitZoomX, fitZoomY, 120);
+      panRef.current = { x: bounds.cx, y: bounds.cy };
+      zoomRef.current = Math.max(getMinPlanZoom(), targetZoom);
+    } else {
+      panRef.current = { x: 0, y: 0 };
+      zoomRef.current = 60;
+    }
+    clampPlanViewport();
+    triggerRender();
+  }, [activeView, getProjectBounds, getMinPlanZoom, clampPlanViewport, triggerRender]);
+
+  // Voltar para a origem (0, 0)
+  const goToOrigin = useCallback(() => {
+    if (activeView === '3d') {
+      orbitRef.current.target.set(0, 0, 1.4);
+      orbitRef.current.radius = 18;
+      triggerRender();
+      return;
+    }
+    if (activeView === 'section') {
+      sectionPanRef.current = { u: 0, z: 1.4 };
+      zoomRef.current = 60;
+      triggerRender();
+      return;
+    }
+    panRef.current = { x: 0, y: 0 };
+    zoomRef.current = 60;
+    clampPlanViewport();
+    triggerRender();
+  }, [activeView, clampPlanViewport, triggerRender]);
+
+  // Zoom por passo nos botões +/-
+  const applyZoomStep = useCallback(
+    (factor: number) => {
+      if (activeView === '3d') {
+        const inv = factor > 1 ? 0.85 : 1.18;
+        orbitRef.current.radius = Math.max(3, Math.min(150, orbitRef.current.radius * inv));
+        triggerRender();
+        return;
+      }
+      if (activeView === 'section') {
+        zoomRef.current = Math.max(10, Math.min(300, zoomRef.current * factor));
+        triggerRender();
+        return;
+      }
+      zoomRef.current = Math.max(getMinPlanZoom(), Math.min(300, zoomRef.current * factor));
+      clampPlanViewport();
+      triggerRender();
+    },
+    [activeView, getMinPlanZoom, clampPlanViewport, triggerRender]
+  );
 
   const getLevelElevation = (levelId?: string): number => {
     const lvl = levels.find((l) => l.id === levelId);
@@ -249,6 +414,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const newAspect = w / h;
 
       renderer.setSize(w, h);
+      clampPlanViewport();
 
       const newFrustum = h / zoomRef.current;
       orthoCam.left = (-newFrustum * newAspect) / 2;
@@ -732,7 +898,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
       if (activeView === '3d') {
         const factor = e.deltaY > 0 ? 1.1 : 0.9;
-        orbitRef.current.radius = Math.max(2, Math.min(80, orbitRef.current.radius * factor));
+        orbitRef.current.radius = Math.max(3, Math.min(150, orbitRef.current.radius * factor));
       } else if (activeView === 'section') {
         // Zoom suave centrado na vista de corte fatiada
         const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
@@ -741,7 +907,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       } else {
         const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
         const oldZoom = zoomRef.current;
-        const newZoom = Math.max(10, Math.min(300, oldZoom * zoomFactor));
+        const minZoom = getMinPlanZoom();
+        const newZoom = Math.max(minZoom, Math.min(300, oldZoom * zoomFactor));
 
         const rect = container.getBoundingClientRect();
         const mouseX = e.clientX - rect.left - rect.width / 2;
@@ -754,13 +921,45 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         panRef.current.y = worldMouseBeforeY + mouseY / newZoom;
         zoomRef.current = newZoom;
 
+        clampPlanViewport();
         triggerRender();
       }
     };
 
     container.addEventListener('wheel', onWheel, { passive: false });
     return () => container.removeEventListener('wheel', onWheel);
-  }, [activeView, triggerRender]);
+  }, [activeView, triggerRender, getMinPlanZoom, clampPlanViewport]);
+
+  // 3.1. Atalhos globais Revit de Zoom: ZE e ZF (funciona em 2D, 3D e Corte)
+  const zoomShortcutBufRef = useRef<string>('');
+  const zoomShortcutTimerRef = useRef<any>(null);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+
+      const ch = e.key.toLowerCase();
+      if (!/[a-z]/.test(ch)) return;
+
+      zoomShortcutBufRef.current += ch;
+      if (zoomShortcutTimerRef.current) clearTimeout(zoomShortcutTimerRef.current);
+      zoomShortcutTimerRef.current = setTimeout(() => {
+        zoomShortcutBufRef.current = '';
+      }, 900);
+
+      if (zoomShortcutBufRef.current.endsWith('ze') || zoomShortcutBufRef.current.endsWith('zf')) {
+        e.preventDefault();
+        zoomShortcutBufRef.current = '';
+        zoomToFitProject();
+      } else if (zoomShortcutBufRef.current.length > 2) {
+        zoomShortcutBufRef.current = ch;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [zoomToFitProject]);
 
   // Conversores de Coordenadas: Tela <-> Mundo (baseados em refs em tempo real)
   const screenToWorld = useCallback((screenX: number, screenY: number): Point2D => {
@@ -792,8 +991,20 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
   // Manipulação de Mouse no modo 3D (Shift+Scroll para Órbita 3D, Scroll puro para Pan 2D)
   const orbitModeRef = useRef<'orbit' | 'pan'>('orbit');
+  const lastMiddleClickRef = useRef<number>(0);
 
   const handlePointerDownContainer = (e: React.PointerEvent) => {
+    if (e.button === 1 && (activeView === '3d' || activeView === 'section')) {
+      const now = Date.now();
+      if (now - lastMiddleClickRef.current < 350) {
+        lastMiddleClickRef.current = 0;
+        e.preventDefault();
+        zoomToFitProject();
+        return;
+      }
+      lastMiddleClickRef.current = now;
+    }
+
     if (activeView === '3d') {
       if (e.button === 1 || e.button === 2 || e.button === 0) {
         const shouldOrbit = e.shiftKey || (e.button === 0 && !e.altKey);
@@ -839,6 +1050,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           const panSpeed = orbitRef.current.radius * 0.0016;
           orbitRef.current.target.addScaledVector(right, -dx * panSpeed);
           orbitRef.current.target.addScaledVector(up, dy * panSpeed);
+          orbitRef.current.target.x = Math.max(
+            -WORLD_GRID_HALF,
+            Math.min(WORLD_GRID_HALF, orbitRef.current.target.x)
+          );
+          orbitRef.current.target.y = Math.max(
+            -WORLD_GRID_HALF,
+            Math.min(WORLD_GRID_HALF, orbitRef.current.target.y)
+          );
         }
       }
     } else if (activeView === 'section' && isDraggingSectionRef.current) {
@@ -899,6 +1118,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           panRef={panRef}
           zoomRef={zoomRef}
           triggerRender={triggerRender}
+          clampPan={clampPlanViewport}
+          onZoomToFit={zoomToFitProject}
           screenToWorld={screenToWorld}
           worldToScreen={worldToScreen}
           onCursorMove={onCursorMove}
@@ -914,6 +1135,174 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           onCursorMove={onCursorMove}
         />
       )}
+
+      {/* Pílula Direcional Automática 'Voltar ao Projeto' (Estilo Figma — aparece apenas se o projeto sair totalmente da tela) */}
+      {activeView === 'plan' &&
+        (() => {
+          const bounds = getProjectBounds();
+          const w = containerRef.current?.clientWidth || 0;
+          const h = containerRef.current?.clientHeight || 0;
+          if (!bounds || w === 0 || h === 0) return null;
+
+          const halfVisW = w / zoomRef.current / 2;
+          const halfVisH = h / zoomRef.current / 2;
+          const visMinX = panRef.current.x - halfVisW;
+          const visMaxX = panRef.current.x + halfVisW;
+          const visMinY = panRef.current.y - halfVisH;
+          const visMaxY = panRef.current.y + halfVisH;
+
+          const isOffscreen =
+            bounds.maxX < visMinX ||
+            bounds.minX > visMaxX ||
+            bounds.maxY < visMinY ||
+            bounds.minY > visMaxY;
+
+          if (!isOffscreen) return null;
+
+          const dx = bounds.cx - panRef.current.x;
+          const dy = bounds.cy - panRef.current.y;
+          const distM = Math.round(Math.hypot(dx, dy));
+          // Ângulo para girar o ícone Navigation (que aponta para 45° NE por padrão, mas usamos rotação simples para apontar na direção real)
+          const angleDeg = (Math.atan2(-dy, dx) * 180) / Math.PI + 45;
+
+          return (
+            <button
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={zoomToFitProject}
+              title="Enquadrar projeto na tela (ZE / Duplo clique no scroll)"
+              style={{
+                position: 'absolute',
+                top: 14,
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: 35,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '7px 14px',
+                borderRadius: 999,
+                background: 'rgba(15, 23, 42, 0.94)',
+                border: '1px solid rgba(56, 189, 248, 0.7)',
+                color: '#e0f2fe',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+                boxShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
+                backdropFilter: 'blur(8px)',
+              }}
+            >
+              <Navigation
+                size={13}
+                style={{
+                  color: '#38bdf8',
+                  transform: `rotate(${angleDeg}deg)`,
+                  transition: 'transform 0.1s linear',
+                }}
+              />
+              <span>Voltar ao Projeto</span>
+              <span
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 11,
+                  color: '#38bdf8',
+                  opacity: 0.9,
+                }}
+              >
+                ({distM}m)
+              </span>
+            </button>
+          );
+        })()}
+
+      {/* Mini Controles Discretos de Navegação no Canto Inferior Esquerdo */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        style={{
+          position: 'absolute',
+          bottom: 16,
+          left: 16,
+          zIndex: 30,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '4px',
+          borderRadius: '8px',
+          background: 'rgba(15, 23, 42, 0.88)',
+          border: '1px solid var(--border-color)',
+          boxShadow: '0 4px 14px rgba(0, 0, 0, 0.4)',
+          backdropFilter: 'blur(6px)',
+        }}
+      >
+        <button
+          onClick={() => applyZoomStep(1.25)}
+          title="Aproximar (Zoom In)"
+          style={{
+            background: 'transparent',
+            border: 'none',
+            color: 'var(--text-muted)',
+            cursor: 'pointer',
+            padding: '5px',
+            borderRadius: '5px',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          <ZoomIn size={14} />
+        </button>
+        <button
+          onClick={() => applyZoomStep(0.8)}
+          title="Afastar (Zoom Out)"
+          style={{
+            background: 'transparent',
+            border: 'none',
+            color: 'var(--text-muted)',
+            cursor: 'pointer',
+            padding: '5px',
+            borderRadius: '5px',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          <ZoomOut size={14} />
+        </button>
+        <div style={{ width: 1, height: 16, background: 'var(--border-color)', margin: '0 2px' }} />
+        <button
+          onClick={zoomToFitProject}
+          title="Enquadrar Projeto (Atalho: ZE / ZF ou Duplo Clique no Scroll)"
+          style={{
+            background: 'rgba(56, 189, 248, 0.12)',
+            border: '1px solid rgba(56, 189, 248, 0.3)',
+            color: 'var(--cad-cyan)',
+            cursor: 'pointer',
+            padding: '4px 8px',
+            borderRadius: '5px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            fontSize: '11px',
+            fontWeight: 600,
+          }}
+        >
+          <Maximize2 size={12} />
+          <span>Enquadrar</span>
+        </button>
+        <button
+          onClick={goToOrigin}
+          title="Ir para a Origem (0, 0)"
+          style={{
+            background: 'transparent',
+            border: 'none',
+            color: 'var(--text-muted)',
+            cursor: 'pointer',
+            padding: '5px',
+            borderRadius: '5px',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          <Crosshair size={14} />
+        </button>
+      </div>
 
     </div>
   );
