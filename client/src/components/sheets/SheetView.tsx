@@ -26,6 +26,22 @@ import {
 } from '../../services/pdfExportService';
 import { computeInteriorLabelPoint } from '../../cad-core/geometry/roomDetection';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
+import { formatElevationNBR, formatOpeningDimensionTag } from '../../cad-core/geometry/annotations2D';
+import { getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
+
+const DOOR_CAT_LABELS: Record<string, string> = {
+  Giro: 'Porta Abrir',
+  Dupla: 'Porta Dupla',
+  Correr: 'Porta Correr',
+  Pivotante: 'Pivotante',
+  VaoLivre: 'Vão Livre',
+};
+
+const WIN_CAT_LABELS: Record<string, string> = {
+  Correr: 'Jan. Correr',
+  Basculante: 'Basculante',
+  Fixo: 'Vidro Fixo',
+};
 
 export const SheetView: React.FC = () => {
   const state = useBIM();
@@ -68,12 +84,19 @@ export const SheetView: React.FC = () => {
 
   // Agrupamento de quantitativos para a tabela de esquadrias
   const doorSchedule = useMemo(() => {
-    const map = new Map<string, { code: string; width: number; height: number; count: number }>();
+    const map = new Map<string, { code: string; label: string; width: number; height: number; count: number }>();
     let pIdx = 1;
     elements.doors.forEach((d) => {
-      const key = `${Math.round(d.width * 100)}x${Math.round(d.height * 100)}`;
+      const cat = d.category || 'Giro';
+      const key = `${cat}-${Math.round(d.width * 100)}x${Math.round(d.height * 100)}`;
       if (!map.has(key)) {
-        map.set(key, { code: `P${pIdx++}`, width: d.width, height: d.height, count: 0 });
+        map.set(key, {
+          code: d.tagCode || `P${pIdx++}`,
+          label: DOOR_CAT_LABELS[cat] || 'Porta',
+          width: d.width,
+          height: d.height,
+          count: 0,
+        });
       }
       map.get(key)!.count += 1;
     });
@@ -81,12 +104,20 @@ export const SheetView: React.FC = () => {
   }, [elements.doors]);
 
   const windowSchedule = useMemo(() => {
-    const map = new Map<string, { code: string; width: number; height: number; sill: number; count: number }>();
+    const map = new Map<string, { code: string; label: string; width: number; height: number; sill: number; count: number }>();
     let jIdx = 1;
     elements.windows.forEach((w) => {
-      const key = `${Math.round(w.width * 100)}x${Math.round(w.height * 100)}x${Math.round(w.sillHeight * 100)}`;
+      const cat = w.category || 'Correr';
+      const key = `${cat}-${Math.round(w.width * 100)}x${Math.round(w.height * 100)}x${Math.round(w.sillHeight * 100)}`;
       if (!map.has(key)) {
-        map.set(key, { code: `J${jIdx++}`, width: w.width, height: w.height, sill: w.sillHeight, count: 0 });
+        map.set(key, {
+          code: w.tagCode || `J${jIdx++}`,
+          label: WIN_CAT_LABELS[cat] || 'Janela',
+          width: w.width,
+          height: w.height,
+          sill: w.sillHeight,
+          count: 0,
+        });
       }
       map.get(key)!.count += 1;
     });
@@ -140,7 +171,7 @@ export const SheetView: React.FC = () => {
     if (!currentSheet) return;
     setIsExporting(true);
     try {
-      pdfExportService.exportSheetToPDF(currentSheet, elements);
+      pdfExportService.exportSheetToPDF(currentSheet, elements, state.showOpeningTags);
     } catch (err) {
       console.error('Erro ao exportar PDF:', err);
     } finally {
@@ -561,13 +592,20 @@ export const SheetView: React.FC = () => {
                 {/* Conteúdo Gráfico Técnico 2D em Escala Vetorial (Filtrado pelo Nível da Viewport) */}
                 {(() => {
                   const vpLevelId = vp.targetId || levels[0]?.id;
-                  const vpWalls = vp.type === 'plan' && vpLevelId ? elements.walls.filter((w) => w.levelId === vpLevelId) : elements.walls;
-                  const vpWindows = vp.type === 'plan' && vpLevelId ? elements.windows.filter((w) => w.levelId === vpLevelId) : elements.windows;
-                  const vpDoors = vp.type === 'plan' && vpLevelId ? elements.doors.filter((d) => d.levelId === vpLevelId) : elements.doors;
-                  const vpColumns = vp.type === 'plan' && vpLevelId ? elements.columns.filter((c) => c.levelId === vpLevelId) : elements.columns;
-                  const vpRailings = vp.type === 'plan' && vpLevelId ? elements.railings.filter((r) => r.levelId === vpLevelId) : elements.railings;
-                  const vpStairs = vp.type === 'plan' && vpLevelId ? elements.stairs.filter((s) => s.levelId === vpLevelId) : elements.stairs;
-                  const vpRooms = vp.type === 'plan' && vpLevelId ? elements.rooms.filter((rm) => rm.levelId === vpLevelId) : elements.rooms;
+                  const matchLvl = (lvlId?: string) => vp.type !== 'plan' || !vpLevelId || !lvlId || lvlId === vpLevelId;
+                  const vpWalls = elements.walls.filter((w) => matchLvl(w.levelId));
+                  const vpWindows = elements.windows.filter((w) => matchLvl(w.levelId));
+                  const vpDoors = elements.doors.filter((d) => matchLvl(d.levelId));
+                  const vpColumns = elements.columns.filter((c) => matchLvl(c.levelId));
+                  const vpRailings = elements.railings.filter((r) => matchLvl(r.levelId));
+                  const vpStairs = elements.stairs.filter((s) => matchLvl(s.levelId));
+                  const vpRooms = elements.rooms.filter((rm) => matchLvl(rm.levelId));
+                  const vpBlocks = (elements.blocks || []).filter((b) => matchLvl(b.levelId));
+                  const vpFilledRegions = (elements.filledRegions || []).filter((fr) => matchLvl(fr.levelId));
+                  const vpDetailLines = (elements.detailLines || []).filter((dl) => matchLvl(dl.levelId));
+                  const vpSpotElevations = (elements.spotElevations || []).filter((sp) => matchLvl(sp.levelId));
+                  const vpTextNotes = (elements.textNotes || []).filter((tn) => matchLvl(tn.levelId));
+                  const vpNorthArrows = (elements.northArrows || []).filter((na) => matchLvl(na.levelId));
 
                   return (
                 <svg
@@ -575,6 +613,118 @@ export const SheetView: React.FC = () => {
                   viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                 >
                   <g transform={`translate(${vpWMm / 2}, ${vpHMm / 2})`}>
+                    {/* Regiões Preenchidas / Hachuras */}
+                    {vpFilledRegions.map((fr) =>
+                      fr.polygon.length >= 3 ? (
+                        <polygon
+                          key={fr.id}
+                          points={fr.polygon.map((pt) => `${pt.x * mmPerMeter},${-pt.y * mmPerMeter}`).join(' ')}
+                          fill={fr.color || '#94a3b8'}
+                          fillOpacity={Math.min(0.28, (fr.opacity ?? 0.35) * 0.6)}
+                          stroke={fr.color || '#64748b'}
+                          strokeWidth={0.35}
+                          strokeDasharray={fr.pattern === 'grass' ? '2,1.5' : undefined}
+                        />
+                      ) : null
+                    )}
+
+                    {/* Linhas de Detalhe 2D (Projeções / Divisas / Eixos) */}
+                    {vpDetailLines.map((dl) => (
+                      <line
+                        key={dl.id}
+                        x1={dl.start.x * mmPerMeter}
+                        y1={-dl.start.y * mmPerMeter}
+                        x2={dl.end.x * mmPerMeter}
+                        y2={-dl.end.y * mmPerMeter}
+                        stroke={dl.color || '#475569'}
+                        strokeWidth={Math.max(0.25, (dl.lineWidth || 1) * 0.35)}
+                        strokeDasharray={
+                          dl.lineStyle === 'dashed'
+                            ? '2.5,1.5'
+                            : dl.lineStyle === 'dashdot'
+                              ? '4,1.5,0.8,1.5'
+                              : undefined
+                        }
+                      />
+                    ))}
+
+                    {/* Blocos 2D (Louças, Mobiliário, Fossa/Sumidouro/Caixa d'Água) */}
+                    {vpBlocks.map((b) => {
+                      const cx = b.position.x * mmPerMeter;
+                      const cy = -b.position.y * mmPerMeter;
+                      const w = b.width * mmPerMeter;
+                      const d = b.depth * mmPerMeter;
+                      const cat = getBlockCatalogItem(b.blockType);
+                      const isRound =
+                        b.blockType === 'water_tank' ||
+                        b.blockType === 'septic_tank' ||
+                        b.blockType === 'anaerobic_filter' ||
+                        b.blockType === 'soakaway';
+                      const tag = b.label || cat.shortTag;
+
+                      if (isRound) {
+                        const r = Math.min(w, d) / 2;
+                        return (
+                          <g key={b.id} transform={`translate(${cx}, ${cy})`}>
+                            <circle
+                              cx={0}
+                              cy={0}
+                              r={r}
+                              fill="#f8fafc"
+                              stroke="#334155"
+                              strokeWidth={0.45}
+                              strokeDasharray={b.blockType === 'water_tank' ? '2,1.2' : undefined}
+                            />
+                            {tag && (
+                              <text
+                                textAnchor="middle"
+                                y={1.8}
+                                fontSize={4.2}
+                                fontWeight="bold"
+                                fill="#1e293b"
+                                fontFamily="Inter, sans-serif"
+                              >
+                                {tag}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      }
+
+                      return (
+                        <g key={b.id} transform={`translate(${cx}, ${cy}) rotate(${-(b.rotation || 0)})`}>
+                          <rect
+                            x={-w / 2}
+                            y={-d / 2}
+                            width={w}
+                            height={d}
+                            fill="#f8fafc"
+                            stroke="#475569"
+                            strokeWidth={0.4}
+                          />
+                          {b.blockType === 'shower' && (
+                            <>
+                              <line x1={-w / 2} y1={-d / 2} x2={w / 2} y2={d / 2} stroke="#94a3b8" strokeWidth={0.25} />
+                              <line x1={w / 2} y1={-d / 2} x2={-w / 2} y2={d / 2} stroke="#94a3b8" strokeWidth={0.25} />
+                            </>
+                          )}
+                          {(b.blockType === 'bed_double' || b.blockType === 'bed_single') && (
+                            <line
+                              x1={-w / 2}
+                              y1={-d * 0.22}
+                              x2={w / 2}
+                              y2={-d * 0.22}
+                              stroke="#64748b"
+                              strokeWidth={0.3}
+                            />
+                          )}
+                          {(b.blockType === 'sink' || b.blockType === 'kitchen_sink' || b.blockType === 'toilet') && (
+                            <circle cx={0} cy={0} r={Math.min(w, d) * 0.28} fill="none" stroke="#64748b" strokeWidth={0.3} />
+                          )}
+                        </g>
+                      );
+                    })}
+
                     {/* Paredes em Planta Baixa com preenchimento forte de corte NBR */}
                     {vpWalls.map((wall) => {
                       const sx = wall.start.x * mmPerMeter;
@@ -659,7 +809,7 @@ export const SheetView: React.FC = () => {
                       );
                     })}
 
-                    {/* Janelas */}
+                    {/* Janelas + Tag L/H + Peitoril */}
                     {vpWindows.map((win) => {
                       const host = vpWalls.find((w) => w.id === win.wallId);
                       if (!host) return null;
@@ -670,6 +820,8 @@ export const SheetView: React.FC = () => {
 
                       const ux = dx / len;
                       const uy = dy / len;
+                      const nx = -uy;
+                      const ny = ux;
                       const winCx = host.start.x + ux * (win.offsetRatio * len);
                       const winCy = host.start.y + uy * (win.offsetRatio * len);
                       const halfW = win.width / 2;
@@ -678,21 +830,58 @@ export const SheetView: React.FC = () => {
                       const p1Y = -(winCy - uy * halfW) * mmPerMeter;
                       const p2X = (winCx + ux * halfW) * mmPerMeter;
                       const p2Y = -(winCy + uy * halfW) * mmPerMeter;
+                      const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
+                      const tagX = (winCx + nx * (host.thickness / 2 + 0.32)) * mmPerMeter;
+                      const tagY = -(winCy + ny * (host.thickness / 2 + 0.32)) * mmPerMeter;
 
                       return (
-                        <line
-                          key={win.id}
-                          x1={p1X}
-                          y1={p1Y}
-                          x2={p2X}
-                          y2={p2Y}
-                          stroke="#0284c7"
-                          strokeWidth={1.5}
-                        />
+                        <g key={win.id}>
+                          <line
+                            x1={p1X}
+                            y1={p1Y}
+                            x2={p2X}
+                            y2={p2Y}
+                            stroke="#ffffff"
+                            strokeWidth={host.thickness * mmPerMeter + 0.4}
+                          />
+                          <line
+                            x1={p1X}
+                            y1={p1Y}
+                            x2={p2X}
+                            y2={p2Y}
+                            stroke="#0284c7"
+                            strokeWidth={1.3}
+                            strokeDasharray={win.category === 'Basculante' ? '2,1' : undefined}
+                          />
+                          {state.showOpeningTags && win.showTag !== false && (
+                            <g transform={`translate(${tagX}, ${tagY})`}>
+                              <text
+                                textAnchor="middle"
+                                fontSize={4.2}
+                                fontWeight="600"
+                                fill="#0369a1"
+                                fontFamily="Inter, sans-serif"
+                              >
+                                {tag.main}
+                              </text>
+                              {tag.sub && (
+                                <text
+                                  textAnchor="middle"
+                                  y={4.5}
+                                  fontSize={3.6}
+                                  fill="#475569"
+                                  fontFamily="Inter, sans-serif"
+                                >
+                                  {tag.sub}
+                                </text>
+                              )}
+                            </g>
+                          )}
+                        </g>
                       );
                     })}
 
-                    {/* Portas com arco de giro */}
+                    {/* Portas (Giro / Dupla / Correr / Vão Livre) + Tag L/H */}
                     {vpDoors.map((door) => {
                       const host = vpWalls.find((w) => w.id === door.wallId);
                       if (!host) return null;
@@ -703,31 +892,127 @@ export const SheetView: React.FC = () => {
 
                       const ux = dx / len;
                       const uy = dy / len;
+                      const nx = -uy;
+                      const ny = ux;
                       const doorCx = host.start.x + ux * (door.offsetRatio * len);
                       const doorCy = host.start.y + uy * (door.offsetRatio * len);
                       const halfW = door.width / 2;
-
-                      const isLeft = !door.flipHand;
-                      const hX = isLeft ? doorCx - ux * halfW : doorCx + ux * halfW;
-                      const hY = isLeft ? doorCy - uy * halfW : doorCy + uy * halfW;
-
-                      const screenHX = hX * mmPerMeter;
-                      const screenHY = -hY * mmPerMeter;
-
                       const facing = door.flipFacing ? -1 : 1;
-                      const endX = hX + -uy * (door.width * facing);
-                      const endY = hY + ux * (door.width * facing);
+                      const cat = door.category || 'Giro';
+
+                      const leftX = (doorCx - ux * halfW) * mmPerMeter;
+                      const leftY = -(doorCy - uy * halfW) * mmPerMeter;
+                      const rightX = (doorCx + ux * halfW) * mmPerMeter;
+                      const rightY = -(doorCy + uy * halfW) * mmPerMeter;
+
+                      const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
+                      const tagX = (doorCx - nx * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
+                      const tagY = -(doorCy - ny * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
 
                       return (
                         <g key={door.id}>
+                          {/* Recorte branco da abertura na parede */}
                           <line
-                            x1={screenHX}
-                            y1={screenHY}
-                            x2={endX * mmPerMeter}
-                            y2={-endY * mmPerMeter}
-                            stroke="#b45309"
-                            strokeWidth={1.2}
+                            x1={leftX}
+                            y1={leftY}
+                            x2={rightX}
+                            y2={rightY}
+                            stroke="#ffffff"
+                            strokeWidth={host.thickness * mmPerMeter + 0.5}
                           />
+                          {cat === 'VaoLivre' ? (
+                            <line
+                              x1={leftX}
+                              y1={leftY}
+                              x2={rightX}
+                              y2={rightY}
+                              stroke="#64748b"
+                              strokeWidth={0.6}
+                              strokeDasharray="2,1.5"
+                            />
+                          ) : cat === 'Correr' ? (
+                            <>
+                              <line
+                                x1={leftX + nx * 0.8}
+                                y1={leftY - ny * 0.8}
+                                x2={(doorCx + ux * (halfW * 0.12)) * mmPerMeter + nx * 0.8}
+                                y2={-(doorCy + uy * (halfW * 0.12)) * mmPerMeter - ny * 0.8}
+                                stroke="#b45309"
+                                strokeWidth={1.1}
+                              />
+                              <line
+                                x1={(doorCx - ux * (halfW * 0.12)) * mmPerMeter - nx * 0.8}
+                                y1={-(doorCy - uy * (halfW * 0.12)) * mmPerMeter + ny * 0.8}
+                                x2={rightX - nx * 0.8}
+                                y2={rightY + ny * 0.8}
+                                stroke="#b45309"
+                                strokeWidth={1.1}
+                              />
+                            </>
+                          ) : cat === 'Dupla' ? (
+                            <>
+                              <line
+                                x1={leftX}
+                                y1={leftY}
+                                x2={(doorCx - ux * halfW + nx * halfW * facing) * mmPerMeter}
+                                y2={-(doorCy - uy * halfW + ny * halfW * facing) * mmPerMeter}
+                                stroke="#b45309"
+                                strokeWidth={1.1}
+                              />
+                              <line
+                                x1={rightX}
+                                y1={rightY}
+                                x2={(doorCx + ux * halfW + nx * halfW * facing) * mmPerMeter}
+                                y2={-(doorCy + uy * halfW + ny * halfW * facing) * mmPerMeter}
+                                stroke="#b45309"
+                                strokeWidth={1.1}
+                              />
+                            </>
+                          ) : (
+                            (() => {
+                              const isLeft = !door.flipHand;
+                              const hX = isLeft ? doorCx - ux * halfW : doorCx + ux * halfW;
+                              const hY = isLeft ? doorCy - uy * halfW : doorCy + uy * halfW;
+                              const endX = hX + nx * (door.width * facing);
+                              const endY = hY + ny * (door.width * facing);
+                              const closeX = isLeft ? rightX : leftX;
+                              const closeY = isLeft ? rightY : leftY;
+                              const rMm = door.width * mmPerMeter;
+                              const sweep = (isLeft ? 1 : 0) ^ (facing > 0 ? 0 : 1);
+                              return (
+                                <>
+                                  <line
+                                    x1={hX * mmPerMeter}
+                                    y1={-hY * mmPerMeter}
+                                    x2={endX * mmPerMeter}
+                                    y2={-endY * mmPerMeter}
+                                    stroke="#b45309"
+                                    strokeWidth={1.2}
+                                  />
+                                  <path
+                                    d={`M ${endX * mmPerMeter} ${-endY * mmPerMeter} A ${rMm} ${rMm} 0 0 ${sweep} ${closeX} ${closeY}`}
+                                    fill="none"
+                                    stroke="#b45309"
+                                    strokeWidth={0.45}
+                                    strokeDasharray="1.8,1.2"
+                                  />
+                                </>
+                              );
+                            })()
+                          )}
+                          {state.showOpeningTags && door.showTag !== false && (
+                            <text
+                              x={tagX}
+                              y={tagY}
+                              textAnchor="middle"
+                              fontSize={4.2}
+                              fontWeight="600"
+                              fill="#92400e"
+                              fontFamily="Inter, sans-serif"
+                            >
+                              {tag.main}
+                            </text>
+                          )}
                         </g>
                       );
                     })}
@@ -759,6 +1044,77 @@ export const SheetView: React.FC = () => {
                             fontFamily="Inter, sans-serif"
                           >
                             {room.areaM2.toFixed(2)} m²
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Cotas de Nível NBR 6492 */}
+                    {vpSpotElevations.map((sp) => {
+                      const cx = sp.position.x * mmPerMeter;
+                      const cy = -sp.position.y * mmPerMeter;
+                      const r = 2.6;
+                      return (
+                        <g key={sp.id} transform={`translate(${cx}, ${cy})`}>
+                          <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.45} />
+                          <path d={`M 0 0 L ${r} 0 A ${r} ${r} 0 0 1 0 ${r} Z`} fill="#0f172a" />
+                          <path d={`M 0 0 L ${-r} 0 A ${r} ${r} 0 0 1 0 ${-r} Z`} fill="#0f172a" />
+                          <line x1={-r - 1.2} y1={0} x2={r + 1.2} y2={0} stroke="#0f172a" strokeWidth={0.35} />
+                          <line x1={0} y1={-r - 1.2} x2={0} y2={r + 1.2} stroke="#0f172a" strokeWidth={0.35} />
+                          <text
+                            x={r + 2}
+                            y={1.5}
+                            fontSize={4.8}
+                            fontWeight="bold"
+                            fill="#0f172a"
+                            fontFamily="Inter, sans-serif"
+                          >
+                            {formatElevationNBR(sp.elevation)}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Textos Livres */}
+                    {vpTextNotes.map((tn) => (
+                      <text
+                        key={tn.id}
+                        x={tn.position.x * mmPerMeter}
+                        y={-tn.position.y * mmPerMeter}
+                        transform={
+                          tn.rotation
+                            ? `rotate(${-tn.rotation}, ${tn.position.x * mmPerMeter}, ${-tn.position.y * mmPerMeter})`
+                            : undefined
+                        }
+                        fontSize={Math.max(4, (tn.fontSize || 12) * 0.45)}
+                        fontWeight="600"
+                        fill="#0f172a"
+                        fontFamily="Inter, sans-serif"
+                      >
+                        {tn.text}
+                      </text>
+                    ))}
+
+                    {/* Seta de Norte */}
+                    {vpNorthArrows.map((na) => {
+                      const cx = na.position.x * mmPerMeter;
+                      const cy = -na.position.y * mmPerMeter;
+                      const r = 6.5 * (na.scale || 1);
+                      return (
+                        <g key={na.id} transform={`translate(${cx}, ${cy}) rotate(${-(na.rotation || 0)})`}>
+                          <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.5} />
+                          <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill="#0f172a" />
+                          <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#0f172a" strokeWidth={0.45} />
+                          <text
+                            x={0}
+                            y={-r - 1.5}
+                            textAnchor="middle"
+                            fontSize={5.5}
+                            fontWeight="bold"
+                            fill="#0f172a"
+                            fontFamily="Inter, sans-serif"
+                          >
+                            N
                           </text>
                         </g>
                       );
@@ -1096,9 +1452,9 @@ export const SheetView: React.FC = () => {
                 </thead>
                 <tbody>
                   {doorSchedule.map((d) => (
-                    <tr key={d.code} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                    <tr key={`${d.code}-${d.label}-${d.width}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
                       <td style={{ padding: '2px 4px', fontWeight: 600 }}>{d.code}</td>
-                      <td style={{ padding: '2px 4px' }}>Porta</td>
+                      <td style={{ padding: '2px 4px' }}>{d.label}</td>
                       <td style={{ padding: '2px 4px' }}>{Math.round(d.width * 100)}</td>
                       <td style={{ padding: '2px 4px' }}>{Math.round(d.height * 100)}</td>
                       <td style={{ padding: '2px 4px' }}>0</td>
@@ -1106,9 +1462,9 @@ export const SheetView: React.FC = () => {
                     </tr>
                   ))}
                   {windowSchedule.map((w) => (
-                    <tr key={w.code} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                    <tr key={`${w.code}-${w.label}-${w.width}`} style={{ borderBottom: '1px solid #e2e8f0' }}>
                       <td style={{ padding: '2px 4px', fontWeight: 600 }}>{w.code}</td>
-                      <td style={{ padding: '2px 4px' }}>Janela</td>
+                      <td style={{ padding: '2px 4px' }}>{w.label}</td>
                       <td style={{ padding: '2px 4px' }}>{Math.round(w.width * 100)}</td>
                       <td style={{ padding: '2px 4px' }}>{Math.round(w.height * 100)}</td>
                       <td style={{ padding: '2px 4px' }}>{Math.round(w.sill * 100)}</td>

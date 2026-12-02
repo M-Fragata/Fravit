@@ -15,17 +15,29 @@ import type {
   StairLayout,
   RailingStyle,
   ColumnShape,
+  ElevationDirection,
+  DoorCategory,
+  WindowCategory,
+  HatchPattern,
+  DetailLineStyle,
+  BlockKind,
   WallElement,
   DoorElement,
   WindowElement,
   FloorElement,
   RoofElement,
   ColumnElement,
+  BlockElement,
   StairElement,
   RailingElement,
   RoomElement,
   RoomSeparatorElement,
   DimensionElement,
+  SpotElevationElement,
+  TextNoteElement,
+  DetailLineElement,
+  FilledRegionElement,
+  NorthArrowElement,
   SectionElement,
   SnapConfig,
   Sheet,
@@ -44,13 +56,15 @@ export interface BIMState {
   activeLevelId: string;
   activeTool: ToolType;
   drawMode: DrawMode;
-  activeView: 'plan' | '3d' | 'section' | 'sheet';
+  activeView: 'plan' | '3d' | 'section' | 'elevation' | 'sheet';
   activeSectionId: string | null;
+  activeElevationDir: ElevationDirection;
   activeSheetId: string;
   sheets: Sheet[];
   openViewTabs: OpenViewTab[];
   activeTabId: string;
   underlayLevelId: string; // 'auto' (nível abaixo) | 'none' | '<levelId>'
+  showOpeningTags: boolean; // exibe tags L/H automáticas em portas e janelas
   selectedElementIds: string[];
   snapConfig: SnapConfig;
 
@@ -67,13 +81,17 @@ export interface BIMState {
   // Parâmetros padrão de criação
   defaults: {
     wall: { thickness: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
-    door: { width: number; height: number; typeId?: string };
-    window: { width: number; height: number; sillHeight: number; typeId?: string };
-    floor: { thickness: number; typeId?: string };
+    door: { width: number; height: number; category?: DoorCategory; typeId?: string };
+    window: { width: number; height: number; sillHeight: number; category?: WindowCategory; typeId?: string };
+    floor: { thickness: number; hatchPattern?: HatchPattern; hatchSpacing?: number; typeId?: string };
     roof: { pitch: number; overhang: number; roofStyle?: RoofStyle; slopeDirectionDeg?: number; baseOffset?: number; typeId?: string };
     column: { shape: ColumnShape; width: number; depth: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
+    block: { blockType: BlockKind; rotation: number };
     stair: { width: number; riserHeight: number; treadDepth: number; layout: StairLayout; turnDirection: 'left' | 'right'; totalRise?: number; hasRailing: boolean; typeId?: string };
     railing: { height: number; style: RailingStyle; postSpacing: number; thickness: number; baseOffset?: number; typeId?: string };
+    textNote: { text: string; fontSize: number; color: string };
+    detailLine: { lineStyle: DetailLineStyle; color: string; lineWidth: number };
+    filledRegion: { pattern: HatchPattern; spacing: number; color: string };
   };
 
   elements: {
@@ -83,11 +101,17 @@ export interface BIMState {
     floors: FloorElement[];
     roofs: RoofElement[];
     columns: ColumnElement[];
+    blocks: BlockElement[];
     stairs: StairElement[];
     railings: RailingElement[];
     rooms: RoomElement[];
     roomSeparators: RoomSeparatorElement[];
     dimensions: DimensionElement[];
+    spotElevations: SpotElevationElement[];
+    textNotes: TextNoteElement[];
+    detailLines: DetailLineElement[];
+    filledRegions: FilledRegionElement[];
+    northArrows: NorthArrowElement[];
     sections: SectionElement[];
   };
 
@@ -112,15 +136,19 @@ const initialDoorTypes: DoorTypeItem[] = [
   { id: 'dt-p90', name: 'Porta de Giro - P90 (0.90 x 2.10m)', width: 0.90, height: 2.10, category: 'Giro', frameThickness: 0.05, material: 'Madeira Maciça / Entrada' },
   { id: 'dt-p100', name: 'Porta de Giro - P100 (1.00 x 2.10m)', width: 1.00, height: 2.10, category: 'Giro', frameThickness: 0.05, material: 'Madeira Maciça Acessibilidade NBR 9050' },
   { id: 'dt-correr-160', name: 'Porta de Correr 2 Folhas (1.60 x 2.10m)', width: 1.60, height: 2.10, category: 'Correr', frameThickness: 0.05, material: 'Alumínio e Vidro Temperado' },
+  { id: 'dt-dupla-160', name: 'Porta Dupla 2 Folhas Giro (1.60 x 2.10m)', width: 1.60, height: 2.10, category: 'Dupla', frameThickness: 0.05, material: 'Madeira Maciça Dupla' },
+  { id: 'dt-portao-260', name: 'Portão Duplo Garagem (2.60 x 2.10m)', width: 2.60, height: 2.10, category: 'Dupla', frameThickness: 0.06, material: 'Alumínio / Ferro Pintado' },
   { id: 'dt-pivot-110', name: 'Porta Pivotante - P110 (1.10 x 2.40m)', width: 1.10, height: 2.40, category: 'Pivotante', frameThickness: 0.08, material: 'Madeira Nobre Pivotante' },
+  { id: 'dt-vao-150', name: 'Vão Livre / Passagem s/ Folha (1.50 x 2.10m)', width: 1.50, height: 2.10, category: 'VaoLivre', frameThickness: 0.02, material: 'Requadro em Alvenaria' },
 ];
 
 const initialWindowTypes: WindowTypeItem[] = [
-  { id: 'wt-j100', name: 'Janela de Correr - J100 (1.00 x 1.00m • Peit 1.10m)', width: 1.00, height: 1.00, sillHeight: 1.10, material: 'Alumínio Preto / Vidro 6mm' },
-  { id: 'wt-j120', name: 'Janela de Correr - J120 (1.20 x 1.00m • Peit 1.10m)', width: 1.20, height: 1.00, sillHeight: 1.10, material: 'Alumínio Branco / Vidro 6mm' },
-  { id: 'wt-j150', name: 'Janela de Correr - J150 (1.50 x 1.20m • Peit 1.00m)', width: 1.50, height: 1.20, sillHeight: 1.00, material: 'Alumínio Anodizado / Vidro 8mm' },
-  { id: 'wt-j060-max', name: 'Janela Maxim-ar - J060 (0.60 x 0.60m • Peit 1.60m - Banheiro)', width: 0.60, height: 0.60, sillHeight: 1.60, material: 'Alumínio com Vidro Mini-boreal' },
-  { id: 'wt-j200-pan', name: 'Janela Panorâmica - J200 (2.00 x 1.50m • Peit 0.80m)', width: 2.00, height: 1.50, sillHeight: 0.80, material: 'Pele de Vidro / Alumínio' },
+  { id: 'wt-j100', name: 'Janela de Correr - J100 (1.00 x 1.00m • Peit 1.10m)', width: 1.00, height: 1.00, sillHeight: 1.10, category: 'Correr', material: 'Alumínio Preto / Vidro 6mm' },
+  { id: 'wt-j120', name: 'Janela de Correr - J120 (1.20 x 1.00m • Peit 1.10m)', width: 1.20, height: 1.00, sillHeight: 1.10, category: 'Correr', material: 'Alumínio Branco / Vidro 6mm' },
+  { id: 'wt-j150', name: 'Janela de Correr - J150 (1.50 x 1.20m • Peit 1.00m)', width: 1.50, height: 1.20, sillHeight: 1.00, category: 'Correr', material: 'Alumínio Anodizado / Vidro 8mm' },
+  { id: 'wt-j060-max', name: 'Janela Maxim-ar / Basculante (0.60 x 0.60m • Peit 1.60m)', width: 0.60, height: 0.60, sillHeight: 1.60, category: 'Basculante', material: 'Alumínio com Vidro Mini-boreal' },
+  { id: 'wt-j060-basc', name: 'Basculante Banheiro (0.60 x 0.40m • Peit 1.80m)', width: 0.60, height: 0.40, sillHeight: 1.80, category: 'Basculante', material: 'Alumínio Branco / Vidro Jateado' },
+  { id: 'wt-j200-pan', name: 'Janela Panorâmica Fixa - J200 (2.00 x 1.50m • Peit 0.80m)', width: 2.00, height: 1.50, sillHeight: 0.80, category: 'Fixo', material: 'Pele de Vidro / Alumínio' },
 ];
 
 const initialFloorTypes: FloorTypeItem[] = [
@@ -170,6 +198,7 @@ const initialBimState: BIMState = {
   drawMode: 'line',
   activeView: 'plan',
   activeSectionId: null,
+  activeElevationDir: 'south',
   activeSheetId: 'sheet-1',
   sheets: [
     {
@@ -213,6 +242,7 @@ const initialBimState: BIMState = {
   ],
   activeTabId: 'plan:lvl-ground',
   underlayLevelId: 'auto',
+  showOpeningTags: true,
   selectedElementIds: [],
   snapConfig: {
     gridSnap: true,
@@ -232,13 +262,17 @@ const initialBimState: BIMState = {
   railingTypes: initialRailingTypes,
   defaults: {
     wall: { thickness: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'wt-15-comum' },
-    door: { width: 0.8, height: 2.1, typeId: 'dt-p80' },
-    window: { width: 1.2, height: 1.0, sillHeight: 1.1, typeId: 'wt-j120' },
-    floor: { thickness: 0.15, typeId: 'ft-laje-15' },
+    door: { width: 0.8, height: 2.1, category: 'Giro', typeId: 'dt-p80' },
+    window: { width: 1.2, height: 1.0, sillHeight: 1.1, category: 'Correr', typeId: 'wt-j120' },
+    floor: { thickness: 0.15, hatchPattern: 'none', hatchSpacing: 0.45, typeId: 'ft-laje-15' },
     roof: { pitch: 30, overhang: 0.6, roofStyle: 'hip', slopeDirectionDeg: 0, typeId: 'rt-cer-30' },
     column: { shape: 'rectangular', width: 0.15, depth: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'col-15x15' },
+    block: { blockType: 'toilet', rotation: 0 },
     stair: { width: 0.9, riserHeight: 0.175, treadDepth: 0.28, layout: 'straight', turnDirection: 'right', hasRailing: true, typeId: 'st-conc' },
     railing: { height: 1.05, style: 'parapet', postSpacing: 1.2, thickness: 0.12, baseOffset: 0, typeId: 'rl-parapet' },
+    textNote: { text: 'NOTA TÉCNICA', fontSize: 12, color: '#f8fafc' },
+    detailLine: { lineStyle: 'dashed', color: '#94a3b8', lineWidth: 1.5 },
+    filledRegion: { pattern: 'ceramic45', spacing: 0.45, color: '#38bdf8' },
   },
   elements: {
     walls: [
@@ -253,11 +287,17 @@ const initialBimState: BIMState = {
     floors: [],
     roofs: [],
     columns: [],
+    blocks: [],
     stairs: [],
     railings: [],
     rooms: [],
     roomSeparators: [],
     dimensions: [],
+    spotElevations: [],
+    textNotes: [],
+    detailLines: [],
+    filledRegions: [],
+    northArrows: [],
     sections: [],
   },
   history: {
@@ -276,13 +316,27 @@ function emitChange() {
   }
 }
 
+const ELEVATION_LABELS: Record<ElevationDirection, string> = {
+  south: 'Fachada Frontal (Sul)',
+  north: 'Fachada Posterior (Norte)',
+  east: 'Fachada Lateral Dir. (Leste)',
+  west: 'Fachada Lateral Esq. (Oeste)',
+};
+
 function buildViewTab(
   state: BIMState,
-  type: 'plan' | '3d' | 'section' | 'sheet',
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet',
   targetId?: string
-): { tab: OpenViewTab; nextLevelId: string; nextSectionId: string | null; nextSheetId: string } {
+): {
+  tab: OpenViewTab;
+  nextLevelId: string;
+  nextSectionId: string | null;
+  nextElevationDir: ElevationDirection;
+  nextSheetId: string;
+} {
   let nextLevelId = state.activeLevelId;
   let nextSectionId = state.activeSectionId;
+  let nextElevationDir = state.activeElevationDir;
   let nextSheetId = state.activeSheetId;
 
   if (type === '3d') {
@@ -290,6 +344,26 @@ function buildViewTab(
       tab: { id: '3d', type: '3d', label: '{3D} Vista 3D' },
       nextLevelId,
       nextSectionId,
+      nextElevationDir,
+      nextSheetId,
+    };
+  }
+
+  if (type === 'elevation') {
+    const dir = (['south', 'north', 'east', 'west'].includes(targetId || '')
+      ? targetId
+      : state.activeElevationDir) as ElevationDirection;
+    nextElevationDir = dir;
+    return {
+      tab: {
+        id: `elevation:${dir}`,
+        type: 'elevation',
+        targetId: dir,
+        label: ELEVATION_LABELS[dir],
+      },
+      nextLevelId,
+      nextSectionId,
+      nextElevationDir,
       nextSheetId,
     };
   }
@@ -307,6 +381,7 @@ function buildViewTab(
       },
       nextLevelId,
       nextSectionId,
+      nextElevationDir,
       nextSheetId,
     };
   }
@@ -327,6 +402,7 @@ function buildViewTab(
       },
       nextLevelId,
       nextSectionId,
+      nextElevationDir,
       nextSheetId,
     };
   }
@@ -346,16 +422,17 @@ function buildViewTab(
     },
     nextLevelId,
     nextSectionId,
+    nextElevationDir,
     nextSheetId,
   };
 }
 
 function withOpenedViewTab(
   state: BIMState,
-  type: 'plan' | '3d' | 'section' | 'sheet',
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet',
   targetId?: string
 ): BIMState {
-  const { tab, nextLevelId, nextSectionId, nextSheetId } = buildViewTab(state, type, targetId);
+  const { tab, nextLevelId, nextSectionId, nextElevationDir, nextSheetId } = buildViewTab(state, type, targetId);
   const exists = state.openViewTabs.some((t) => t.id === tab.id);
   const nextTabs = exists
     ? state.openViewTabs.map((t) => (t.id === tab.id ? tab : t))
@@ -366,6 +443,7 @@ function withOpenedViewTab(
     activeView: type,
     activeLevelId: nextLevelId,
     activeSectionId: nextSectionId,
+    activeElevationDir: nextElevationDir,
     activeSheetId: nextSheetId,
     openViewTabs: nextTabs,
     activeTabId: tab.id,
@@ -400,7 +478,7 @@ export const bimStore = {
     emitChange();
   },
 
-  openViewTab: (type: 'plan' | '3d' | 'section' | 'sheet', targetId?: string) => {
+  openViewTab: (type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet', targetId?: string) => {
     currentState = withOpenedViewTab(currentState, type, targetId);
     emitChange();
   },
@@ -423,7 +501,7 @@ export const bimStore = {
     emitChange();
   },
 
-  setActiveView: (view: 'plan' | '3d' | 'section' | 'sheet') => {
+  setActiveView: (view: 'plan' | '3d' | 'section' | 'elevation' | 'sheet') => {
     currentState = withOpenedViewTab(currentState, view);
     emitChange();
   },
@@ -521,6 +599,11 @@ export const bimStore = {
     emitChange();
   },
 
+  toggleOpeningTags: () => {
+    currentState = { ...currentState, showOpeningTags: !currentState.showOpeningTags };
+    emitChange();
+  },
+
   toggleOrtho: () => {
     currentState = {
       ...currentState,
@@ -587,34 +670,52 @@ export const bimStore = {
     emitChange();
   },
 
-  setDoorDefaults: (width: number, height: number, typeId?: string) => {
+  setDoorDefaults: (width: number, height: number, typeId?: string, category?: DoorCategory) => {
     currentState = {
       ...currentState,
       defaults: {
         ...currentState.defaults,
-        door: { width, height, typeId: typeId || currentState.defaults.door.typeId },
+        door: {
+          ...currentState.defaults.door,
+          width,
+          height,
+          typeId: typeId || currentState.defaults.door.typeId,
+          ...(category ? { category } : {}),
+        },
       },
     };
     emitChange();
   },
 
-  setWindowDefaults: (width: number, height: number, sillHeight: number, typeId?: string) => {
+  setWindowDefaults: (width: number, height: number, sillHeight: number, typeId?: string, category?: WindowCategory) => {
     currentState = {
       ...currentState,
       defaults: {
         ...currentState.defaults,
-        window: { width, height, sillHeight, typeId: typeId || currentState.defaults.window.typeId },
+        window: {
+          ...currentState.defaults.window,
+          width,
+          height,
+          sillHeight,
+          typeId: typeId || currentState.defaults.window.typeId,
+          ...(category ? { category } : {}),
+        },
       },
     };
     emitChange();
   },
 
-  setFloorDefaults: (thickness: number, typeId?: string) => {
+  setFloorDefaults: (thickness: number, typeId?: string, extra?: { hatchPattern?: HatchPattern; hatchSpacing?: number }) => {
     currentState = {
       ...currentState,
       defaults: {
         ...currentState.defaults,
-        floor: { thickness, typeId: typeId || currentState.defaults.floor.typeId },
+        floor: {
+          ...currentState.defaults.floor,
+          thickness,
+          typeId: typeId || currentState.defaults.floor.typeId,
+          ...(extra ?? {}),
+        },
       },
     };
     emitChange();
@@ -670,6 +771,50 @@ export const bimStore = {
       defaults: {
         ...currentState.defaults,
         railing: { ...currentState.defaults.railing, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setBlockDefaults: (patch: Partial<BIMState['defaults']['block']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        block: { ...currentState.defaults.block, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setTextNoteDefaults: (patch: Partial<BIMState['defaults']['textNote']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        textNote: { ...currentState.defaults.textNote, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setDetailLineDefaults: (patch: Partial<BIMState['defaults']['detailLine']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        detailLine: { ...currentState.defaults.detailLine, ...patch },
+      },
+    };
+    emitChange();
+  },
+
+  setFilledRegionDefaults: (patch: Partial<BIMState['defaults']['filledRegion']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        filledRegion: { ...currentState.defaults.filledRegion, ...patch },
       },
     };
     emitChange();
@@ -766,11 +911,17 @@ export const bimStore = {
       floors: elementType === 'floor' ? mapList(currentState.elements.floors) : currentState.elements.floors,
       roofs: elementType === 'roof' ? mapList(currentState.elements.roofs) : currentState.elements.roofs,
       columns: elementType === 'column' ? mapList(currentState.elements.columns) : currentState.elements.columns,
+      blocks: elementType === 'block' ? mapList(currentState.elements.blocks) : currentState.elements.blocks,
       stairs: elementType === 'stair' ? mapList(currentState.elements.stairs) : currentState.elements.stairs,
       railings: elementType === 'railing' ? mapList(currentState.elements.railings) : currentState.elements.railings,
       rooms: elementType === 'room' ? mapList(currentState.elements.rooms) : currentState.elements.rooms,
       roomSeparators: elementType === 'roomSeparator' ? mapList(currentState.elements.roomSeparators) : currentState.elements.roomSeparators,
       dimensions: syncedDimensions,
+      spotElevations: elementType === 'spotElevation' ? mapList(currentState.elements.spotElevations) : currentState.elements.spotElevations,
+      textNotes: elementType === 'textNote' ? mapList(currentState.elements.textNotes) : currentState.elements.textNotes,
+      detailLines: elementType === 'detailLine' ? mapList(currentState.elements.detailLines) : currentState.elements.detailLines,
+      filledRegions: elementType === 'filledRegion' ? mapList(currentState.elements.filledRegions) : currentState.elements.filledRegions,
+      northArrows: elementType === 'northArrow' ? mapList(currentState.elements.northArrows) : currentState.elements.northArrows,
       sections: elementType === 'section' ? mapList(currentState.elements.sections) : currentState.elements.sections,
     };
 
@@ -876,6 +1027,46 @@ export const bimStore = {
       return col;
     });
 
+    const newBlocks = currentState.elements.blocks.map((blk) =>
+      idSet.has(blk.id)
+        ? { ...blk, position: { x: blk.position.x + delta.x, y: blk.position.y + delta.y } }
+        : blk
+    );
+
+    const newSpotElevations = currentState.elements.spotElevations.map((sp) =>
+      idSet.has(sp.id)
+        ? { ...sp, position: { x: sp.position.x + delta.x, y: sp.position.y + delta.y } }
+        : sp
+    );
+
+    const newTextNotes = currentState.elements.textNotes.map((tn) =>
+      idSet.has(tn.id)
+        ? { ...tn, position: { x: tn.position.x + delta.x, y: tn.position.y + delta.y } }
+        : tn
+    );
+
+    const newDetailLines = currentState.elements.detailLines.map((dl) =>
+      idSet.has(dl.id)
+        ? {
+            ...dl,
+            start: { x: dl.start.x + delta.x, y: dl.start.y + delta.y },
+            end: { x: dl.end.x + delta.x, y: dl.end.y + delta.y },
+          }
+        : dl
+    );
+
+    const newFilledRegions = currentState.elements.filledRegions.map((fr) =>
+      idSet.has(fr.id)
+        ? { ...fr, polygon: fr.polygon.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y })) }
+        : fr
+    );
+
+    const newNorthArrows = currentState.elements.northArrows.map((na) =>
+      idSet.has(na.id)
+        ? { ...na, position: { x: na.position.x + delta.x, y: na.position.y + delta.y } }
+        : na
+    );
+
     const newStairs = currentState.elements.stairs.map((st) => {
       if (idSet.has(st.id)) {
         return {
@@ -942,10 +1133,16 @@ export const bimStore = {
         floors: newFloors,
         roofs: newRoofs,
         columns: newColumns,
+        blocks: newBlocks,
         stairs: newStairs,
         railings: newRailings,
         rooms: newRooms,
         dimensions: syncedDimensions,
+        spotElevations: newSpotElevations,
+        textNotes: newTextNotes,
+        detailLines: newDetailLines,
+        filledRegions: newFilledRegions,
+        northArrows: newNorthArrows,
         sections: newSections,
       },
       history: {
@@ -1086,11 +1283,17 @@ export const bimStore = {
         floors: filterList(currentState.elements.floors),
         roofs: filterList(currentState.elements.roofs),
         columns: filterList(currentState.elements.columns),
+        blocks: filterList(currentState.elements.blocks),
         stairs: filterList(currentState.elements.stairs),
         railings: filterList(currentState.elements.railings),
         rooms: filterList(currentState.elements.rooms),
         roomSeparators: filterList(currentState.elements.roomSeparators),
         dimensions: syncedDimensions,
+        spotElevations: filterList(currentState.elements.spotElevations),
+        textNotes: filterList(currentState.elements.textNotes),
+        detailLines: filterList(currentState.elements.detailLines),
+        filledRegions: filterList(currentState.elements.filledRegions),
+        northArrows: filterList(currentState.elements.northArrows),
         sections: nextSections,
       },
       history: {
@@ -1350,6 +1553,72 @@ export const bimStore = {
     emitChange();
   },
 
+  // Adição de Bloco / Família 2D/3D
+  addBlock: (blk: BlockElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, blocks: [...currentState.elements.blocks, blk] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Adição de Cota de Nível (Spot Elevation)
+  addSpotElevation: (sp: SpotElevationElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, spotElevations: [...currentState.elements.spotElevations, sp] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Adição de Texto / Nota
+  addTextNote: (tn: TextNoteElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, textNotes: [...currentState.elements.textNotes, tn] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Adição de Linha de Detalhe 2D
+  addDetailLine: (dl: DetailLineElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, detailLines: [...currentState.elements.detailLines, dl] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Adição de Região Preenchida / Hachura 2D
+  addFilledRegion: (fr: FilledRegionElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, filledRegions: [...currentState.elements.filledRegions, fr] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Adição de Seta de Norte
+  addNorthArrow: (na: NorthArrowElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, northArrows: [...currentState.elements.northArrows, na] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
   // Adição de Linha de Corte (Section)
   addSection: (sec: SectionElement) => {
     const currentClone = structuredClone(currentState.elements);
@@ -1449,11 +1718,17 @@ export const bimStore = {
         floors: reassign(currentState.elements.floors),
         roofs: reassign(currentState.elements.roofs),
         columns: reassign(currentState.elements.columns),
+        blocks: reassign(currentState.elements.blocks),
         stairs: reassign(currentState.elements.stairs),
         railings: reassign(currentState.elements.railings),
         rooms: reassign(currentState.elements.rooms),
         roomSeparators: reassign(currentState.elements.roomSeparators),
         dimensions: reassign(currentState.elements.dimensions),
+        spotElevations: reassign(currentState.elements.spotElevations),
+        textNotes: reassign(currentState.elements.textNotes),
+        detailLines: reassign(currentState.elements.detailLines),
+        filledRegions: reassign(currentState.elements.filledRegions),
+        northArrows: reassign(currentState.elements.northArrows),
         sections: reassign(currentState.elements.sections),
       },
     };
@@ -1536,11 +1811,17 @@ export const bimStore = {
         floors: bimData.elements?.floors || [],
         roofs: bimData.elements?.roofs || [],
         columns: bimData.elements?.columns || [],
+        blocks: bimData.elements?.blocks || [],
         stairs: bimData.elements?.stairs || [],
         railings: bimData.elements?.railings || [],
         rooms: bimData.elements?.rooms || [],
         roomSeparators: bimData.elements?.roomSeparators || [],
         dimensions: bimData.elements?.dimensions || [],
+        spotElevations: bimData.elements?.spotElevations || [],
+        textNotes: bimData.elements?.textNotes || [],
+        detailLines: bimData.elements?.detailLines || [],
+        filledRegions: bimData.elements?.filledRegions || [],
+        northArrows: bimData.elements?.northArrows || [],
         sections: bimData.elements?.sections || [],
       },
       history: { past: [], future: [] },

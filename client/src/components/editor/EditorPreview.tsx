@@ -13,6 +13,7 @@ import {
   Square,
   FileText,
   Scissors,
+  Building2,
   Plus,
   Trash2,
   X,
@@ -38,6 +39,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
     activeLevelId,
     elements,
     activeSectionId,
+    activeElevationDir,
     sheets,
     activeSheetId,
     openViewTabs,
@@ -144,19 +146,31 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
           fl: 'floor',
           ro: 'roof',
           cl: 'column',
+          cm: 'block',
           st: 'stair',
           rg: 'railing',
           rm: 'room',
           rs: 'roomSeparator',
           di: 'dimension',
+          el: 'spotElevation',
+          tx: 'textNote',
+          dl: 'detailLine',
+          hr: 'filledRegion',
+          nt: 'northArrow',
           sc: 'section',
         };
+
+        if (buf === 'tg') {
+          bimStore.toggleOpeningTags();
+          (window as any).__revitShortcut = '';
+          return;
+        }
 
         if (toolMap[buf]) {
           const nextTool = toolMap[buf];
           const curView = bimStore.getState().activeView;
           if (nextTool === 'dimension') {
-            if (curView === 'sheet' || curView === '3d') {
+            if (curView === 'sheet' || curView === '3d' || curView === 'elevation') {
               bimStore.openViewTab('plan');
             }
           } else if (curView !== 'plan') {
@@ -224,9 +238,11 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   ? Box
                   : tab.type === 'section'
                     ? Scissors
-                    : tab.type === 'sheet'
-                      ? FileText
-                      : Square;
+                    : tab.type === 'elevation'
+                      ? Building2
+                      : tab.type === 'sheet'
+                        ? FileText
+                        : Square;
 
               return (
                 <div
@@ -598,6 +614,48 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                 </span>
                 <Box size={12} style={{ color: activeView === '3d' ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
               </div>
+            </div>
+
+            {/* Fachadas / Elevações */}
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase' }}>
+                  Fachadas (Elevações)
+                </span>
+              </div>
+              {(
+                [
+                  { dir: 'south', label: 'Fachada Frontal (Sul)' },
+                  { dir: 'north', label: 'Fachada Posterior (Norte)' },
+                  { dir: 'east', label: 'Fachada Lateral Dir.' },
+                  { dir: 'west', label: 'Fachada Lateral Esq.' },
+                ] as const
+              ).map((elItem) => {
+                const isCurrent = activeView === 'elevation' && activeElevationDir === elItem.dir;
+                return (
+                  <div
+                    key={elItem.dir}
+                    onClick={() => bimStore.openViewTab('elevation', elItem.dir)}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: isCurrent ? 'rgba(56, 189, 248, 0.15)' : 'transparent',
+                      border: `1px solid ${isCurrent ? 'var(--cad-cyan)' : 'transparent'}`,
+                      fontSize: '12px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 3,
+                    }}
+                  >
+                    <span style={{ fontWeight: isCurrent ? 600 : 400, color: isCurrent ? 'var(--cad-cyan)' : 'inherit' }}>
+                      {elItem.label}
+                    </span>
+                    <Building2 size={12} style={{ color: isCurrent ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
+                  </div>
+                );
+              })}
             </div>
 
             {/* Cortes Paramétricos */}

@@ -84,11 +84,17 @@ const TOOL_LABELS: Record<ToolType, string> = {
   floor: 'Piso / Laje (FL)',
   roof: 'Telhado (RO)',
   column: 'Pilar (CL)',
+  block: 'Bloco / Família (CM)',
   stair: 'Escada (ST)',
   railing: 'Guarda-corpo (RG)',
   room: 'Ambiente (RM)',
   roomSeparator: 'Separador (RS)',
   dimension: 'Cota Alinhada (DI)',
+  spotElevation: 'Cota de Nível (EL)',
+  textNote: 'Texto / Nota (TX)',
+  detailLine: 'Linha de Detalhe (DL)',
+  filledRegion: 'Hachura / Região (HR)',
+  northArrow: 'Seta de Norte (NT)',
   section: 'Corte (SC)',
 };
 
@@ -99,7 +105,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
   onSave,
   onExportFravit,
 }) => {
-  const { activeTool, activeView, history, selectedElementIds } = useBIM();
+  const { activeTool, activeView, history, selectedElementIds, showOpeningTags } = useBIM();
   const [activeRibbonTab, setActiveRibbonTab] = useState<RibbonTabId>('architecture');
   const [isCollapsed, setIsCollapsed] = useState(false);
 
@@ -110,7 +116,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
     }
 
     if (tool === 'dimension') {
-      if (activeView === 'sheet' || activeView === '3d') {
+      if (activeView === 'sheet' || activeView === '3d' || activeView === 'elevation') {
         bimStore.openViewTab('plan');
       }
       bimStore.setActiveTool('dimension');
@@ -198,9 +204,11 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'component',
             label: 'Bloco',
-            tooltip: 'Bloco / Família 2D/3D (louças, mobiliário) — Em breve (Fase 7)',
+            tooltip: 'Bloco / Família 2D/3D (louças, mobiliário, caixa d’água, fossa) (CM)',
+            shortcut: 'CM',
             icon: <Package size={20} />,
-            upcoming: true,
+            active: activeTool === 'block',
+            onClick: () => activateTool('block'),
           },
         ],
       },
@@ -271,9 +279,11 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'spotElevation',
             label: 'Cota Nível',
-            tooltip: 'Símbolo de Cota de Nível (+0.00 / +2.80) — Em breve (Fase 7)',
+            tooltip: 'Símbolo ABNT de Cota de Nível (+0.00 / -0.05 / +2.80) (EL)',
+            shortcut: 'EL',
             icon: <Target size={20} />,
-            upcoming: true,
+            active: activeTool === 'spotElevation',
+            onClick: () => activateTool('spotElevation'),
           },
         ],
       },
@@ -284,23 +294,29 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'textNote',
             label: 'Texto',
-            tooltip: 'Texto / Nota com linha de chamada — Em breve (Fase 7)',
+            tooltip: 'Texto / Nota técnica livre 2D (TX)',
+            shortcut: 'TX',
             icon: <Type size={20} />,
-            upcoming: true,
+            active: activeTool === 'textNote',
+            onClick: () => activateTool('textNote'),
           },
           {
             id: 'detailLine',
             label: 'Linha Det.',
-            tooltip: 'Linha de Detalhe 2D (projeções, telhado, beiral) — Em breve (Fase 7)',
+            tooltip: 'Linha de Detalhe 2D contínua/tracejada/traço-ponto (DL)',
+            shortcut: 'DL',
             icon: <PenTool size={20} />,
-            upcoming: true,
+            active: activeTool === 'detailLine',
+            onClick: () => activateTool('detailLine'),
           },
           {
             id: 'filledRegion',
             label: 'Hachura',
-            tooltip: 'Região Preenchida / Hachura 2D — Em breve (Fase 7)',
+            tooltip: 'Região Preenchida / Hachura Cerâmica 45°, Grama, Concreto (HR)',
+            shortcut: 'HR',
             icon: <LayoutGrid size={20} />,
-            upcoming: true,
+            active: activeTool === 'filledRegion',
+            onClick: () => activateTool('filledRegion'),
           },
         ],
       },
@@ -311,9 +327,13 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'openingTag',
             label: 'Tag Esquad.',
-            tooltip: 'Tag automática de Porta/Janela (P1, J1, LxH/P) — Em breve (Fase 7)',
+            tooltip: showOpeningTags
+              ? 'Ocultar tags L/H de Portas e Janelas (TG)'
+              : 'Exibir tags L/H automáticas em Portas e Janelas (TG)',
+            shortcut: 'TG',
             icon: <Bookmark size={20} />,
-            upcoming: true,
+            active: showOpeningTags,
+            onClick: () => bimStore.toggleOpeningTags(),
           },
         ],
       },
@@ -347,16 +367,22 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'northArrow',
             label: 'Norte',
-            tooltip: 'Seta de Norte / Orientação Solar — Em breve (Fase 7)',
+            tooltip: 'Seta de Norte / Orientação Solar (NT)',
+            shortcut: 'NT',
             icon: <Compass size={20} />,
-            upcoming: true,
+            active: activeTool === 'northArrow',
+            onClick: () => activateTool('northArrow'),
           },
           {
             id: 'septicSystem',
             label: 'Fossa/Sum.',
-            tooltip: 'Esquema de Fossa Séptica, Filtro Anaeróbio e Sumidouro — Em breve (Fase 8)',
+            tooltip: 'Inserir bloco de Fossa Séptica (F.S) — mude para F.A / SUM. em Propriedades',
             icon: <Droplets size={20} />,
-            upcoming: true,
+            active: activeTool === 'block' && bimStore.getState().defaults.block.blockType === 'septic_tank',
+            onClick: () => {
+              bimStore.setBlockDefaults({ blockType: 'septic_tank' });
+              activateTool('block');
+            },
           },
         ],
       },
@@ -387,9 +413,10 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'elevation',
             label: 'Fachada',
-            tooltip: 'Gerar Vista de Fachada / Elevação automática — Em breve (Fase 7)',
+            tooltip: 'Abrir Vista de Fachada / Elevação (Frontal, Posterior, Laterais)',
             icon: <Building2 size={20} />,
-            upcoming: true,
+            active: activeView === 'elevation',
+            onClick: () => bimStore.openViewTab('elevation', 'south'),
           },
           {
             id: 'roofPlan',

@@ -25,8 +25,10 @@ import {
 } from '../../cad-core/geometry/levelUtils';
 import { buildRoofGeometry3D } from '../../cad-core/geometry/roofGeometry';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
+import { buildBlockGroup3D } from '../../cad-core/geometry/blockLibrary';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
+import { ElevationOverlay } from './ElevationOverlay';
 import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation } from 'lucide-react';
 
 interface CADViewportProps {
@@ -37,7 +39,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const threeMountRef = useRef<HTMLDivElement>(null);
   const state = useBIM();
-  const { activeView, elements, levels, activeLevelId, underlayLevelId, activeSectionId } = state;
+  const { activeView, elements, levels, activeLevelId, underlayLevelId, activeSectionId, activeElevationDir } = state;
+  const activeElevationDirRef = useRef(activeElevationDir);
+  useEffect(() => {
+    activeElevationDirRef.current = activeElevationDir;
+  }, [activeElevationDir]);
 
   // Refs mutáveis para garantir sincronização de alta precisão entre Three.js e CanvasOverlay (evitando closure staleness)
   const panRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -428,6 +434,44 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         } else {
           renderer.render(scene, orthoCam);
         }
+      } else if (activeView === 'elevation') {
+        infiniteGrid.update({
+          centerX: 0,
+          centerY: 0,
+          zoom: zoomRef.current,
+          is3D: false,
+          visible: false,
+        });
+        const curHeight = containerRef.current?.clientHeight || 600;
+        const curWidth = containerRef.current?.clientWidth || 800;
+        const curAspect = curWidth / curHeight;
+        const fSize = curHeight / zoomRef.current;
+
+        orthoCam.left = (-fSize * curAspect) / 2;
+        orthoCam.right = (fSize * curAspect) / 2;
+        orthoCam.top = fSize / 2;
+        orthoCam.bottom = -fSize / 2;
+
+        const dir = activeElevationDirRef.current;
+        const panU = sectionPanRef.current.u;
+        const panZ = sectionPanRef.current.z;
+        const dist = 80;
+        if (dir === 'south') {
+          orthoCam.position.set(panU, -dist, panZ);
+          orthoCam.lookAt(panU, 0, panZ);
+        } else if (dir === 'north') {
+          orthoCam.position.set(-panU, dist, panZ);
+          orthoCam.lookAt(-panU, 0, panZ);
+        } else if (dir === 'east') {
+          orthoCam.position.set(dist, panU, panZ);
+          orthoCam.lookAt(0, panU, panZ);
+        } else {
+          orthoCam.position.set(-dist, -panU, panZ);
+          orthoCam.lookAt(0, -panU, panZ);
+        }
+        orthoCam.up.set(0, 0, 1);
+        orthoCam.updateProjectionMatrix();
+        renderer.render(scene, orthoCam);
       } else {
         // Atualiza a câmera ortográfica 2D dinamicamente com base nas refs (sem atraso de closure)
         const pan = panRef.current;
@@ -521,7 +565,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       }
     }
 
-    const is3D = activeView === '3d' || activeView === 'section';
+    const is3D = activeView === '3d' || activeView === 'section' || activeView === 'elevation';
 
     // Fatiamento Dinâmico de Corte (Clipping Plane Three.js) e Linhas de Nível NBR
     const currentSection = elements.sections.find((s) => s.id === activeSectionId) || elements.sections[0];
@@ -826,6 +870,15 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         );
       }
     });
+
+    // B3. BLOCOS / FAMÍLIAS 3D (Louças, Mobiliário, Caixa d'Água sob telhado, Fossa/Filtro/Sumidouro)
+    if (is3D) {
+      elements.blocks.forEach((blk) => {
+        const blkBase = getLevelElevation(blk.levelId);
+        const blkGroup = buildBlockGroup3D(blk, blkBase);
+        group.add(blkGroup);
+      });
+    }
 
     // C. ESCADAS PARAMÉTRICAS REAIS (Reta, L com patamar, U com patamar + Desnível real + Corrimão)
     visibleStairs.forEach((st) => {
@@ -1162,8 +1215,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
               );
             }
 
-            // Batentes Laterais da Porta
-            const postW = 0.04;
+            // Batentes Laterais e Folha da Porta (suporta Giro, Dupla/Portão, Correr, Pivotante e Vão Livre)
+            const doorCat = door.category || 'Giro';
+            const postW = doorCat === 'VaoLivre' ? 0.02 : 0.04;
             const postGeom = new THREE.BoxGeometry(postW, wallThickness, doorH);
             const leftDist = op.centerRatio * wallLen - op.width / 2 + postW / 2;
             const rightDist = op.centerRatio * wallLen + op.width / 2 - postW / 2;
@@ -1171,26 +1225,74 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             const ly = wall.start.y + (dy / wallLen) * leftDist;
             const rx = wall.start.x + (dx / wallLen) * rightDist;
             const ry = wall.start.y + (dy / wallLen) * rightDist;
-            addMeshWithEdges(postGeom, frameMaterial, lx, ly, openingBaseElev + doorH / 2, angle);
-            addMeshWithEdges(postGeom, frameMaterial, rx, ry, openingBaseElev + doorH / 2, angle);
+            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, lx, ly, openingBaseElev + doorH / 2, angle);
+            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, rx, ry, openingBaseElev + doorH / 2, angle);
 
-            // Folha da Porta (aberta a ~75 graus, respeitando flipFacing e flipHand)
-            const leafWidth = op.width - postW * 2;
-            const leafGeom = new THREE.BoxGeometry(leafWidth, 0.035, doorH - 0.02);
-            const isLeftHinge = !door.flipHand;
-            const hingeX = isLeftHinge ? lx : rx;
-            const hingeY = isLeftHinge ? ly : ry;
-            const baseDir = isLeftHinge ? 0 : Math.PI;
-            const swingSign = door.flipFacing ? -1 : 1;
-            const swingAngle = baseDir + (isLeftHinge ? swingSign * (Math.PI / 2.3) : -swingSign * (Math.PI / 2.3));
-            addMeshWithEdges(
-              leafGeom,
-              doorLeafMaterial,
-              hingeX,
-              hingeY,
-              openingBaseElev + doorH / 2,
-              angle + swingAngle
-            );
+            if (doorCat === 'VaoLivre') {
+              // Vão Livre: sem folha de porta (apenas passagem aberta com requadro)
+            } else if (doorCat === 'Correr') {
+              // Porta de Correr 2 Folhas paralelas (alumínio + vidro)
+              const panelW = (op.width - postW * 2) * 0.54;
+              const panelGeom = new THREE.BoxGeometry(panelW, 0.03, doorH - 0.04);
+              const shift = (op.width - postW * 2) * 0.23;
+              const nxDoor = -dy / wallLen;
+              const nyDoor = dx / wallLen;
+              addMeshWithEdges(
+                panelGeom,
+                glassMaterial,
+                opCenterX - ux * shift + nxDoor * 0.02,
+                opCenterY - uy * shift + nyDoor * 0.02,
+                openingBaseElev + doorH / 2,
+                angle
+              );
+              addMeshWithEdges(
+                panelGeom,
+                glassMaterial,
+                opCenterX + ux * shift - nxDoor * 0.02,
+                opCenterY + uy * shift - nyDoor * 0.02,
+                openingBaseElev + doorH / 2,
+                angle
+              );
+            } else if (doorCat === 'Dupla') {
+              // Porta / Portão Folha Dupla (2 folhas opostas)
+              const halfLeafW = (op.width - postW * 2) / 2;
+              const leafGeom = new THREE.BoxGeometry(halfLeafW, 0.035, doorH - 0.02);
+              const swingSign = door.flipFacing ? -1 : 1;
+              addMeshWithEdges(
+                leafGeom,
+                doorLeafMaterial,
+                lx + Math.cos(angle + swingSign * 0.9) * (halfLeafW / 2),
+                ly + Math.sin(angle + swingSign * 0.9) * (halfLeafW / 2),
+                openingBaseElev + doorH / 2,
+                angle + swingSign * 0.9
+              );
+              addMeshWithEdges(
+                leafGeom,
+                doorLeafMaterial,
+                rx - Math.cos(angle - swingSign * 0.9) * (halfLeafW / 2),
+                ry - Math.sin(angle - swingSign * 0.9) * (halfLeafW / 2),
+                openingBaseElev + doorH / 2,
+                angle - swingSign * 0.9
+              );
+            } else {
+              // Folha simples (Giro / Pivotante)
+              const leafWidth = op.width - postW * 2;
+              const leafGeom = new THREE.BoxGeometry(leafWidth, 0.035, doorH - 0.02);
+              const isLeftHinge = !door.flipHand;
+              const hingeX = isLeftHinge ? lx : rx;
+              const hingeY = isLeftHinge ? ly : ry;
+              const baseDir = isLeftHinge ? 0 : Math.PI;
+              const swingSign = door.flipFacing ? -1 : 1;
+              const swingAngle = baseDir + (isLeftHinge ? swingSign * (Math.PI / 2.3) : -swingSign * (Math.PI / 2.3));
+              addMeshWithEdges(
+                leafGeom,
+                doorLeafMaterial,
+                hingeX,
+                hingeY,
+                openingBaseElev + doorH / 2,
+                angle + swingAngle
+              );
+            }
           } else {
             // No 2D, a porta deixa o vão completamente livre na parede física
           }
@@ -1204,6 +1306,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     elements.floors,
     elements.roofs,
     elements.columns,
+    elements.blocks,
     elements.stairs,
     elements.railings,
     elements.sections,
@@ -1225,8 +1328,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       if (activeView === '3d') {
         const factor = e.deltaY > 0 ? 1.1 : 0.9;
         orbitRef.current.radius = Math.max(3, Math.min(150, orbitRef.current.radius * factor));
-      } else if (activeView === 'section') {
-        // Zoom suave centrado na vista de corte fatiada
+      } else if (activeView === 'section' || activeView === 'elevation') {
+        // Zoom suave centrado na vista de corte ou fachada
         const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
         zoomRef.current = Math.max(10, Math.min(300, zoomRef.current * zoomFactor));
         triggerRender();
@@ -1320,7 +1423,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const lastMiddleClickRef = useRef<number>(0);
 
   const handlePointerDownContainer = (e: React.PointerEvent) => {
-    if (e.button === 1 && (activeView === '3d' || activeView === 'section')) {
+    if (e.button === 1 && (activeView === '3d' || activeView === 'section' || activeView === 'elevation')) {
       const now = Date.now();
       if (now - lastMiddleClickRef.current < 350) {
         lastMiddleClickRef.current = 0;
@@ -1343,8 +1446,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         } catch {}
         e.preventDefault();
       }
-    } else if (activeView === 'section') {
-      // Arraste com Scroll (botão 1), Botão Direito (2) ou Botão Esquerdo (0) para Pan da Vista de Corte
+    } else if (activeView === 'section' || activeView === 'elevation') {
+      // Arraste para Pan da Vista de Corte ou Fachada
       isDraggingSectionRef.current = true;
       lastSectionMouseRef.current = { x: e.clientX, y: e.clientY };
       try {
@@ -1386,7 +1489,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           );
         }
       }
-    } else if (activeView === 'section' && isDraggingSectionRef.current) {
+    } else if ((activeView === 'section' || activeView === 'elevation') && isDraggingSectionRef.current) {
       const dx = e.clientX - lastSectionMouseRef.current.x;
       const dy = e.clientY - lastSectionMouseRef.current.y;
       lastSectionMouseRef.current = { x: e.clientX, y: e.clientY };
@@ -1404,7 +1507,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
-    } else if (activeView === 'section') {
+    } else if (activeView === 'section' || activeView === 'elevation') {
       isDraggingSectionRef.current = false;
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -1460,6 +1563,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           triggerRender={triggerRender}
           onCursorMove={onCursorMove}
         />
+      )}
+
+      {/* Overlay 2D de Níveis e Navegação Cardinal para Vistas de Fachada / Elevação */}
+      {activeView === 'elevation' && (
+        <ElevationOverlay elevPanRef={sectionPanRef} zoomRef={zoomRef} />
       )}
 
       {/* Pílula Direcional Automática 'Voltar ao Projeto' (Estilo Figma — aparece apenas se o projeto sair totalmente da tela) */}

@@ -10,12 +10,18 @@ import type {
   FloorElement,
   RoofElement,
   ColumnElement,
+  BlockElement,
   StairElement,
   RailingElement,
   RoomElement,
   RoomSeparatorElement,
   DimensionElement,
   DimensionReference,
+  SpotElevationElement,
+  TextNoteElement,
+  DetailLineElement,
+  FilledRegionElement,
+  NorthArrowElement,
   SectionElement,
 } from '../../cad-core/types';
 import { findNearestHostWall } from '../../cad-core/geometry/wallGeometry';
@@ -25,6 +31,14 @@ import {
   detectClosedRoomPlanar,
   computeInteriorLabelPoint,
 } from '../../cad-core/geometry/roomDetection';
+import { drawBlock2D, getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
+import {
+  drawHatchPolygon2D,
+  drawSpotElevation2D,
+  drawNorthArrow2D,
+  drawOpeningTag2D,
+  formatOpeningDimensionTag,
+} from '../../cad-core/geometry/annotations2D';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
 import {
   calculateStretchedWall,
@@ -145,7 +159,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const state = useBIM();
-  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds } = state;
+  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds, showOpeningTags } = state;
 
   // Isolamento estrito por pavimento na Planta 2D (Cortes são planos globais visíveis em todos os níveis)
   const levelWalls = elements.walls.filter((w) => w.levelId === activeLevelId);
@@ -154,17 +168,24 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const levelFloors = elements.floors.filter((f) => f.levelId === activeLevelId);
   const levelRoofs = elements.roofs.filter((r) => r.levelId === activeLevelId);
   const levelColumns = elements.columns.filter((c) => c.levelId === activeLevelId);
+  const levelBlocks = elements.blocks.filter((b) => b.levelId === activeLevelId);
   const levelStairs = elements.stairs.filter((s) => s.levelId === activeLevelId);
   const levelRailings = elements.railings.filter((r) => r.levelId === activeLevelId);
   const levelRooms = elements.rooms.filter((rm) => rm.levelId === activeLevelId);
   const levelSeparators = elements.roomSeparators.filter((s) => s.levelId === activeLevelId);
   const levelDimensions = elements.dimensions.filter((d) => d.levelId === activeLevelId);
+  const levelSpotElevations = elements.spotElevations.filter((sp) => sp.levelId === activeLevelId);
+  const levelTextNotes = elements.textNotes.filter((tn) => tn.levelId === activeLevelId);
+  const levelDetailLines = elements.detailLines.filter((dl) => dl.levelId === activeLevelId);
+  const levelFilledRegions = elements.filledRegions.filter((fr) => fr.levelId === activeLevelId);
+  const levelNorthArrows = elements.northArrows.filter((na) => na.levelId === activeLevelId);
 
   // Estados de desenho interativo
   const [drawingStart, setDrawingStart] = useState<Point2D | null>(null);
   const [polygonPoints, setPolygonPoints] = useState<Point2D[]>([]);
   const [railingPoints, setRailingPoints] = useState<Point2D[]>([]);
   const [columnRotation, setColumnRotation] = useState<number>(0);
+  const [northRotation, setNorthRotation] = useState<number>(0);
   const [currentSnapped, setCurrentSnapped] = useState<SnapResult | null>(null);
   const [numericInput, setNumericInput] = useState<string>('');
   const [doorFlipFacing, setDoorFlipFacing] = useState<boolean>(false);
@@ -450,9 +471,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       // I. ELEMENTOS BIM EXISTENTES (2D NBR)
       // ==========================================
 
-      // A. Pisos Existentes (Hachura / Preenchimento Sutil - Filtrado por Nível)
+      // A. Pisos Existentes (Hachura 45°/90°/Grama opcional + Preenchimento Sutil - Filtrado por Nível)
       levelFloors.forEach((fl) => {
         if (fl.polygon.length < 3) return;
+        if (fl.hatchPattern && fl.hatchPattern !== 'none') {
+          drawHatchPolygon2D(
+            ctx,
+            fl.polygon,
+            fl.hatchPattern,
+            fl.hatchSpacing || 0.45,
+            fl.hatchPattern === 'grass' ? '#22c55e' : '#38bdf8',
+            0.38,
+            worldToScreen,
+            zoom
+          );
+        }
         ctx.beginPath();
         const start = worldToScreen(fl.polygon[0].x, fl.polygon[0].y);
         ctx.moveTo(start.x, start.y);
@@ -466,6 +499,50 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.3)';
         ctx.lineWidth = 1;
         ctx.stroke();
+      });
+
+      // A2. Regiões Preenchidas / Hachuras 2D (Cerâmica 45°, Grama, Concreto, Sólido)
+      levelFilledRegions.forEach((fr) => {
+        if (fr.polygon.length < 3) return;
+        drawHatchPolygon2D(
+          ctx,
+          fr.polygon,
+          fr.pattern,
+          fr.spacing || 0.45,
+          fr.color || '#38bdf8',
+          fr.opacity ?? 0.45,
+          worldToScreen,
+          zoom
+        );
+        ctx.save();
+        ctx.beginPath();
+        const f0 = worldToScreen(fr.polygon[0].x, fr.polygon[0].y);
+        ctx.moveTo(f0.x, f0.y);
+        for (let i = 1; i < fr.polygon.length; i++) {
+          const fi = worldToScreen(fr.polygon[i].x, fr.polygon[i].y);
+          ctx.lineTo(fi.x, fi.y);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = fr.color || 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      // A3. Linhas de Detalhe 2D (Contínua, Tracejada, Traço-Ponto)
+      levelDetailLines.forEach((dl) => {
+        const s = worldToScreen(dl.start.x, dl.start.y);
+        const e = worldToScreen(dl.end.x, dl.end.y);
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(e.x, e.y);
+        ctx.strokeStyle = dl.color || '#94a3b8';
+        ctx.lineWidth = dl.lineWidth || 1.5;
+        if (dl.lineStyle === 'dashed') ctx.setLineDash([7, 4]);
+        else if (dl.lineStyle === 'dashdot') ctx.setLineDash([9, 4, 2, 4]);
+        ctx.stroke();
+        ctx.restore();
       });
 
       // B. Telhados Existentes (Beiral tracejado, Cumeeira, Espigões e Setas de Caimento %)
@@ -632,6 +709,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       });
 
+      // B4. Blocos / Famílias 2D (Louças, Mobiliário, Caixa d'Água, Fossa/Filtro/Sumidouro)
+      levelBlocks.forEach((blk) => {
+        drawBlock2D(ctx, blk, worldToScreen, zoom);
+      });
+
       // C. Separadores de Ambiente (Linha Traço-Ponto Magenta - Filtrado por Nível)
       levelSeparators.forEach((sep) => {
         const s = worldToScreen(sep.start.x, sep.start.y);
@@ -647,7 +729,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       });
 
-      // D. Portas 2D Existentes (Vão, Folha 90° e Arco de Giro NBR - Filtrado por Nível)
+      // D. Portas 2D Existentes (Giro, Dupla/Portão, Correr, Pivotante, Vão Livre + Tags L/H)
       levelDoors.forEach((door) => {
         const host = levelWalls.find((w) => w.id === door.wallId);
         if (!host) return;
@@ -665,48 +747,126 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         const doorCx = host.start.x + ux * (door.offsetRatio * len);
         const doorCy = host.start.y + uy * (door.offsetRatio * len);
         const halfW = door.width / 2;
-
-        const isLeftHinge = !door.flipHand;
-        const hingeX = isLeftHinge ? doorCx - ux * halfW : doorCx + ux * halfW;
-        const hingeY = isLeftHinge ? doorCy - uy * halfW : doorCy + uy * halfW;
-        const hingeScreen = worldToScreen(hingeX, hingeY);
-
         const facingSign = door.flipFacing ? -1 : 1;
-        const leafEndX = hingeX + perpX * (door.width * facingSign);
-        const leafEndY = hingeY + perpY * (door.width * facingSign);
-        const leafScreen = worldToScreen(leafEndX, leafEndY);
-
-        // Folha da Porta
-        ctx.beginPath();
-        ctx.moveTo(hingeScreen.x, hingeScreen.y);
-        ctx.lineTo(leafScreen.x, leafScreen.y);
-        ctx.strokeStyle = '#f59e0b';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        // Arco de Giro NBR (tracejado fino)
-        ctx.save();
-        ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
+        const doorCat = door.category || 'Giro';
         const baseAngle = Math.atan2(uy, ux);
-        const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
-        const endAngle = baseAngle + (Math.PI / 2) * facingSign;
-        const anticlockwise = isLeftHinge ? facingSign > 0 : facingSign < 0;
-        ctx.arc(
-          hingeScreen.x,
-          hingeScreen.y,
-          door.width * zoom,
-          -startAngle,
-          -endAngle,
-          anticlockwise
-        );
-        ctx.stroke();
-        ctx.restore();
+
+        if (doorCat === 'VaoLivre') {
+          // Vão Livre / Passagem aberta: 2 linhas tracejadas finas de projeção de verga
+          const pA1 = worldToScreen(doorCx - ux * halfW + perpX * (host.thickness / 2), doorCy - uy * halfW + perpY * (host.thickness / 2));
+          const pB1 = worldToScreen(doorCx + ux * halfW + perpX * (host.thickness / 2), doorCy + uy * halfW + perpY * (host.thickness / 2));
+          const pA2 = worldToScreen(doorCx - ux * halfW - perpX * (host.thickness / 2), doorCy - uy * halfW - perpY * (host.thickness / 2));
+          const pB2 = worldToScreen(doorCx + ux * halfW - perpX * (host.thickness / 2), doorCy + uy * halfW - perpY * (host.thickness / 2));
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.85)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(pA1.x, pA1.y);
+          ctx.lineTo(pB1.x, pB1.y);
+          ctx.moveTo(pA2.x, pA2.y);
+          ctx.lineTo(pB2.x, pB2.y);
+          ctx.stroke();
+          ctx.restore();
+        } else if (doorCat === 'Correr') {
+          // Porta de Correr 2 folhas sobrepostas paralelas
+          const off = host.thickness * 0.22;
+          const l1s = worldToScreen(doorCx - ux * halfW + perpX * off, doorCy - uy * halfW + perpY * off);
+          const l1e = worldToScreen(doorCx + ux * (halfW * 0.15) + perpX * off, doorCy + uy * (halfW * 0.15) + perpY * off);
+          const l2s = worldToScreen(doorCx - ux * (halfW * 0.15) - perpX * off, doorCy - uy * (halfW * 0.15) - perpY * off);
+          const l2e = worldToScreen(doorCx + ux * halfW - perpX * off, doorCy + uy * halfW - perpY * off);
+          ctx.save();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(l1s.x, l1s.y);
+          ctx.lineTo(l1e.x, l1e.y);
+          ctx.moveTo(l2s.x, l2s.y);
+          ctx.lineTo(l2e.x, l2e.y);
+          ctx.stroke();
+          ctx.restore();
+        } else if (doorCat === 'Dupla') {
+          // Porta / Portão Folha Dupla (2 folhas + 2 arcos de 90° opostos)
+          const leafW = door.width / 2;
+          const hLeft = { x: doorCx - ux * halfW, y: doorCy - uy * halfW };
+          const hRight = { x: doorCx + ux * halfW, y: doorCy + uy * halfW };
+          const hLScr = worldToScreen(hLeft.x, hLeft.y);
+          const hRScr = worldToScreen(hRight.x, hRight.y);
+          const tipLScr = worldToScreen(hLeft.x + perpX * (leafW * facingSign), hLeft.y + perpY * (leafW * facingSign));
+          const tipRScr = worldToScreen(hRight.x + perpX * (leafW * facingSign), hRight.y + perpY * (leafW * facingSign));
+
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(hLScr.x, hLScr.y);
+          ctx.lineTo(tipLScr.x, tipLScr.y);
+          ctx.moveTo(hRScr.x, hRScr.y);
+          ctx.lineTo(tipRScr.x, tipRScr.y);
+          ctx.stroke();
+
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+          ctx.lineWidth = 1.2;
+          const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+          ctx.beginPath();
+          ctx.arc(hLScr.x, hLScr.y, leafW * zoom, -baseAngle, -endAngle, facingSign > 0);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(hRScr.x, hRScr.y, leafW * zoom, -(baseAngle + Math.PI), -endAngle, facingSign < 0);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          // Porta de Giro / Pivotante (1 folha + arco 90°)
+          const isLeftHinge = !door.flipHand;
+          const hingeX = isLeftHinge ? doorCx - ux * halfW : doorCx + ux * halfW;
+          const hingeY = isLeftHinge ? doorCy - uy * halfW : doorCy + uy * halfW;
+          const hingeScreen = worldToScreen(hingeX, hingeY);
+
+          const leafEndX = hingeX + perpX * (door.width * facingSign);
+          const leafEndY = hingeY + perpY * (door.width * facingSign);
+          const leafScreen = worldToScreen(leafEndX, leafEndY);
+
+          ctx.beginPath();
+          ctx.moveTo(hingeScreen.x, hingeScreen.y);
+          ctx.lineTo(leafScreen.x, leafScreen.y);
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
+          const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+          const anticlockwise = isLeftHinge ? facingSign > 0 : facingSign < 0;
+          ctx.arc(
+            hingeScreen.x,
+            hingeScreen.y,
+            door.width * zoom,
+            -startAngle,
+            -endAngle,
+            anticlockwise
+          );
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Tag automática NBR L/H da Porta (ex: 80/2.10)
+        if (showOpeningTags && door.showTag !== false && zoom >= 24) {
+          const tagOffsetM = host.thickness / 2 + 0.34;
+          const tagWorld = {
+            x: doorCx - perpX * tagOffsetM * facingSign,
+            y: doorCy - perpY * tagOffsetM * facingSign,
+          };
+          const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
+          drawOpeningTag2D(ctx, worldToScreen(tagWorld.x, tagWorld.y), tag.main, undefined, '#f59e0b');
+        }
       });
 
-      // E. Janelas 2D Existentes (Peitoril e Caixilho Central - Filtrado por Nível)
+      // E. Janelas 2D Existentes (Correr, Basculante, Fixo + Tags L/H + Peitoril)
       levelWindows.forEach((win) => {
         const host = levelWalls.find((w) => w.id === win.wallId);
         if (!host) return;
@@ -718,6 +878,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
         const ux = dx / len;
         const uy = dy / len;
+        const perpX = -uy;
+        const perpY = ux;
         const winCx = host.start.x + ux * (win.offsetRatio * len);
         const winCy = host.start.y + uy * (win.offsetRatio * len);
         const halfW = win.width / 2;
@@ -732,7 +894,31 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 2.5;
         ctx.stroke();
+
+        // Indicação de projeção tracejada para Janela Basculante / Maxim-ar
+        if (win.category === 'Basculante') {
+          const proj = host.thickness * 0.85;
+          const bp1 = worldToScreen(winCx - ux * halfW + perpX * proj, winCy - uy * halfW + perpY * proj);
+          const bp2 = worldToScreen(winCx + ux * halfW + perpX * proj, winCy + uy * halfW + perpY * proj);
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(bp1.x, bp1.y);
+          ctx.lineTo(bp2.x, bp2.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+        }
         ctx.restore();
+
+        // Tag automática NBR L/H + Peitoril da Janela (ex: 1.20/1.00 P=1.10)
+        if (showOpeningTags && win.showTag !== false && zoom >= 24) {
+          const tagOffsetM = host.thickness / 2 + 0.36;
+          const tagWorld = { x: winCx + perpX * tagOffsetM, y: winCy + perpY * tagOffsetM };
+          const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
+          drawOpeningTag2D(ctx, worldToScreen(tagWorld.x, tagWorld.y), tag.main, tag.sub, '#38bdf8');
+        }
       });
 
       // F. Escadas 2D Existentes (Reta, em L ou em U com patamar + Linha de Subida + SOBE)
@@ -850,6 +1036,52 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.fillStyle = '#22c55e';
         ctx.font = '700 10px "JetBrains Mono", monospace';
         ctx.fillText(areaStr, tagScreen.x, tagScreen.y + 12);
+      });
+
+      // G2. Cotas de Nível 2D (Spot Elevations NBR 6492)
+      levelSpotElevations.forEach((sp) => {
+        drawSpotElevation2D(ctx, sp.position, sp.elevation, worldToScreen, {
+          selected: selectedElementIds.includes(sp.id),
+          label: sp.label,
+        });
+      });
+
+      // G3. Textos / Notas Livres 2D
+      levelTextNotes.forEach((tn) => {
+        const sc = worldToScreen(tn.position.x, tn.position.y);
+        const isSel = selectedElementIds.includes(tn.id);
+        ctx.save();
+        ctx.translate(sc.x, sc.y);
+        if (tn.rotation) ctx.rotate(-(tn.rotation * Math.PI) / 180);
+        const fSize = Math.max(9, tn.fontSize || 12);
+        ctx.font = `700 ${fSize}px "Inter", sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const lines = (tn.text || 'TEXTO').split('\n');
+        const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width));
+        const totalH = lines.length * (fSize + 4);
+        if (isSel) {
+          ctx.fillStyle = 'rgba(37, 99, 235, 0.22)';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(-6, -totalH / 2 - 4, maxW + 12, totalH + 8, 4);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.fillStyle = isSel ? '#38bdf8' : tn.color || '#f8fafc';
+        lines.forEach((line, idx) => {
+          const yOff = (idx - (lines.length - 1) / 2) * (fSize + 4);
+          ctx.fillText(line, 0, yOff);
+        });
+        ctx.restore();
+      });
+
+      // G4. Setas de Norte 2D (Compass / North Arrows)
+      levelNorthArrows.forEach((na) => {
+        drawNorthArrow2D(ctx, na.position, na.rotation, na.scale || 1, worldToScreen, {
+          selected: selectedElementIds.includes(na.id),
+        });
       });
 
       // Acumulador de áreas clicáveis (Driving Dimensions permanentes + Cotas Temporárias)
@@ -1191,6 +1423,53 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
           ctx.strokeStyle = '#38bdf8';
           ctx.lineWidth = 5;
+          ctx.stroke();
+        });
+
+        // 5D. Blocos Selecionados
+        levelBlocks.forEach((blk) => {
+          if (!selectedElementIds.includes(blk.id)) return;
+          const sc = worldToScreen(blk.position.x, blk.position.y);
+          ctx.save();
+          ctx.translate(sc.x, sc.y);
+          ctx.rotate(-((blk.rotation || 0) * Math.PI) / 180);
+          const w = Math.max(12, blk.width * zoom + 6);
+          const d = Math.max(12, blk.depth * zoom + 6);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 3]);
+          ctx.fillRect(-w / 2, -d / 2, w, d);
+          ctx.strokeRect(-w / 2, -d / 2, w, d);
+          ctx.restore();
+        });
+
+        // 5E. Linhas de Detalhe Selecionadas
+        levelDetailLines.forEach((dl) => {
+          if (!selectedElementIds.includes(dl.id)) return;
+          const s = worldToScreen(dl.start.x, dl.start.y);
+          const e = worldToScreen(dl.end.x, dl.end.y);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+        });
+
+        // 5F. Hachuras Selecionadas
+        levelFilledRegions.forEach((fr) => {
+          if (!selectedElementIds.includes(fr.id) || fr.polygon.length < 3) return;
+          ctx.beginPath();
+          const f0 = worldToScreen(fr.polygon[0].x, fr.polygon[0].y);
+          ctx.moveTo(f0.x, f0.y);
+          for (let i = 1; i < fr.polygon.length; i++) {
+            const fi = worldToScreen(fr.polygon[i].x, fr.polygon[i].y);
+            ctx.lineTo(fi.x, fi.y);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2.5;
           ctx.stroke();
         });
 
@@ -1550,8 +1829,19 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
       }
 
-      // D. Ferramenta PISO / TELHADO (Polígono ou Retângulo em Construção)
-      if ((activeTool === 'floor' || activeTool === 'roof') && snapped) {
+      // D. Ferramenta PISO / TELHADO / HACHURA (Polígono ou Retângulo em Construção)
+      if ((activeTool === 'floor' || activeTool === 'roof' || activeTool === 'filledRegion') && snapped) {
+        const previewColor =
+          activeTool === 'floor' ? '#38bdf8' : activeTool === 'roof' ? '#ef4444' : '#22c55e';
+        const previewFill =
+          activeTool === 'floor'
+            ? 'rgba(56, 189, 248, 0.15)'
+            : activeTool === 'roof'
+              ? 'rgba(239, 68, 68, 0.15)'
+              : 'rgba(34, 197, 94, 0.16)';
+        const previewName =
+          activeTool === 'floor' ? 'Piso' : activeTool === 'roof' ? 'Telhado' : 'Hachura';
+
         if (drawMode === 'rectangle' && drawingStart) {
           const p1 = worldToScreen(drawingStart.x, drawingStart.y);
           const p2 = worldToScreen(snapped.x, drawingStart.y);
@@ -1566,27 +1856,27 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(p4.x, p4.y);
           ctx.closePath();
 
-          ctx.fillStyle = activeTool === 'floor' ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)';
+          ctx.fillStyle = previewFill;
           ctx.fill();
-          ctx.strokeStyle = activeTool === 'floor' ? '#38bdf8' : '#ef4444';
+          ctx.strokeStyle = previewColor;
           ctx.lineWidth = 2;
           ctx.stroke();
 
           const area = Math.abs(snapped.x - drawingStart.x) * Math.abs(snapped.y - drawingStart.y);
           const midX = (p1.x + p3.x) / 2;
           const midY = (p1.y + p3.y) / 2;
-          const label = `${activeTool === 'floor' ? 'Piso' : 'Telhado'} Retangular • ${area.toFixed(2)} m²`;
+          const label = `${previewName} Retangular • ${area.toFixed(2)} m²`;
 
           ctx.font = '700 12px "JetBrains Mono", monospace';
           const lw = ctx.measureText(label).width;
           ctx.fillStyle = 'rgba(12, 16, 23, 0.95)';
-          ctx.strokeStyle = activeTool === 'floor' ? '#38bdf8' : '#ef4444';
+          ctx.strokeStyle = previewColor;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.roundRect(midX - lw / 2 - 8, midY - 12, lw + 16, 24, 4);
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = activeTool === 'floor' ? '#38bdf8' : '#ef4444';
+          ctx.fillStyle = previewColor;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(label, midX, midY);
@@ -1603,9 +1893,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const snapScreen = worldToScreen(snapped.x, snapped.y);
           ctx.lineTo(snapScreen.x, snapScreen.y);
 
-          ctx.fillStyle = activeTool === 'floor' ? 'rgba(56, 189, 248, 0.1)' : 'rgba(239, 68, 68, 0.1)';
+          ctx.fillStyle = previewFill;
           ctx.fill();
-          ctx.strokeStyle = activeTool === 'floor' ? '#38bdf8' : '#ef4444';
+          ctx.strokeStyle = previewColor;
           ctx.lineWidth = 2;
           ctx.stroke();
 
@@ -1616,6 +1906,84 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.fill();
           ctx.restore();
         }
+      }
+
+      // D5. Ferramenta BLOCO / FAMÍLIA (Preview sob cursor + rotação no Espaço)
+      if (activeTool === 'block' && snapped) {
+        const cat = getBlockCatalogItem(defaults.block.blockType);
+        drawBlock2D(
+          ctx,
+          {
+            blockType: cat.kind,
+            position: snapped,
+            rotation: defaults.block.rotation,
+            width: cat.width,
+            depth: cat.depth,
+            label: cat.shortTag,
+          },
+          worldToScreen,
+          zoom,
+          { stroke: '#38bdf8', fill: 'rgba(56, 189, 248, 0.2)', alpha: 0.9 }
+        );
+        const sc = worldToScreen(snapped.x, snapped.y);
+        const tip = `${cat.name} (${defaults.block.rotation}°) • [Espaço] girar`;
+        ctx.save();
+        ctx.font = '600 11px "Inter", sans-serif';
+        const tw = ctx.measureText(tip).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(sc.x - tw / 2 - 8, sc.y - 38, tw + 16, 22, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tip, sc.x, sc.y - 27);
+        ctx.restore();
+      }
+
+      // D6. Ferramenta COTA DE NÍVEL (Spot Elevation NBR — calcula cota real do piso/nível sob o cursor)
+      if (activeTool === 'spotElevation' && snapped) {
+        const curLvl = levels.find((l) => l.id === activeLevelId);
+        const baseE = curLvl?.elevation ?? 0;
+        const underFloor = levelFloors.find((fl) => isPointInsidePolygon(snapped, fl.polygon));
+        const liveElev = baseE + (underFloor?.elevationOffset || 0);
+        drawSpotElevation2D(ctx, snapped, liveElev, worldToScreen, { selected: true, alpha: 0.9 });
+      }
+
+      // D7. Ferramenta TEXTO / NOTA 2D (Preview)
+      if (activeTool === 'textNote' && snapped) {
+        const sc = worldToScreen(snapped.x, snapped.y);
+        ctx.save();
+        ctx.font = `700 ${defaults.textNote.fontSize || 12}px "Inter", sans-serif`;
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(defaults.textNote.text || 'NOTA TÉCNICA', sc.x, sc.y);
+        ctx.restore();
+      }
+
+      // D8. Ferramenta LINHA DE DETALHE 2D (Preview)
+      if (activeTool === 'detailLine' && drawingStart && snapped) {
+        const s = worldToScreen(drawingStart.x, drawingStart.y);
+        const e = worldToScreen(snapped.x, snapped.y);
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(e.x, e.y);
+        ctx.strokeStyle = defaults.detailLine.color || '#38bdf8';
+        ctx.lineWidth = defaults.detailLine.lineWidth || 1.5;
+        if (defaults.detailLine.lineStyle === 'dashed') ctx.setLineDash([7, 4]);
+        else if (defaults.detailLine.lineStyle === 'dashdot') ctx.setLineDash([9, 4, 2, 4]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // D9. Ferramenta SETA DE NORTE (Preview + rotação no Espaço)
+      if (activeTool === 'northArrow' && snapped) {
+        drawNorthArrow2D(ctx, snapped, northRotation, 1, worldToScreen, { selected: true, alpha: 0.9 });
       }
 
       // D2. Ferramenta SEPARADOR DE AMBIENTE (Linha ou Retângulo)
@@ -2782,6 +3150,63 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               ctx.stroke();
             }
           });
+          levelBlocks.forEach((blk) => {
+            if (selSet.has(blk.id)) {
+              drawBlock2D(
+                ctx,
+                { ...blk, position: { x: blk.position.x + dDx, y: blk.position.y + dDy } },
+                worldToScreen,
+                zoom,
+                { stroke: '#38bdf8', alpha: 0.7 }
+              );
+            }
+          });
+          levelSpotElevations.forEach((sp) => {
+            if (selSet.has(sp.id)) {
+              drawSpotElevation2D(
+                ctx,
+                { x: sp.position.x + dDx, y: sp.position.y + dDy },
+                sp.elevation,
+                worldToScreen,
+                { selected: true, alpha: 0.75 }
+              );
+            }
+          });
+          levelNorthArrows.forEach((na) => {
+            if (selSet.has(na.id)) {
+              drawNorthArrow2D(
+                ctx,
+                { x: na.position.x + dDx, y: na.position.y + dDy },
+                na.rotation,
+                na.scale || 1,
+                worldToScreen,
+                { selected: true, alpha: 0.75 }
+              );
+            }
+          });
+          levelDetailLines.forEach((dl) => {
+            if (selSet.has(dl.id)) {
+              const sp1 = worldToScreen(dl.start.x + dDx, dl.start.y + dDy);
+              const sp2 = worldToScreen(dl.end.x + dDx, dl.end.y + dDy);
+              ctx.beginPath();
+              ctx.moveTo(sp1.x, sp1.y);
+              ctx.lineTo(sp2.x, sp2.y);
+              ctx.stroke();
+            }
+          });
+          levelFilledRegions.forEach((fr) => {
+            if (selSet.has(fr.id) && fr.polygon.length >= 3) {
+              ctx.beginPath();
+              const f0 = worldToScreen(fr.polygon[0].x + dDx, fr.polygon[0].y + dDy);
+              ctx.moveTo(f0.x, f0.y);
+              for (let i = 1; i < fr.polygon.length; i++) {
+                const pt = worldToScreen(fr.polygon[i].x + dDx, fr.polygon[i].y + dDy);
+                ctx.lineTo(pt.x, pt.y);
+              }
+              ctx.closePath();
+              ctx.stroke();
+            }
+          });
           levelRooms.forEach((rm) => {
             if (selSet.has(rm.id) && rm.polygon.length >= 3) {
               ctx.beginPath();
@@ -2883,6 +3308,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     dimChain,
     railingPoints,
     columnRotation,
+    northRotation,
+    showOpeningTags,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -2984,13 +3411,25 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           fl: 'floor',
           ro: 'roof',
           cl: 'column',
+          cm: 'block',
           st: 'stair',
           rg: 'railing',
           rm: 'room',
           rs: 'roomSeparator',
           di: 'dimension',
+          el: 'spotElevation',
+          tx: 'textNote',
+          dl: 'detailLine',
+          hr: 'filledRegion',
+          nt: 'northArrow',
           sc: 'section',
         };
+
+        if (buf === 'tg') {
+          bimStore.toggleOpeningTags();
+          shortcutBufferRef.current = '';
+          return;
+        }
 
         if (toolMap[buf]) {
           bimStore.setActiveTool(toolMap[buf]);
@@ -3028,6 +3467,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         } else if (activeTool === 'column') {
           e.preventDefault();
           setColumnRotation((prev) => (prev + 90) % 360);
+        } else if (activeTool === 'block') {
+          e.preventDefault();
+          bimStore.setBlockDefaults({ rotation: (defaults.block.rotation + 90) % 360 });
+        } else if (activeTool === 'northArrow') {
+          e.preventDefault();
+          setNorthRotation((prev) => (prev + 45) % 360);
         } else if (activeTool === 'stair') {
           e.preventDefault();
           bimStore.setStairDefaults({
@@ -3328,6 +3773,49 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
+        // C3. Checa Cotas de Nível, Textos, Setas de Norte e Blocos (nível ativo)
+        if (!foundId) {
+          for (const sp of levelSpotElevations) {
+            if (distance(p, sp.position) <= 0.45) {
+              foundId = sp.id;
+              break;
+            }
+          }
+        }
+        if (!foundId) {
+          for (const tn of levelTextNotes) {
+            if (distance(p, tn.position) <= 0.65) {
+              foundId = tn.id;
+              break;
+            }
+          }
+        }
+        if (!foundId) {
+          for (const na of levelNorthArrows) {
+            if (distance(p, na.position) <= 0.55) {
+              foundId = na.id;
+              break;
+            }
+          }
+        }
+        if (!foundId) {
+          for (const blk of levelBlocks) {
+            const hitR = Math.max(0.32, Math.max(blk.width, blk.depth) / 2 + 0.08);
+            if (distance(p, blk.position) <= hitR) {
+              foundId = blk.id;
+              break;
+            }
+          }
+        }
+        if (!foundId) {
+          for (const dl of levelDetailLines) {
+            if (distToSegment(p, dl.start, dl.end) <= 0.25) {
+              foundId = dl.id;
+              break;
+            }
+          }
+        }
+
         // D. Checa Paredes (nível ativo)
         if (!foundId) {
           for (const wall of levelWalls) {
@@ -3373,7 +3861,15 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // G. Checa Pisos (nível ativo)
+        // G. Checa Pisos e Hachuras (nível ativo)
+        if (!foundId) {
+          for (const fr of levelFilledRegions) {
+            if (isPointInsidePolygon(p, fr.polygon)) {
+              foundId = fr.id;
+              break;
+            }
+          }
+        }
         if (!foundId) {
           for (const fl of levelFloors) {
             if (isPointInsidePolygon(p, fl.polygon)) {
@@ -3580,8 +4076,10 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             offsetRatio: host.ratio,
             width: defaults.door.width,
             height: defaults.door.height,
+            category: defaults.door.category || 'Giro',
             flipFacing: doorFlipFacing,
             flipHand: doorFlipHand,
+            showTag: true,
             levelId: activeLevelId,
           };
           bimStore.addDoor(newDoor);
@@ -3601,6 +4099,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             width: defaults.window.width,
             height: defaults.window.height,
             sillHeight: defaults.window.sillHeight,
+            category: defaults.window.category || 'Correr',
+            showTag: true,
             levelId: activeLevelId,
           };
           bimStore.addWindow(newWin);
@@ -3630,6 +4130,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                 ],
                 thickness: defaults.floor?.thickness || 0.15,
                 elevationOffset: 0.0,
+                hatchPattern: defaults.floor?.hatchPattern || 'none',
+                hatchSpacing: defaults.floor?.hatchSpacing || 0.45,
                 levelId: activeLevelId,
               };
               bimStore.addFloor(newFloor);
@@ -3645,6 +4147,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               polygon: [...polygonPoints],
               thickness: defaults.floor?.thickness || 0.15,
               elevationOffset: 0.0,
+              hatchPattern: defaults.floor?.hatchPattern || 'none',
+              hatchSpacing: defaults.floor?.hatchSpacing || 0.45,
               levelId: activeLevelId,
             };
             bimStore.addFloor(newFloor);
@@ -3741,6 +4245,148 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       // 5C. GUARDA-CORPO / MURETA (Railing — polilinha multi-trecho)
       if (activeTool === 'railing') {
         setRailingPoints((prev) => [...prev, { ...clickPoint }]);
+        return;
+      }
+
+      // 5D. BLOCO / FAMÍLIA 2D/3D (Block — 1 clique com rotação no Espaço)
+      if (activeTool === 'block') {
+        const cat = getBlockCatalogItem(defaults.block.blockType);
+        const newBlk: BlockElement = {
+          id: `blk-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'block',
+          blockType: cat.kind,
+          position: { ...clickPoint },
+          rotation: defaults.block.rotation,
+          width: cat.width,
+          depth: cat.depth,
+          height: cat.height,
+          elevationOffset: cat.defaultElevationOffset ?? 0,
+          label: cat.shortTag,
+          levelId: activeLevelId,
+        };
+        bimStore.addBlock(newBlk);
+        return;
+      }
+
+      // 5E. COTA DE NÍVEL (Spot Elevation NBR — lê automaticamente a cota do piso ou nível)
+      if (activeTool === 'spotElevation') {
+        const curLvl = levels.find((l) => l.id === activeLevelId);
+        const baseE = curLvl?.elevation ?? 0;
+        const underFloor = levelFloors.find((fl) => isPointInsidePolygon(clickPoint, fl.polygon));
+        const elev = Number((baseE + (underFloor?.elevationOffset || 0)).toFixed(2));
+        const newSpot: SpotElevationElement = {
+          id: `spot-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'spotElevation',
+          position: { ...clickPoint },
+          elevation: elev,
+          autoCompute: true,
+          levelId: activeLevelId,
+        };
+        bimStore.addSpotElevation(newSpot);
+        return;
+      }
+
+      // 5F. TEXTO / NOTA LIVRE (Text Note — 1 clique)
+      if (activeTool === 'textNote') {
+        const newText: TextNoteElement = {
+          id: `txt-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'textNote',
+          position: { ...clickPoint },
+          text: defaults.textNote.text || 'NOTA TÉCNICA',
+          fontSize: defaults.textNote.fontSize || 12,
+          color: defaults.textNote.color || '#f8fafc',
+          levelId: activeLevelId,
+        };
+        bimStore.addTextNote(newText);
+        bimStore.setSelectedElementIds([newText.id]);
+        return;
+      }
+
+      // 5G. LINHA DE DETALHE 2D (Detail Line — 2 cliques)
+      if (activeTool === 'detailLine') {
+        if (!drawingStart) {
+          setDrawingStart(clickPoint);
+        } else {
+          if (distance(drawingStart, clickPoint) > 0.05) {
+            const newLine: DetailLineElement = {
+              id: `dl-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+              type: 'detailLine',
+              start: { ...drawingStart },
+              end: { ...clickPoint },
+              lineStyle: defaults.detailLine.lineStyle,
+              color: defaults.detailLine.color,
+              lineWidth: defaults.detailLine.lineWidth,
+              levelId: activeLevelId,
+            };
+            bimStore.addDetailLine(newLine);
+          }
+          setDrawingStart(null);
+        }
+        return;
+      }
+
+      // 5H. REGIÃO PREENCHIDA / HACHURA 2D (Filled Region — retângulo ou polígono)
+      if (activeTool === 'filledRegion') {
+        if (drawMode === 'rectangle') {
+          if (!drawingStart) {
+            setDrawingStart(clickPoint);
+          } else {
+            const x1 = drawingStart.x;
+            const y1 = drawingStart.y;
+            const x2 = clickPoint.x;
+            const y2 = clickPoint.y;
+            if (Math.abs(x2 - x1) > 0.1 && Math.abs(y2 - y1) > 0.1) {
+              const newFr: FilledRegionElement = {
+                id: `fr-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+                type: 'filledRegion',
+                polygon: [
+                  { x: x1, y: y1 },
+                  { x: x2, y: y1 },
+                  { x: x2, y: y2 },
+                  { x: x1, y: y2 },
+                ],
+                pattern: defaults.filledRegion.pattern,
+                spacing: defaults.filledRegion.spacing,
+                color: defaults.filledRegion.color,
+                opacity: 0.48,
+                levelId: activeLevelId,
+              };
+              bimStore.addFilledRegion(newFr);
+            }
+            setDrawingStart(null);
+          }
+        } else {
+          if (polygonPoints.length >= 2 && distance(clickPoint, polygonPoints[0]) < 0.3) {
+            const newFr: FilledRegionElement = {
+              id: `fr-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+              type: 'filledRegion',
+              polygon: [...polygonPoints],
+              pattern: defaults.filledRegion.pattern,
+              spacing: defaults.filledRegion.spacing,
+              color: defaults.filledRegion.color,
+              opacity: 0.48,
+              levelId: activeLevelId,
+            };
+            bimStore.addFilledRegion(newFr);
+            setPolygonPoints([]);
+          } else {
+            setPolygonPoints((prev) => [...prev, clickPoint]);
+          }
+        }
+        return;
+      }
+
+      // 5I. SETA DE NORTE (North Arrow — 1 clique com rotação no Espaço)
+      if (activeTool === 'northArrow') {
+        const newNa: NorthArrowElement = {
+          id: `north-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          type: 'northArrow',
+          position: { ...clickPoint },
+          rotation: northRotation,
+          scale: 1,
+          levelId: activeLevelId,
+        };
+        bimStore.addNorthArrow(newNa);
         return;
       }
 
@@ -4119,10 +4765,34 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         });
 
-        // 3B. Pilares (nível ativo)
+        // 3B. Pilares, Blocos, Cotas de Nível, Textos, Norte, Linhas Detalhe e Hachuras (nível ativo)
         levelColumns.forEach((col) => {
-          if (isPointInBox(col.position, minX, maxX, minY, maxY)) {
-            hitIds.push(col.id);
+          if (isPointInBox(col.position, minX, maxX, minY, maxY)) hitIds.push(col.id);
+        });
+        levelBlocks.forEach((blk) => {
+          if (isPointInBox(blk.position, minX, maxX, minY, maxY)) hitIds.push(blk.id);
+        });
+        levelSpotElevations.forEach((sp) => {
+          if (isPointInBox(sp.position, minX, maxX, minY, maxY)) hitIds.push(sp.id);
+        });
+        levelTextNotes.forEach((tn) => {
+          if (isPointInBox(tn.position, minX, maxX, minY, maxY)) hitIds.push(tn.id);
+        });
+        levelNorthArrows.forEach((na) => {
+          if (isPointInBox(na.position, minX, maxX, minY, maxY)) hitIds.push(na.id);
+        });
+        levelDetailLines.forEach((dl) => {
+          if (isCrossing) {
+            if (lineSegmentIntersectsBox(dl.start, dl.end, minX, maxX, minY, maxY)) hitIds.push(dl.id);
+          } else if (isPointInBox(dl.start, minX, maxX, minY, maxY) && isPointInBox(dl.end, minX, maxX, minY, maxY)) {
+            hitIds.push(dl.id);
+          }
+        });
+        levelFilledRegions.forEach((fr) => {
+          if (isCrossing) {
+            if (polygonIntersectsBox(fr.polygon, minX, maxX, minY, maxY)) hitIds.push(fr.id);
+          } else if (fr.polygon.every((pt) => isPointInBox(pt, minX, maxX, minY, maxY))) {
+            hitIds.push(fr.id);
           }
         });
 
@@ -4421,8 +5091,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         </div>
       )}
 
-      {/* Barra de Ajuda / Conclusão para Polígonos de Piso ou Telhado */}
-      {(activeTool === 'floor' || activeTool === 'roof') && polygonPoints.length > 0 && (
+      {/* Barra de Ajuda / Conclusão para Polígonos de Piso, Telhado ou Hachura */}
+      {(activeTool === 'floor' || activeTool === 'roof' || activeTool === 'filledRegion') && polygonPoints.length > 0 && (
         <div
           style={{
             position: 'absolute',
@@ -4451,8 +5121,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                     id: `floor-${Date.now()}`,
                     type: 'floor',
                     polygon: [...polygonPoints],
-                    thickness: 0.15,
+                    thickness: defaults.floor?.thickness || 0.15,
                     elevationOffset: 0.0,
+                    hatchPattern: defaults.floor?.hatchPattern || 'none',
+                    hatchSpacing: defaults.floor?.hatchSpacing || 0.45,
+                    levelId: activeLevelId,
+                  });
+                } else if (activeTool === 'filledRegion') {
+                  bimStore.addFilledRegion({
+                    id: `fr-${Date.now()}`,
+                    type: 'filledRegion',
+                    polygon: [...polygonPoints],
+                    pattern: defaults.filledRegion.pattern,
+                    spacing: defaults.filledRegion.spacing,
+                    color: defaults.filledRegion.color,
+                    opacity: 0.48,
                     levelId: activeLevelId,
                   });
                 } else {

@@ -8,8 +8,30 @@ import type {
   RailingElement,
   DimensionElement,
   RoomElement,
+  BlockElement,
+  SpotElevationElement,
+  TextNoteElement,
+  DetailLineElement,
+  FilledRegionElement,
+  NorthArrowElement,
 } from '../cad-core/types';
 import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
+import { formatElevationNBR, formatOpeningDimensionTag } from '../cad-core/geometry/annotations2D';
+import { getBlockCatalogItem } from '../cad-core/geometry/blockLibrary';
+
+const PDF_DOOR_CAT_LABELS: Record<string, string> = {
+  Giro: 'Porta de Abrir',
+  Dupla: 'Porta Dupla',
+  Correr: 'Porta de Correr',
+  Pivotante: 'Porta Pivotante',
+  VaoLivre: 'Vão Livre',
+};
+
+const PDF_WIN_CAT_LABELS: Record<string, string> = {
+  Correr: 'Janela de Correr',
+  Basculante: 'Janela Basculante',
+  Fixo: 'Vidro Fixo',
+};
 
 export const SHEET_DIMENSIONS = {
   A1: { width: 841, height: 594, leftMargin: 25, otherMargin: 10 },
@@ -36,7 +58,14 @@ export const pdfExportService = {
       railings?: RailingElement[];
       dimensions: DimensionElement[];
       rooms: RoomElement[];
-    }
+      blocks?: BlockElement[];
+      spotElevations?: SpotElevationElement[];
+      textNotes?: TextNoteElement[];
+      detailLines?: DetailLineElement[];
+      filledRegions?: FilledRegionElement[];
+      northArrows?: NorthArrowElement[];
+    },
+    showOpeningTags = true
   ) => {
     const dim = SHEET_DIMENSIONS[sheet.size] || SHEET_DIMENSIONS.A1;
     const isLandscape = sheet.orientation === 'landscape';
@@ -158,6 +187,98 @@ export const pdfExportService = {
         const vpRailings = (elements.railings || []).filter((r) => matchLvl(r.levelId));
         const vpDims = elements.dimensions.filter((d) => (!d.view || d.view === 'plan') && matchLvl(d.levelId));
         const vpRooms = elements.rooms.filter((rm) => matchLvl(rm.levelId));
+        const vpBlocks = (elements.blocks || []).filter((b) => matchLvl(b.levelId));
+        const vpFilledRegions = (elements.filledRegions || []).filter((fr) => matchLvl(fr.levelId));
+        const vpDetailLines = (elements.detailLines || []).filter((dl) => matchLvl(dl.levelId));
+        const vpSpotElevations = (elements.spotElevations || []).filter((sp) => matchLvl(sp.levelId));
+        const vpTextNotes = (elements.textNotes || []).filter((tn) => matchLvl(tn.levelId));
+        const vpNorthArrows = (elements.northArrows || []).filter((na) => matchLvl(na.levelId));
+
+        // Regiões preenchidas / Hachuras (contorno técnico suave)
+        vpFilledRegions.forEach((fr) => {
+          if (fr.polygon.length < 3) return;
+          doc.setDrawColor(140, 150, 165);
+          doc.setLineWidth(0.18);
+          for (let i = 0; i < fr.polygon.length; i++) {
+            const p0 = fr.polygon[i];
+            const p1 = fr.polygon[(i + 1) % fr.polygon.length];
+            doc.line(
+              centerX + p0.x * mmPerMeter,
+              centerY - p0.y * mmPerMeter,
+              centerX + p1.x * mmPerMeter,
+              centerY - p1.y * mmPerMeter
+            );
+          }
+        });
+
+        // Linhas de Detalhe 2D
+        vpDetailLines.forEach((dl) => {
+          doc.setDrawColor(90, 100, 115);
+          doc.setLineWidth(Math.max(0.15, (dl.lineWidth || 1) * 0.18));
+          if (dl.lineStyle === 'dashed') {
+            doc.setLineDashPattern([2.2, 1.4], 0);
+          } else if (dl.lineStyle === 'dashdot') {
+            doc.setLineDashPattern([3.5, 1.2, 0.8, 1.2], 0);
+          } else {
+            doc.setLineDashPattern([], 0);
+          }
+          doc.line(
+            centerX + dl.start.x * mmPerMeter,
+            centerY - dl.start.y * mmPerMeter,
+            centerX + dl.end.x * mmPerMeter,
+            centerY - dl.end.y * mmPerMeter
+          );
+        });
+        doc.setLineDashPattern([], 0);
+
+        // Blocos 2D (Louças, Mobiliário, Fossa/Sumidouro/Caixa d'Água)
+        vpBlocks.forEach((b) => {
+          const cx = centerX + b.position.x * mmPerMeter;
+          const cy = centerY - b.position.y * mmPerMeter;
+          const w = b.width * mmPerMeter;
+          const d = b.depth * mmPerMeter;
+          const cat = getBlockCatalogItem(b.blockType);
+          const isRound =
+            b.blockType === 'water_tank' ||
+            b.blockType === 'septic_tank' ||
+            b.blockType === 'anaerobic_filter' ||
+            b.blockType === 'soakaway';
+
+          doc.setDrawColor(70, 80, 95);
+          doc.setLineWidth(0.2);
+
+          if (isRound) {
+            const r = Math.min(w, d) / 2;
+            if (b.blockType === 'water_tank') doc.setLineDashPattern([1.8, 1.2], 0);
+            doc.circle(cx, cy, r, 'S');
+            doc.setLineDashPattern([], 0);
+            const tag = b.label || cat.shortTag;
+            if (tag) {
+              doc.setFont('helvetica', 'bold');
+              doc.setFontSize(5);
+              doc.setTextColor(40, 40, 40);
+              doc.text(tag, cx, cy + 1.2, { align: 'center' });
+            }
+          } else {
+            const rad = -((b.rotation || 0) * Math.PI) / 180;
+            const cos = Math.cos(rad);
+            const sin = Math.sin(rad);
+            const corners = [
+              { x: -w / 2, y: -d / 2 },
+              { x: w / 2, y: -d / 2 },
+              { x: w / 2, y: d / 2 },
+              { x: -w / 2, y: d / 2 },
+            ].map((p) => ({
+              x: cx + p.x * cos - p.y * sin,
+              y: cy + p.x * sin + p.y * cos,
+            }));
+            for (let i = 0; i < 4; i++) {
+              const c0 = corners[i];
+              const c1 = corners[(i + 1) % 4];
+              doc.line(c0.x, c0.y, c1.x, c1.y);
+            }
+          }
+        });
 
         // Paredes com Linhas Fortes de Corte NBR
         doc.setDrawColor(0, 0, 0);
@@ -203,7 +324,7 @@ export const pdfExportService = {
           }
         });
 
-        // Portas (Folha + Arco de Giro)
+        // Portas (Giro / Dupla / Correr / Vão Livre + Tag L/H)
         vpDoors.forEach((door) => {
           const host = vpWalls.find((w) => w.id === door.wallId);
           if (!host) return;
@@ -214,27 +335,83 @@ export const pdfExportService = {
 
           const ux = dx / len;
           const uy = dy / len;
+          const nx = -uy;
+          const ny = ux;
           const doorCx = host.start.x + ux * (door.offsetRatio * len);
           const doorCy = host.start.y + uy * (door.offsetRatio * len);
           const halfW = door.width / 2;
-
-          const isLeft = !door.flipHand;
-          const hX = isLeft ? doorCx - ux * halfW : doorCx + ux * halfW;
-          const hY = isLeft ? doorCy - uy * halfW : doorCy + uy * halfW;
-
-          const screenHX = centerX + hX * mmPerMeter;
-          const screenHY = centerY - hY * mmPerMeter;
-
           const facing = door.flipFacing ? -1 : 1;
-          const endX = hX + -uy * (door.width * facing);
-          const endY = hY + ux * (door.width * facing);
+          const cat = door.category || 'Giro';
+
+          const pLeftX = centerX + (doorCx - ux * halfW) * mmPerMeter;
+          const pLeftY = centerY - (doorCy - uy * halfW) * mmPerMeter;
+          const pRightX = centerX + (doorCx + ux * halfW) * mmPerMeter;
+          const pRightY = centerY - (doorCy + uy * halfW) * mmPerMeter;
+
+          // Limpa abertura na parede
+          doc.setDrawColor(255, 255, 255);
+          doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
+          doc.line(pLeftX, pLeftY, pRightX, pRightY);
 
           doc.setLineWidth(0.25);
           doc.setDrawColor(0, 0, 0);
-          doc.line(screenHX, screenHY, centerX + endX * mmPerMeter, centerY - endY * mmPerMeter);
+
+          if (cat === 'VaoLivre') {
+            doc.setLineDashPattern([1.5, 1.2], 0);
+            doc.line(pLeftX, pLeftY, pRightX, pRightY);
+            doc.setLineDashPattern([], 0);
+          } else if (cat === 'Correr') {
+            doc.line(
+              pLeftX + nx * 0.5,
+              pLeftY - ny * 0.5,
+              centerX + (doorCx + ux * (halfW * 0.12)) * mmPerMeter + nx * 0.5,
+              centerY - (doorCy + uy * (halfW * 0.12)) * mmPerMeter - ny * 0.5
+            );
+            doc.line(
+              centerX + (doorCx - ux * (halfW * 0.12)) * mmPerMeter - nx * 0.5,
+              centerY - (doorCy - uy * (halfW * 0.12)) * mmPerMeter + ny * 0.5,
+              pRightX - nx * 0.5,
+              pRightY + ny * 0.5
+            );
+          } else if (cat === 'Dupla') {
+            doc.line(
+              pLeftX,
+              pLeftY,
+              centerX + (doorCx - ux * halfW + nx * halfW * facing) * mmPerMeter,
+              centerY - (doorCy - uy * halfW + ny * halfW * facing) * mmPerMeter
+            );
+            doc.line(
+              pRightX,
+              pRightY,
+              centerX + (doorCx + ux * halfW + nx * halfW * facing) * mmPerMeter,
+              centerY - (doorCy + uy * halfW + ny * halfW * facing) * mmPerMeter
+            );
+          } else {
+            const isLeft = !door.flipHand;
+            const hX = isLeft ? doorCx - ux * halfW : doorCx + ux * halfW;
+            const hY = isLeft ? doorCy - uy * halfW : doorCy + uy * halfW;
+            const endX = hX + nx * (door.width * facing);
+            const endY = hY + ny * (door.width * facing);
+            doc.line(
+              centerX + hX * mmPerMeter,
+              centerY - hY * mmPerMeter,
+              centerX + endX * mmPerMeter,
+              centerY - endY * mmPerMeter
+            );
+          }
+
+          if (showOpeningTags && door.showTag !== false) {
+            const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
+            const tagX = centerX + (doorCx - nx * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
+            const tagY = centerY - (doorCy - ny * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(5.5);
+            doc.setTextColor(120, 60, 10);
+            doc.text(tag.main, tagX, tagY, { align: 'center' });
+          }
         });
 
-        // Janelas (Linhas de Batente e Vidro)
+        // Janelas (Linhas de Batente e Vidro + Tag L/H + P=)
         vpWindows.forEach((win) => {
           const host = vpWalls.find((w) => w.id === win.wallId);
           if (!host) return;
@@ -245,6 +422,8 @@ export const pdfExportService = {
 
           const ux = dx / len;
           const uy = dy / len;
+          const nx = -uy;
+          const ny = ux;
           const winCx = host.start.x + ux * (win.offsetRatio * len);
           const winCy = host.start.y + uy * (win.offsetRatio * len);
           const halfW = win.width / 2;
@@ -254,9 +433,30 @@ export const pdfExportService = {
           const p2X = centerX + (winCx + ux * halfW) * mmPerMeter;
           const p2Y = centerY - (winCy + uy * halfW) * mmPerMeter;
 
+          doc.setDrawColor(255, 255, 255);
+          doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
+          doc.line(p1X, p1Y, p2X, p2Y);
+
           doc.setLineWidth(0.3);
           doc.setDrawColor(0, 100, 180);
+          if (win.category === 'Basculante') doc.setLineDashPattern([1.5, 0.9], 0);
           doc.line(p1X, p1Y, p2X, p2Y);
+          doc.setLineDashPattern([], 0);
+
+          if (showOpeningTags && win.showTag !== false) {
+            const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
+            const tagX = centerX + (winCx + nx * (host.thickness / 2 + 0.32)) * mmPerMeter;
+            const tagY = centerY - (winCy + ny * (host.thickness / 2 + 0.32)) * mmPerMeter;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(5.5);
+            doc.setTextColor(0, 90, 150);
+            doc.text(tag.main, tagX, tagY, { align: 'center' });
+            if (tag.sub) {
+              doc.setFontSize(4.8);
+              doc.setTextColor(80, 90, 105);
+              doc.text(tag.sub, tagX, tagY + 2.2, { align: 'center' });
+            }
+          }
         });
 
         // Cotas no Padrão Revit
@@ -312,6 +512,58 @@ export const pdfExportService = {
           doc.setFontSize(7);
           doc.setTextColor(50, 120, 50);
           doc.text(`${room.areaM2.toFixed(2)} m²`, tX, tY + 3.5, { align: 'center' });
+        });
+
+        // Cotas de Nível NBR 6492
+        vpSpotElevations.forEach((sp) => {
+          const sx = centerX + sp.position.x * mmPerMeter;
+          const sy = centerY - sp.position.y * mmPerMeter;
+          const r = 2.0;
+          doc.setDrawColor(20, 20, 20);
+          doc.setLineWidth(0.25);
+          doc.circle(sx, sy, r, 'S');
+          doc.line(sx - r - 1, sy, sx + r + 1, sy);
+          doc.line(sx, sy - r - 1, sx, sy + r + 1);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6);
+          doc.setTextColor(20, 20, 20);
+          doc.text(formatElevationNBR(sp.elevation), sx + r + 1.8, sy + 0.9);
+        });
+
+        // Textos Livres
+        vpTextNotes.forEach((tn) => {
+          const tx = centerX + tn.position.x * mmPerMeter;
+          const ty = centerY - tn.position.y * mmPerMeter;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(Math.max(5.5, (tn.fontSize || 12) * 0.5));
+          doc.setTextColor(25, 25, 25);
+          doc.text(tn.text, tx, ty);
+        });
+
+        // Seta de Norte
+        vpNorthArrows.forEach((na) => {
+          const nxPos = centerX + na.position.x * mmPerMeter;
+          const nyPos = centerY - na.position.y * mmPerMeter;
+          const r = 5.5 * (na.scale || 1);
+          const rad = -((na.rotation || 0) * Math.PI) / 180;
+          const tipX = nxPos + Math.sin(rad) * r;
+          const tipY = nyPos - Math.cos(rad) * r;
+          const baseLX = nxPos + Math.sin(rad - 2.4) * (r * 0.6);
+          const baseLY = nyPos - Math.cos(rad - 2.4) * (r * 0.6);
+          const baseRX = nxPos + Math.sin(rad + 2.4) * (r * 0.6);
+          const baseRY = nyPos - Math.cos(rad + 2.4) * (r * 0.6);
+
+          doc.setDrawColor(20, 20, 20);
+          doc.setFillColor(20, 20, 20);
+          doc.setLineWidth(0.3);
+          doc.circle(nxPos, nyPos, r, 'S');
+          doc.triangle(tipX, tipY, baseRX, baseRY, nxPos, nyPos, 'F');
+          doc.triangle(tipX, tipY, baseLX, baseLY, nxPos, nyPos, 'S');
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7);
+          doc.setTextColor(20, 20, 20);
+          doc.text('N', nxPos + Math.sin(rad) * (r + 3.2), nyPos - Math.cos(rad) * (r + 3.2) + 1, { align: 'center' });
         });
       }
 
@@ -372,21 +624,28 @@ export const pdfExportService = {
 
       // Dados de Portas Agrupadas
       let rowY = schY + 12.5;
-      const doorGroups = new Map<string, { count: number; width: number; height: number }>();
+      const doorGroups = new Map<string, { code: string; label: string; count: number; width: number; height: number }>();
+      let pIndex = 1;
       elements.doors.forEach((d) => {
-        const key = `${Math.round(d.width * 100)}x${Math.round(d.height * 100)}`;
-        const existing = doorGroups.get(key) || { count: 0, width: d.width, height: d.height };
+        const cat = d.category || 'Giro';
+        const key = `${cat}-${Math.round(d.width * 100)}x${Math.round(d.height * 100)}`;
+        const existing = doorGroups.get(key) || {
+          code: d.tagCode || `P${pIndex++}`,
+          label: PDF_DOOR_CAT_LABELS[cat] || 'Porta de Abrir',
+          count: 0,
+          width: d.width,
+          height: d.height,
+        };
         existing.count += 1;
         doorGroups.set(key, existing);
       });
 
-      let pIndex = 1;
       doorGroups.forEach((val) => {
         doc.line(schX, rowY, schX + schW, rowY);
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(6.5);
-        doc.text(`P${pIndex++}`, schX + 4, rowY + 3.8);
-        doc.text('Porta de Abrir', schX + 22, rowY + 3.8);
+        doc.text(val.code, schX + 4, rowY + 3.8);
+        doc.text(val.label, schX + 22, rowY + 3.8);
         doc.text(`${Math.round(val.width * 100)}`, schX + 55, rowY + 3.8);
         doc.text(`${Math.round(val.height * 100)}`, schX + 90, rowY + 3.8);
         doc.text('0', schX + 125, rowY + 3.8);
@@ -395,21 +654,29 @@ export const pdfExportService = {
       });
 
       // Dados de Janelas Agrupadas
-      const winGroups = new Map<string, { count: number; width: number; height: number; sill: number }>();
+      const winGroups = new Map<string, { code: string; label: string; count: number; width: number; height: number; sill: number }>();
+      let jIndex = 1;
       elements.windows.forEach((w) => {
-        const key = `${Math.round(w.width * 100)}x${Math.round(w.height * 100)}x${Math.round(w.sillHeight * 100)}`;
-        const existing = winGroups.get(key) || { count: 0, width: w.width, height: w.height, sill: w.sillHeight };
+        const cat = w.category || 'Correr';
+        const key = `${cat}-${Math.round(w.width * 100)}x${Math.round(w.height * 100)}x${Math.round(w.sillHeight * 100)}`;
+        const existing = winGroups.get(key) || {
+          code: w.tagCode || `J${jIndex++}`,
+          label: PDF_WIN_CAT_LABELS[cat] || 'Janela de Correr',
+          count: 0,
+          width: w.width,
+          height: w.height,
+          sill: w.sillHeight,
+        };
         existing.count += 1;
         winGroups.set(key, existing);
       });
 
-      let jIndex = 1;
       winGroups.forEach((val) => {
         doc.line(schX, rowY, schX + schW, rowY);
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(6.5);
-        doc.text(`J${jIndex++}`, schX + 4, rowY + 3.8);
-        doc.text('Janela de Correr', schX + 22, rowY + 3.8);
+        doc.text(val.code, schX + 4, rowY + 3.8);
+        doc.text(val.label, schX + 22, rowY + 3.8);
         doc.text(`${Math.round(val.width * 100)}`, schX + 55, rowY + 3.8);
         doc.text(`${Math.round(val.height * 100)}`, schX + 90, rowY + 3.8);
         doc.text(`${Math.round(val.sill * 100)}`, schX + 125, rowY + 3.8);

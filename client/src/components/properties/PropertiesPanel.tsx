@@ -10,6 +10,11 @@ import type {
   StairLayout,
   RailingStyle,
   ColumnShape,
+  DoorCategory,
+  WindowCategory,
+  HatchPattern,
+  DetailLineStyle,
+  BlockKind,
   ToolType,
   BIMElement,
   WallElement,
@@ -18,13 +23,20 @@ import type {
   FloorElement,
   RoofElement,
   ColumnElement,
+  BlockElement,
   StairElement,
   RailingElement,
   RoomElement,
+  SpotElevationElement,
+  TextNoteElement,
+  DetailLineElement,
+  FilledRegionElement,
+  NorthArrowElement,
   SectionElement,
 } from '../../cad-core/types';
 import { getVerticalBounds, getLevelAbove } from '../../cad-core/geometry/levelUtils';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
+import { BLOCK_CATALOG, getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
 import {
   Sliders,
   Copy,
@@ -45,11 +57,17 @@ const CATEGORY_LABELS: Record<string, string> = {
   floor: 'Pisos',
   roof: 'Telhados',
   column: 'Pilares',
+  block: 'Blocos / Famílias',
   stair: 'Escadas',
   railing: 'Guarda-corpos',
   room: 'Ambientes',
   roomSeparator: 'Separadores',
   dimension: 'Cotas',
+  spotElevation: 'Cotas de Nível',
+  textNote: 'Textos / Notas',
+  detailLine: 'Linhas de Detalhe',
+  filledRegion: 'Hachuras / Regiões',
+  northArrow: 'Seta de Norte',
   section: 'Cortes',
 };
 
@@ -110,11 +128,17 @@ export const PropertiesPanel: React.FC = () => {
     ...elements.floors,
     ...elements.roofs,
     ...elements.columns,
+    ...elements.blocks,
     ...elements.stairs,
     ...elements.railings,
     ...elements.rooms,
     ...elements.roomSeparators,
     ...elements.dimensions,
+    ...elements.spotElevations,
+    ...elements.textNotes,
+    ...elements.detailLines,
+    ...elements.filledRegions,
+    ...elements.northArrows,
     ...elements.sections,
   ];
   const selectedIdSet = new Set(selectedElementIds);
@@ -139,9 +163,15 @@ export const PropertiesPanel: React.FC = () => {
   const selectedFloors = sameTypeSelected && selectedElement?.type === 'floor' ? (selectedElements as FloorElement[]) : [];
   const selectedRoofs = sameTypeSelected && selectedElement?.type === 'roof' ? (selectedElements as RoofElement[]) : [];
   const selectedColumns = sameTypeSelected && selectedElement?.type === 'column' ? (selectedElements as ColumnElement[]) : [];
+  const selectedBlocks = sameTypeSelected && selectedElement?.type === 'block' ? (selectedElements as BlockElement[]) : [];
   const selectedStairs = sameTypeSelected && selectedElement?.type === 'stair' ? (selectedElements as StairElement[]) : [];
   const selectedRailings = sameTypeSelected && selectedElement?.type === 'railing' ? (selectedElements as RailingElement[]) : [];
   const selectedRooms = sameTypeSelected && selectedElement?.type === 'room' ? (selectedElements as RoomElement[]) : [];
+  const selectedSpots = sameTypeSelected && selectedElement?.type === 'spotElevation' ? (selectedElements as SpotElevationElement[]) : [];
+  const selectedTextNotes = sameTypeSelected && selectedElement?.type === 'textNote' ? (selectedElements as TextNoteElement[]) : [];
+  const selectedDetailLines = sameTypeSelected && selectedElement?.type === 'detailLine' ? (selectedElements as DetailLineElement[]) : [];
+  const selectedFilledRegions = sameTypeSelected && selectedElement?.type === 'filledRegion' ? (selectedElements as FilledRegionElement[]) : [];
+  const selectedNorthArrows = sameTypeSelected && selectedElement?.type === 'northArrow' ? (selectedElements as NorthArrowElement[]) : [];
   const selectedSections = sameTypeSelected && selectedElement?.type === 'section' ? (selectedElements as SectionElement[]) : [];
 
   // Categoria ativa (ou do conjunto selecionado do mesmo tipo, ou da ferramenta de desenho ativa)
@@ -531,11 +561,12 @@ export const PropertiesPanel: React.FC = () => {
                   onChange={(e) => {
                     const dt = doorTypes.find((t) => t.id === e.target.value);
                     if (dt) {
-                      bimStore.setDoorDefaults(dt.width, dt.height, dt.id);
+                      bimStore.setDoorDefaults(dt.width, dt.height, dt.id, dt.category);
                       if (selectedDoors.length > 0) {
                         bimStore.updateElements(selectedCategoryIds, 'door', {
                           width: dt.width,
                           height: dt.height,
+                          category: dt.category,
                           typeName: dt.name,
                         });
                       }
@@ -574,12 +605,13 @@ export const PropertiesPanel: React.FC = () => {
                   onChange={(e) => {
                     const wt = windowTypes.find((t) => t.id === e.target.value);
                     if (wt) {
-                      bimStore.setWindowDefaults(wt.width, wt.height, wt.sillHeight, wt.id);
+                      bimStore.setWindowDefaults(wt.width, wt.height, wt.sillHeight, wt.id, wt.category);
                       if (selectedWindows.length > 0) {
                         bimStore.updateElements(selectedCategoryIds, 'window', {
                           width: wt.width,
                           height: wt.height,
                           sillHeight: wt.sillHeight,
+                          category: wt.category,
                           typeName: wt.name,
                         });
                       }
@@ -829,6 +861,7 @@ export const PropertiesPanel: React.FC = () => {
         {(currentCategory === 'wall' ||
           currentCategory === 'floor' ||
           currentCategory === 'roof' ||
+          currentCategory === 'filledRegion' ||
           currentCategory === 'roomSeparator') && (
           <div
             style={{
@@ -1283,6 +1316,47 @@ export const PropertiesPanel: React.FC = () => {
                   </div>
                 </div>
               )}
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Tipo de Abertura da Porta
+                </label>
+                <select
+                  value={selectedDoors.length > 0 ? getCommonString(selectedDoors, (d) => d.category || 'Giro') : (defaults.door.category || 'Giro')}
+                  onChange={(e) => {
+                    const cat = e.target.value as DoorCategory;
+                    if (!cat) return;
+                    bimStore.setDoorDefaults(defaults.door.width, defaults.door.height, undefined, cat);
+                    if (selectedDoors.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'door', { category: cat });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="Giro">Porta de Giro (1 Folha)</option>
+                  <option value="Dupla">Porta / Portão Folha Dupla</option>
+                  <option value="Correr">Porta de Correr (2 Folhas)</option>
+                  <option value="Pivotante">Porta Pivotante</option>
+                  <option value="VaoLivre">Vão Livre (Abertura s/ Folha)</option>
+                </select>
+              </div>
+
+              {selectedDoors.length > 0 && (
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Código da Tag (ex: P1, P2)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Opcional (ex: P1)"
+                    value={getCommonString(selectedDoors, (d) => d.tagCode || '')}
+                    onChange={(e) =>
+                      bimStore.updateElements(selectedCategoryIds, 'door', { tagCode: e.target.value })
+                    }
+                    style={{ width: '100%', fontSize: '11px', fontFamily: 'var(--font-mono)' }}
+                  />
+                </div>
+              )}
             </>
           )}
 
@@ -1352,6 +1426,45 @@ export const PropertiesPanel: React.FC = () => {
                   style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
                 />
               </div>
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Tipo de Janela
+                </label>
+                <select
+                  value={selectedWindows.length > 0 ? getCommonString(selectedWindows, (w) => w.category || 'Correr') : (defaults.window.category || 'Correr')}
+                  onChange={(e) => {
+                    const cat = e.target.value as WindowCategory;
+                    if (!cat) return;
+                    bimStore.setWindowDefaults(defaults.window.width, defaults.window.height, defaults.window.sillHeight, undefined, cat);
+                    if (selectedWindows.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'window', { category: cat });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="Correr">Janela de Correr</option>
+                  <option value="Basculante">Basculante / Maxim-ar</option>
+                  <option value="Fixo">Vidro Fixo / Panorâmica</option>
+                </select>
+              </div>
+
+              {selectedWindows.length > 0 && (
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Código da Tag (ex: J1, J2)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Opcional (ex: J1)"
+                    value={getCommonString(selectedWindows, (w) => w.tagCode || '')}
+                    onChange={(e) =>
+                      bimStore.updateElements(selectedCategoryIds, 'window', { tagCode: e.target.value })
+                    }
+                    style={{ width: '100%', fontSize: '11px', fontFamily: 'var(--font-mono)' }}
+                  />
+                </div>
+              )}
             </>
           )}
 
@@ -1400,6 +1513,30 @@ export const PropertiesPanel: React.FC = () => {
                 <span style={{ fontSize: '10px', color: 'var(--text-dim)', marginTop: 2, display: 'block' }}>
                   Ex: -0.05m para desnível de área molhada (banheiro / varanda).
                 </span>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Hachura / Paginação de Piso
+                </label>
+                <select
+                  value={selectedFloors.length > 0 ? getCommonString(selectedFloors, (f) => f.hatchPattern || 'none') : (defaults.floor.hatchPattern || 'none')}
+                  onChange={(e) => {
+                    const pat = e.target.value as HatchPattern;
+                    if (!pat) return;
+                    bimStore.setFloorDefaults(defaults.floor.thickness, undefined, { hatchPattern: pat });
+                    if (selectedFloors.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'floor', { hatchPattern: pat });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="none">Nenhuma (Liso)</option>
+                  <option value="ceramic45">Cerâmica 45° (Áreas Molhadas)</option>
+                  <option value="ceramic90">Cerâmica 90° (Grade Reta)</option>
+                  <option value="grass">Grama / Área Permeável</option>
+                  <option value="concrete">Concreto / Cimentado</option>
+                </select>
               </div>
             </>
           )}
@@ -1982,6 +2119,343 @@ export const PropertiesPanel: React.FC = () => {
               Estilo Normativo: <strong>ABNT NBR 6492</strong><br />
               Cota associativa paramétrica (acompanha paredes automaticamente).
             </div>
+          )}
+
+          {/* Propriedades do Bloco / Família 2D/3D */}
+          {currentCategory === 'block' && (() => {
+            const activeKind =
+              selectedBlocks.length > 0 ? selectedBlocks[0].blockType : defaults.block.blockType;
+            const groups = ['Áreas Molhadas', 'Mobiliário', 'Instalações / Prefeitura'] as const;
+            return (
+              <>
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Biblioteca de Blocos / Famílias
+                  </label>
+                  <select
+                    value={activeKind}
+                    onChange={(e) => {
+                      const kind = e.target.value as BlockKind;
+                      const cat = getBlockCatalogItem(kind);
+                      bimStore.setBlockDefaults({ blockType: kind });
+                      if (selectedBlocks.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'block', {
+                          blockType: kind,
+                          width: cat.width,
+                          depth: cat.depth,
+                          height: cat.height,
+                          label: cat.shortTag,
+                        });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px', padding: '6px 8px' }}
+                  >
+                    {groups.map((grp) => (
+                      <optgroup key={grp} label={grp}>
+                        {BLOCK_CATALOG.filter((b) => b.group === grp).map((b) => (
+                          <option key={b.kind} value={b.kind}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ flex: 1 }}>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Rotação (°)
+                    </label>
+                    <input
+                      type="number"
+                      step="45"
+                      value={selectedBlocks.length > 0 ? getCommonNumber(selectedBlocks, (b) => b.rotation || 0, 0.5) : defaults.block.rotation}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val)) return;
+                        bimStore.setBlockDefaults({ rotation: val });
+                        if (selectedBlocks.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'block', { rotation: val });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Elevação Base (m)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.10"
+                      value={selectedBlocks.length > 0 ? getCommonNumber(selectedBlocks, (b) => b.elevationOffset || 0) : (getBlockCatalogItem(activeKind).defaultElevationOffset ?? 0)}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (isNaN(val)) return;
+                        if (selectedBlocks.length > 0) {
+                          bimStore.updateElements(selectedCategoryIds, 'block', { elevationOffset: val });
+                        }
+                      }}
+                      style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                    />
+                  </div>
+                </div>
+
+                {selectedBlocks.length > 0 && (
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ flex: 1 }}>
+                      <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                        Largura (m)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={getCommonNumber(selectedBlocks, (b) => b.width)}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          if (isNaN(val) || val < 0.1) return;
+                          bimStore.updateElements(selectedCategoryIds, 'block', { width: val });
+                        }}
+                        style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                      />
+                    </div>
+                    <div style={{ flex: 1 }}>
+                      <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                        Profund. (m)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={getCommonNumber(selectedBlocks, (b) => b.depth)}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          if (isNaN(val) || val < 0.1) return;
+                          bimStore.updateElements(selectedCategoryIds, 'block', { depth: val });
+                        }}
+                        style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ fontSize: '10px', color: 'var(--cad-cyan)' }}>
+                  Pressione <strong>[Espaço]</strong> para girar 90° antes de inserir.
+                </div>
+              </>
+            );
+          })()}
+
+          {/* Propriedades da Cota de Nível (Spot Elevation NBR) */}
+          {currentCategory === 'spotElevation' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Valor da Cota de Nível (m)
+                </label>
+                <input
+                  type="number"
+                  step="0.05"
+                  placeholder="<Varia>"
+                  value={selectedSpots.length > 0 ? getCommonNumber(selectedSpots, (s) => s.elevation) : (levels.find((l) => l.id === activeLevelId)?.elevation ?? 0)}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (isNaN(val)) return;
+                    if (selectedSpots.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'spotElevation', { elevation: val, autoCompute: false });
+                    }
+                  }}
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                />
+                <span style={{ fontSize: '10px', color: 'var(--text-dim)', marginTop: 2, display: 'block' }}>
+                  Ao clicar sobre um piso, lê automaticamente a elevação real (ex: -0.05, +2.80).
+                </span>
+              </div>
+              {selectedSpots.length > 0 && (
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Legenda Opcional
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex: Piso Acabado"
+                    value={getCommonString(selectedSpots, (s) => s.label || '')}
+                    onChange={(e) =>
+                      bimStore.updateElements(selectedCategoryIds, 'spotElevation', { label: e.target.value })
+                    }
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Propriedades do Texto / Nota 2D */}
+          {currentCategory === 'textNote' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Conteúdo do Texto
+                </label>
+                <textarea
+                  rows={3}
+                  value={selectedTextNotes.length > 0 ? getCommonString(selectedTextNotes, (t) => t.text) : defaults.textNote.text}
+                  onChange={(e) => {
+                    bimStore.setTextNoteDefaults({ text: e.target.value });
+                    if (selectedTextNotes.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'textNote', { text: e.target.value });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '6px 8px', resize: 'vertical' }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Fonte (px)
+                  </label>
+                  <input
+                    type="number"
+                    min="8"
+                    max="36"
+                    value={selectedTextNotes.length > 0 ? getCommonNumber(selectedTextNotes, (t) => t.fontSize) : defaults.textNote.fontSize}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val) || val < 6) return;
+                      bimStore.setTextNoteDefaults({ fontSize: val });
+                      if (selectedTextNotes.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'textNote', { fontSize: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                    Rotação (°)
+                  </label>
+                  <input
+                    type="number"
+                    step="15"
+                    value={selectedTextNotes.length > 0 ? getCommonNumber(selectedTextNotes, (t) => t.rotation || 0, 0.5) : 0}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (isNaN(val)) return;
+                      if (selectedTextNotes.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'textNote', { rotation: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Propriedades da Linha de Detalhe 2D */}
+          {currentCategory === 'detailLine' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Estilo do Traço
+                </label>
+                <select
+                  value={selectedDetailLines.length > 0 ? getCommonString(selectedDetailLines, (d) => d.lineStyle) : defaults.detailLine.lineStyle}
+                  onChange={(e) => {
+                    const lineStyle = e.target.value as DetailLineStyle;
+                    if (!lineStyle) return;
+                    bimStore.setDetailLineDefaults({ lineStyle });
+                    if (selectedDetailLines.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'detailLine', { lineStyle });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="solid">Contínua (Projeção / Divisa)</option>
+                  <option value="dashed">Tracejada (Projeção Beiral / Acima)</option>
+                  <option value="dashdot">Traço-Ponto (Eixo)</option>
+                </select>
+              </div>
+            </>
+          )}
+
+          {/* Propriedades da Região Preenchida / Hachura 2D */}
+          {currentCategory === 'filledRegion' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Padrão de Hachura
+                </label>
+                <select
+                  value={selectedFilledRegions.length > 0 ? getCommonString(selectedFilledRegions, (f) => f.pattern) : defaults.filledRegion.pattern}
+                  onChange={(e) => {
+                    const pattern = e.target.value as HatchPattern;
+                    if (!pattern) return;
+                    const color = pattern === 'grass' ? '#22c55e' : pattern === 'concrete' ? '#94a3b8' : '#38bdf8';
+                    bimStore.setFilledRegionDefaults({ pattern, color });
+                    if (selectedFilledRegions.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'filledRegion', { pattern, color });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="ceramic45">Cerâmica 45° (Banheiro / Cozinha)</option>
+                  <option value="ceramic90">Cerâmica 90° (Grade Reta)</option>
+                  <option value="diagonal">Diagonal 45° (Corte / Alvenaria)</option>
+                  <option value="grass">Grama / Área Permeável</option>
+                  <option value="concrete">Concreto / Pavimentado</option>
+                  <option value="solid">Preenchimento Sólido</option>
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Espaçamento / Módulo (m)
+                </label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.15"
+                  max="2.00"
+                  value={selectedFilledRegions.length > 0 ? getCommonNumber(selectedFilledRegions, (f) => f.spacing) : defaults.filledRegion.spacing}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (isNaN(val) || val < 0.15) return;
+                    bimStore.setFilledRegionDefaults({ spacing: val });
+                    if (selectedFilledRegions.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'filledRegion', { spacing: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                />
+              </div>
+            </>
+          )}
+
+          {/* Propriedades da Seta de Norte */}
+          {currentCategory === 'northArrow' && (
+            <>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Ângulo do Norte (°)
+                </label>
+                <input
+                  type="number"
+                  step="15"
+                  value={selectedNorthArrows.length > 0 ? getCommonNumber(selectedNorthArrows, (n) => n.rotation, 0.5) : 0}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (isNaN(val)) return;
+                    if (selectedNorthArrows.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'northArrow', { rotation: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+                />
+                <span style={{ fontSize: '10px', color: 'var(--cad-cyan)', marginTop: 3, display: 'block' }}>
+                  0° aponta para cima. Pressione [Espaço] para girar 45° ao inserir.
+                </span>
+              </div>
+            </>
           )}
 
           {/* Dimensões do Corte */}

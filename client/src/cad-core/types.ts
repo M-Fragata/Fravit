@@ -45,11 +45,17 @@ export type ToolType =
   | 'floor'
   | 'roof'
   | 'column'
+  | 'block'
   | 'stair'
   | 'railing'
   | 'room'
   | 'roomSeparator'
   | 'dimension'
+  | 'spotElevation'
+  | 'textNote'
+  | 'detailLine'
+  | 'filledRegion'
+  | 'northArrow'
   | 'section';
 
 export type DrawMode = 'line' | 'rectangle';
@@ -57,6 +63,27 @@ export type RoofStyle = 'flat' | 'shed' | 'gable' | 'hip';
 export type StairLayout = 'straight' | 'l-shaped' | 'u-shaped';
 export type RailingStyle = 'bars' | 'glass' | 'parapet';
 export type ColumnShape = 'rectangular' | 'circular';
+export type ElevationDirection = 'south' | 'north' | 'east' | 'west';
+export type DoorCategory = 'Giro' | 'Dupla' | 'Correr' | 'Pivotante' | 'VaoLivre';
+export type WindowCategory = 'Correr' | 'Basculante' | 'Fixo';
+export type HatchPattern = 'none' | 'ceramic45' | 'ceramic90' | 'diagonal' | 'grass' | 'concrete' | 'solid';
+export type DetailLineStyle = 'solid' | 'dashed' | 'dashdot';
+export type BlockKind =
+  | 'toilet'
+  | 'sink'
+  | 'shower'
+  | 'kitchen_sink'
+  | 'laundry_tub'
+  | 'stove'
+  | 'fridge'
+  | 'bed_double'
+  | 'bed_single'
+  | 'sofa'
+  | 'dining_table'
+  | 'water_tank'
+  | 'septic_tank'
+  | 'anaerobic_filter'
+  | 'soakaway';
 
 export interface WallTypeItem {
   id: string;
@@ -71,7 +98,7 @@ export interface DoorTypeItem {
   name: string;
   width: number;
   height: number;
-  category: 'Giro' | 'Correr' | 'Pivotante';
+  category: DoorCategory;
   frameThickness?: number;
   material?: string;
 }
@@ -82,6 +109,7 @@ export interface WindowTypeItem {
   width: number;
   height: number;
   sillHeight: number;
+  category?: WindowCategory;
   material?: string;
 }
 
@@ -153,6 +181,9 @@ export interface DoorElement {
   height: number; // em metros (ex: 2.10)
   flipFacing: boolean; // inverte lado de abertura
   flipHand: boolean; // inverte mão esquerda/direita
+  category?: DoorCategory; // Giro | Dupla | Correr | Pivotante | VaoLivre
+  tagCode?: string; // ex: P1, P2
+  showTag?: boolean;
   levelId: string;
   typeName?: string;
   material?: string;
@@ -166,6 +197,9 @@ export interface WindowElement {
   width: number; // ex: 1.20
   height: number; // ex: 1.00
   sillHeight: number; // peitoril ex: 1.10
+  category?: WindowCategory; // Correr | Basculante | Fixo
+  tagCode?: string; // ex: J1, J2
+  showTag?: boolean;
   levelId: string;
   typeName?: string;
   material?: string;
@@ -177,6 +211,8 @@ export interface FloorElement {
   polygon: Point2D[];
   thickness: number; // ex: 0.10
   elevationOffset: number; // ex: 0.00 ou -0.05
+  hatchPattern?: HatchPattern; // none | ceramic45 | ceramic90 | grass | concrete
+  hatchSpacing?: number; // espaçamento em m (ex: 0.45m)
   levelId: string;
   typeName?: string;
   material?: string;
@@ -300,6 +336,72 @@ export interface SectionElement {
   levelId: string;
 }
 
+export interface BlockElement {
+  id: string;
+  type: 'block';
+  blockType: BlockKind;
+  position: Point2D;
+  rotation: number; // graus
+  width: number;
+  depth: number;
+  height: number;
+  elevationOffset?: number; // deslocamento vertical relativo ao nível (ex: 2.95m p/ caixa d'água)
+  label?: string;
+  levelId: string;
+}
+
+export interface SpotElevationElement {
+  id: string;
+  type: 'spotElevation';
+  position: Point2D;
+  elevation: number; // cota em metros (ex: 0.00, -0.05, +2.80)
+  autoCompute?: boolean;
+  label?: string;
+  levelId: string;
+}
+
+export interface TextNoteElement {
+  id: string;
+  type: 'textNote';
+  position: Point2D;
+  text: string;
+  fontSize: number; // px base (ex: 12)
+  color?: string;
+  rotation?: number;
+  levelId: string;
+}
+
+export interface DetailLineElement {
+  id: string;
+  type: 'detailLine';
+  start: Point2D;
+  end: Point2D;
+  lineStyle: DetailLineStyle;
+  color?: string;
+  lineWidth?: number;
+  levelId: string;
+}
+
+export interface FilledRegionElement {
+  id: string;
+  type: 'filledRegion';
+  polygon: Point2D[];
+  pattern: HatchPattern;
+  spacing: number; // em metros (ex: 0.45m para cerâmica)
+  color?: string;
+  opacity?: number;
+  levelId: string;
+}
+
+export interface NorthArrowElement {
+  id: string;
+  type: 'northArrow';
+  position: Point2D;
+  rotation: number; // graus (0 = Norte para cima/+Y)
+  scale?: number;
+  levelId: string;
+}
+
 export type BIMElement =
   | WallElement
   | DoorElement
@@ -307,11 +409,17 @@ export type BIMElement =
   | FloorElement
   | RoofElement
   | ColumnElement
+  | BlockElement
   | StairElement
   | RailingElement
   | RoomElement
   | RoomSeparatorElement
   | DimensionElement
+  | SpotElevationElement
+  | TextNoteElement
+  | DetailLineElement
+  | FilledRegionElement
+  | NorthArrowElement
   | SectionElement;
 
 export interface BIMLevel {
@@ -360,8 +468,8 @@ export interface Sheet {
 }
 
 export interface OpenViewTab {
-  id: string; // ex: 'plan:lvl-ground', '3d', 'section:sec-1', 'sheet:sheet-1'
-  type: 'plan' | '3d' | 'section' | 'sheet';
+  id: string; // ex: 'plan:lvl-ground', '3d', 'section:sec-1', 'elevation:south', 'sheet:sheet-1'
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet';
   targetId?: string;
   label: string;
 }
