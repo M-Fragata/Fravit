@@ -1,4 +1,4 @@
-import type { Point2D, SnapResult, SnapConfig, WallElement, SnapType } from '../types';
+import type { Point2D, SnapResult, SnapConfig, WallElement, ColumnElement, SnapType } from '../types';
 
 export function distance(p1: Point2D, p2: Point2D): number {
   const dx = p2.x - p1.x;
@@ -62,13 +62,14 @@ export function applyPolar(
   return { point: current, isPolar: false, angleDeg, snapRad: angleRad };
 }
 
-// Motor de Snaps Inteligentes (Endpoint, Midpoint, Polar, Grid)
+// Motor de Snaps Inteligentes (Endpoint, Midpoint, Pilares, Polar, Grid)
 export function computeSnap(
   rawWorldPoint: Point2D,
   drawingStart: Point2D | null,
   walls: WallElement[],
   config: SnapConfig,
-  pixelsPerMeter: number
+  pixelsPerMeter: number,
+  columns: ColumnElement[] = []
 ): SnapResult {
   let candidatePoint = { ...rawWorldPoint };
   const worldThreshold = config.snapThresholdPx / Math.max(pixelsPerMeter, 1);
@@ -140,6 +141,51 @@ export function computeSnap(
             type: kp.type,
             label: kp.label,
             sourceElementId: wall.id,
+          };
+        }
+      }
+    }
+
+    // 2.1B. Pontos-chave de Pilares (Centro, 4 Faces e 4 Quinas) para conexão exata Pilar ↔ Parede
+    for (const col of columns) {
+      const cx = col.position.x;
+      const cy = col.position.y;
+      const hw = (col.width || 0.15) / 2;
+      const hd = (col.depth || 0.15) / 2;
+      const rad = ((col.rotation || 0) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const toWorld = (lx: number, ly: number): Point2D => ({
+        x: cx + lx * cos - ly * sin,
+        y: cy + lx * sin + ly * cos,
+      });
+
+      const colKeyPoints: { pt: Point2D; type: SnapType; label: string }[] = [
+        { pt: { x: cx, y: cy }, type: 'wall_center', label: 'Centro do Pilar' },
+        { pt: toWorld(hw, 0), type: 'midpoint', label: 'Face do Pilar' },
+        { pt: toWorld(-hw, 0), type: 'midpoint', label: 'Face do Pilar' },
+        { pt: toWorld(0, hd), type: 'midpoint', label: 'Face do Pilar' },
+        { pt: toWorld(0, -hd), type: 'midpoint', label: 'Face do Pilar' },
+      ];
+
+      if (col.shape !== 'circular') {
+        colKeyPoints.push(
+          { pt: toWorld(hw, hd), type: 'endpoint', label: 'Quina do Pilar' },
+          { pt: toWorld(-hw, hd), type: 'endpoint', label: 'Quina do Pilar' },
+          { pt: toWorld(hw, -hd), type: 'endpoint', label: 'Quina do Pilar' },
+          { pt: toWorld(-hw, -hd), type: 'endpoint', label: 'Quina do Pilar' }
+        );
+      }
+
+      for (const kp of colKeyPoints) {
+        const d = distance(rawWorldPoint, kp.pt);
+        if (d < minDistance) {
+          minDistance = d;
+          closestSnap = {
+            point: kp.pt,
+            type: kp.type,
+            label: kp.label,
+            sourceElementId: col.id,
           };
         }
       }
@@ -266,6 +312,9 @@ export function computeSnap(
     walls.forEach((w) => {
       if (distance(w.start, drawingStart) > 0.05) otherPoints.push(w.start);
       if (distance(w.end, drawingStart) > 0.05) otherPoints.push(w.end);
+    });
+    columns.forEach((col) => {
+      if (distance(col.position, drawingStart) > 0.05) otherPoints.push(col.position);
     });
 
     for (const pt of otherPoints) {

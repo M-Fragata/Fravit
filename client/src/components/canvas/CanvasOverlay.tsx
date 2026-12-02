@@ -1839,9 +1839,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       }
 
-      // F. Ferramenta AMBIENTE (Detecção Planar Real: Retângulos, L, U e Separadores no Nível Ativo)
+      // F. Ferramenta AMBIENTE (Detecção Planar Real: Retângulos, L, U, Separadores e Pilares de Canto)
       if (activeTool === 'room') {
-        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators);
+        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators, levelColumns);
         if (detected && detected.polygon.length >= 3) {
           const detectedPoly = detected.polygon;
           ctx.beginPath();
@@ -2663,14 +2663,17 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             }
           });
 
-          // Preview em tempo real das paredes conectadas se esticando e suas medidas dinâmicas
+          // Preview em tempo real das paredes conectadas se esticando (Parede ↔ Parede e Pilar ↔ Parede)
           const isDisjoin = isAltPressedRef.current || currentDrag.disjoin;
           if (!isDisjoin) {
             const conn = getConnectedWallAdjustments(
               levelWalls,
               selectedElementIds,
               { x: dDx, y: dDy },
-              false
+              false,
+              [],
+              [],
+              levelColumns
             );
             for (const [wId, adj] of conn.adjustedWalls.entries()) {
               const origW = levelWalls.find((w) => w.id === wId);
@@ -3773,9 +3776,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
-      // 7. AMBIENTE (Room — Detecção Planar Real para Retângulos, L, U e Separadores no Nível Ativo)
+      // 7. AMBIENTE (Room — Detecção Planar Real para Retângulos, L, U, Separadores e Pilares no Nível Ativo)
       if (activeTool === 'room') {
-        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators);
+        const detected = detectClosedRoomPlanar(rawWorld, levelWalls, levelSeparators, levelColumns);
         if (detected && detected.polygon.length >= 3) {
           const defaultNames = ['Sala de Estar', 'Cozinha', 'Quarto 01', 'Quarto 02', 'Banheiro', 'Varanda'];
           const chosenName = defaultNames[levelRooms.length % defaultNames.length];
@@ -4006,7 +4009,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         };
         guideAxis = snapRes.guideAxis;
       } else if (dragActionRef.current.mode === 'stretch_wall_grip') {
-        const snap = computeSnap(rawWorld, null, levelWalls, snapConfig, zoomRef.current);
+        const snap = computeSnap(rawWorld, null, levelWalls, snapConfig, zoomRef.current, levelColumns);
         if (snap) targetWorld = snap.point;
       }
 
@@ -4049,7 +4052,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       setIsHoveringTempControl(false);
     }
 
-    const snap = computeSnap(rawWorld, drawingStart, levelWalls, snapConfig, zoomRef.current);
+    const snap = computeSnap(rawWorld, drawingStart, levelWalls, snapConfig, zoomRef.current, levelColumns);
     setCurrentSnapped(snap);
 
     if (onCursorMove) {

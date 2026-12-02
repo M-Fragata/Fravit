@@ -1,4 +1,4 @@
-import type { Point2D, WallElement, DoorElement, WindowElement } from '../types';
+import type { Point2D, WallElement, DoorElement, WindowElement, ColumnElement } from '../types';
 import { distance } from '../snaps/snapEngine';
 
 export interface WallSubSegment {
@@ -219,6 +219,120 @@ export interface WallJoint {
 export interface LineSegment2D {
   start: Point2D;
   end: Point2D;
+}
+
+// Checa se um ponto está dentro ou encostado em qualquer pilar (para conexão limpa Parede ↔ Pilar)
+export function findTouchingColumn(
+  point: Point2D,
+  columns: ColumnElement[],
+  margin: number = 0.04
+): ColumnElement | null {
+  for (const col of columns) {
+    const dx = point.x - col.position.x;
+    const dy = point.y - col.position.y;
+    if (col.shape === 'circular') {
+      const r = (col.width || 0.2) / 2 + margin;
+      if (Math.hypot(dx, dy) <= r) return col;
+    } else {
+      const rad = -(((col.rotation || 0) * Math.PI) / 180);
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const lx = dx * cos - dy * sin;
+      const ly = dx * sin + dy * cos;
+      const hw = (col.width || 0.15) / 2 + margin;
+      const hd = (col.depth || 0.15) / 2 + margin;
+      if (Math.abs(lx) <= hw && Math.abs(ly) <= hd) return col;
+    }
+  }
+  return null;
+}
+
+export function isPointInsideOrTouchingColumn(
+  point: Point2D,
+  columns: ColumnElement[],
+  margin: number = 0.04
+): boolean {
+  return findTouchingColumn(point, columns, margin) !== null;
+}
+
+// Recorta um segmento de linha [p0, p1], removendo qualquer trecho que passe por dentro do corpo de pilares
+export function clipSegmentByColumns(
+  p0: Point2D,
+  p1: Point2D,
+  columns: ColumnElement[]
+): LineSegment2D[] {
+  const lineDx = p1.x - p0.x;
+  const lineDy = p1.y - p0.y;
+  const lineLen = Math.hypot(lineDx, lineDy);
+  if (lineLen < 0.01) return [];
+  if (columns.length === 0) return [{ start: p0, end: p1 }];
+
+  let visibleIntervals: { s0: number; s1: number }[] = [{ s0: 0, s1: 1 }];
+
+  for (const col of columns) {
+    const rad = ((col.rotation || 0) * Math.PI) / 180;
+    const ux = Math.cos(rad);
+    const uy = Math.sin(rad);
+    const nx = -uy;
+    const ny = ux;
+
+    const halfW = (col.width || 0.15) / 2 - 0.002;
+    const halfD = (col.shape === 'circular' ? col.width || 0.2 : col.depth || 0.15) / 2 - 0.002;
+    if (halfW <= 0 || halfD <= 0) continue;
+
+    const r0x = p0.x - col.position.x;
+    const r0y = p0.y - col.position.y;
+
+    const A_u = r0x * ux + r0y * uy;
+    const B_u = lineDx * ux + lineDy * uy;
+    const A_v = r0x * nx + r0y * ny;
+    const B_v = lineDx * nx + lineDy * ny;
+
+    let sMinU = -Infinity;
+    let sMaxU = Infinity;
+    if (Math.abs(B_u) < 1e-6) {
+      if (Math.abs(A_u) > halfW) continue;
+    } else if (B_u > 0) {
+      sMinU = (-halfW - A_u) / B_u;
+      sMaxU = (halfW - A_u) / B_u;
+    } else {
+      sMinU = (halfW - A_u) / B_u;
+      sMaxU = (-halfW - A_u) / B_u;
+    }
+
+    let sMinV = -Infinity;
+    let sMaxV = Infinity;
+    if (Math.abs(B_v) < 1e-6) {
+      if (Math.abs(A_v) > halfD) continue;
+    } else if (B_v > 0) {
+      sMinV = (-halfD - A_v) / B_v;
+      sMaxV = (halfD - A_v) / B_v;
+    } else {
+      sMinV = (halfD - A_v) / B_v;
+      sMaxV = (-halfD - A_v) / B_v;
+    }
+
+    const sEnter = Math.max(0, sMinU, sMinV);
+    const sExit = Math.min(1, sMaxU, sMaxV);
+    if (sEnter < sExit - 1e-4) {
+      const nextIntervals: { s0: number; s1: number }[] = [];
+      for (const iv of visibleIntervals) {
+        if (sExit <= iv.s0 || sEnter >= iv.s1) {
+          nextIntervals.push(iv);
+        } else {
+          if (sEnter > iv.s0 + 1e-4) nextIntervals.push({ s0: iv.s0, s1: sEnter });
+          if (sExit < iv.s1 - 1e-4) nextIntervals.push({ s0: sExit, s1: iv.s1 });
+        }
+      }
+      visibleIntervals = nextIntervals;
+      if (visibleIntervals.length === 0) break;
+    }
+  }
+
+  return visibleIntervals.map((iv) => ({
+    start: { x: p0.x + lineDx * iv.s0, y: p0.y + lineDy * iv.s0 },
+    end: { x: p0.x + lineDx * iv.s1, y: p0.y + lineDy * iv.s1 },
+  }));
 }
 
 // Checa se um ponto está dentro ou encostado na espessura de qualquer outra parede

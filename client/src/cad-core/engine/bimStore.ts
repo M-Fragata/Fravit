@@ -798,7 +798,7 @@ export const bimStore = {
     const currentClone = structuredClone(currentState.elements);
     const idSet = new Set(ids);
 
-    // Ajuste automático de paredes conectadas (L-joins e T-joins) caso disjoin seja false
+    // Ajuste automático de paredes conectadas (L-joins, T-joins e conexões Pilar ↔ Parede) caso disjoin seja false
     const { adjustedWalls, updatedDoors: connDoors, updatedWindows: connWins } =
       getConnectedWallAdjustments(
         currentState.elements.walls,
@@ -806,7 +806,8 @@ export const bimStore = {
         delta,
         disjoin,
         currentState.elements.doors,
-        currentState.elements.windows
+        currentState.elements.windows,
+        currentState.elements.columns
       );
 
     const newWalls = currentState.elements.walls.map((w) => {

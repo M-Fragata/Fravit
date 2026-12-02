@@ -1,5 +1,6 @@
-import type { Point2D, WallElement, DoorElement, WindowElement } from '../types';
+import type { Point2D, WallElement, DoorElement, WindowElement, ColumnElement } from '../types';
 import { distance } from '../snaps/snapEngine';
+import { findTouchingColumn } from './wallGeometry';
 
 /**
  * Distância mínima de um ponto a um segmento de reta 2D
@@ -176,23 +177,25 @@ export function calculateStretchedWall(
  */
 export function getConnectedWallAdjustments(
   allWalls: WallElement[],
-  movedWallIds: string[],
+  movedIds: string[],
   delta: Point2D,
   disjoin: boolean = false,
   doors: DoorElement[] = [],
-  windows: WindowElement[] = []
+  windows: WindowElement[] = [],
+  allColumns: ColumnElement[] = []
 ): {
   adjustedWalls: Map<string, { start?: Point2D; end?: Point2D }>;
   updatedDoors: DoorElement[];
   updatedWindows: WindowElement[];
 } {
   const adjustedWalls = new Map<string, { start?: Point2D; end?: Point2D }>();
-  if (disjoin || (delta.x === 0 && delta.y === 0) || movedWallIds.length === 0) {
+  if (disjoin || (delta.x === 0 && delta.y === 0) || movedIds.length === 0) {
     return { adjustedWalls, updatedDoors: [], updatedWindows: [] };
   }
 
-  const movedIdSet = new Set(movedWallIds);
+  const movedIdSet = new Set(movedIds);
   const movedWalls = allWalls.filter((w) => movedIdSet.has(w.id));
+  const movedColumns = allColumns.filter((c) => movedIdSet.has(c.id));
   const staticWalls = allWalls.filter((w) => !movedIdSet.has(w.id));
 
   const CORNER_THRESHOLD = 0.12; // 12cm para cantos em L
@@ -202,6 +205,7 @@ export function getConnectedWallAdjustments(
     let newEnd: Point2D | undefined;
 
     for (const movedW of movedWalls) {
+      if (staticW.levelId !== movedW.levelId) continue;
       const movedStartNext: Point2D = { x: movedW.start.x + delta.x, y: movedW.start.y + delta.y };
       const movedEndNext: Point2D = { x: movedW.end.x + delta.x, y: movedW.end.y + delta.y };
 
@@ -272,6 +276,17 @@ export function getConnectedWallAdjustments(
             }
           }
         }
+      }
+    }
+
+    // 3. CHECA CONEXÃO COM PILARES ARRASTADOS (Paredes conectadas ao centro ou face do pilar acompanham!)
+    for (const movedCol of movedColumns) {
+      if (staticW.levelId !== movedCol.levelId) continue;
+      if (!newStart && findTouchingColumn(staticW.start, [movedCol], 0.06)) {
+        newStart = { x: staticW.start.x + delta.x, y: staticW.start.y + delta.y };
+      }
+      if (!newEnd && findTouchingColumn(staticW.end, [movedCol], 0.06)) {
+        newEnd = { x: staticW.end.x + delta.x, y: staticW.end.y + delta.y };
       }
     }
 

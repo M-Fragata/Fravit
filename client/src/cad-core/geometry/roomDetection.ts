@@ -1,4 +1,5 @@
-import type { Point2D, RoomSeparatorElement, WallElement } from '../types';
+import type { ColumnElement, Point2D, RoomSeparatorElement, WallElement } from '../types';
+import { findTouchingColumn } from './wallGeometry';
 
 export interface DetectedRoomResult {
   polygon: Point2D[];
@@ -151,12 +152,25 @@ function intersectSegmentsParam(
 export function detectClosedRoomPlanar(
   clickPoint: Point2D,
   walls: WallElement[],
-  separators: RoomSeparatorElement[] = []
+  separators: RoomSeparatorElement[] = [],
+  columns: ColumnElement[] = []
 ): DetectedRoomResult | null {
   const segments: RawSegment[] = [];
   for (const w of walls) {
     if (Math.hypot(w.end.x - w.start.x, w.end.y - w.start.y) > 0.05) {
       segments.push({ a: { ...w.start }, b: { ...w.end } });
+      // Se uma extremidade da parede encosta em um pilar (ex: face de pilar de canto),
+      // prolonga um trecho virtual até o centro do pilar para fechar o contorno do ambiente!
+      if (columns.length > 0) {
+        const startCol = findTouchingColumn(w.start, columns, 0.06);
+        if (startCol && Math.hypot(w.start.x - startCol.position.x, w.start.y - startCol.position.y) > 0.01) {
+          segments.push({ a: { ...w.start }, b: { ...startCol.position } });
+        }
+        const endCol = findTouchingColumn(w.end, columns, 0.06);
+        if (endCol && Math.hypot(w.end.x - endCol.position.x, w.end.y - endCol.position.y) > 0.01) {
+          segments.push({ a: { ...w.end }, b: { ...endCol.position } });
+        }
+      }
     }
   }
   for (const sep of separators) {

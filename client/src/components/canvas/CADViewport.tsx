@@ -7,7 +7,10 @@ import {
   getSolidWallSegments,
   analyzeWallEndpoint,
   clipSegmentByWalls,
+  clipSegmentByColumns,
+  findTouchingColumn,
   isPointInsideAnyOtherWall,
+  isPointInsideOrTouchingColumn,
 } from '../../cad-core/geometry/wallGeometry';
 import { distance } from '../../cad-core/snaps/snapEngine';
 import {
@@ -801,8 +804,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const zCenter = is3D ? baseZ + colHeight / 2 : 0.025;
 
       if (col.shape === 'circular') {
-        const radius = Math.max(0.05, (col.width || 0.2) / 2);
-        const geom = new THREE.CylinderGeometry(radius, radius, h, 20);
+        const radius = Math.max(0.05, (col.width || 0.2) / 2) + (is3D ? 0.002 : 0);
+        const geom = new THREE.CylinderGeometry(radius, radius, h + (is3D ? 0.002 : 0), 20);
         const mesh = new THREE.Mesh(geom, is3D ? column3DMaterial : column2DMaterial);
         mesh.position.set(col.position.x, col.position.y, zCenter);
         mesh.rotation.x = Math.PI / 2;
@@ -811,7 +814,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom, 24), is3D ? edgeMaterial3D : edgeMaterial2D));
         group.add(mesh);
       } else {
-        const geom = new THREE.BoxGeometry(col.width || 0.15, col.depth || 0.15, h);
+        const pad = is3D ? 0.004 : 0;
+        const geom = new THREE.BoxGeometry((col.width || 0.15) + pad, (col.depth || 0.15) + pad, h + (is3D ? 0.002 : 0));
         addMeshWithEdges(
           geom,
           is3D ? column3DMaterial : column2DMaterial,
@@ -934,12 +938,15 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const wallThickness = wall.thickness;
       const baseElev = is3D ? vBounds.baseZ : 0;
       const sameLevelWalls = visibleWalls.filter((w) => w.levelId === wall.levelId);
+      const sameLevelColumns = visibleColumns.filter((c) => c.levelId === wall.levelId);
       const openings = getWallOpenings(wall, elements.doors, elements.windows);
       const solidSegments = getSolidWallSegments(wall, openings);
 
       // 1. Segmentos Sólidos de Alvenaria com Encontros 100% Abertos (Padrão NBR 6492 / Revit)
-      const normX = -dy / wallLen;
-      const normY = dx / wallLen;
+      const ux = dx / wallLen;
+      const uy = dy / wallLen;
+      const normX = -uy;
+      const normY = ux;
       const halfW = wallThickness / 2;
 
       solidSegments.forEach((seg, sIdx) => {
@@ -959,12 +966,34 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
         // Parede dominante estende (+T/2) para cobrir 100% da quina externa nos cantos
         if (startAnalysis.connected) {
-          segStart.x -= (dx / wallLen) * startAnalysis.extendAmount;
-          segStart.y -= (dy / wallLen) * startAnalysis.extendAmount;
+          segStart.x -= ux * startAnalysis.extendAmount;
+          segStart.y -= uy * startAnalysis.extendAmount;
         }
         if (endAnalysis.connected) {
-          segEnd.x += (dx / wallLen) * endAnalysis.extendAmount;
-          segEnd.y += (dy / wallLen) * endAnalysis.extendAmount;
+          segEnd.x += ux * endAnalysis.extendAmount;
+          segEnd.y += uy * endAnalysis.extendAmount;
+        }
+
+        // Conexão limpa Parede ↔ Pilar: fecha eventual micro-folga na face do pilar para junção estanque
+        const startTouchCol = isWallStart ? findTouchingColumn(wall.start, sameLevelColumns, 0.05) : null;
+        if (startTouchCol && !startAnalysis.connected) {
+          const projTowardCol =
+            (startTouchCol.position.x - segStart.x) * -ux + (startTouchCol.position.y - segStart.y) * -uy;
+          if (projTowardCol > 0.002) {
+            const ext = Math.min(projTowardCol, 0.06);
+            segStart.x -= ux * ext;
+            segStart.y -= uy * ext;
+          }
+        }
+        const endTouchCol = isWallEnd ? findTouchingColumn(wall.end, sameLevelColumns, 0.05) : null;
+        if (endTouchCol && !endAnalysis.connected) {
+          const projTowardCol =
+            (endTouchCol.position.x - segEnd.x) * ux + (endTouchCol.position.y - segEnd.y) * uy;
+          if (projTowardCol > 0.002) {
+            const ext = Math.min(projTowardCol, 0.06);
+            segEnd.x += ux * ext;
+            segEnd.y += uy * ext;
+          }
         }
 
         const segLen = distance(segStart, segEnd);
@@ -982,7 +1011,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.receiveShadow = is3D;
         group.add(mesh);
 
-        // Arestas Técnicas Abertas (em coordenadas mundiais com recorte das paredes conectadas do mesmo nível)
+        // Arestas Técnicas Abertas (recorta tanto por outras paredes quanto por pilares do mesmo nível)
         const topZ = baseElev + (is3D ? wallHeight : 0.022);
         const botZ = baseElev + (is3D ? 0.001 : -0.022);
         const edgePoints: THREE.Vector3[] = [];
@@ -990,7 +1019,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         // Linha longitudinal 1: Lado +halfW (Mundial)
         const p0_plus = { x: segStart.x + normX * halfW, y: segStart.y + normY * halfW };
         const p1_plus = { x: segEnd.x + normX * halfW, y: segEnd.y + normY * halfW };
-        const visiblePlus = clipSegmentByWalls(p0_plus, p1_plus, wall.id, sameLevelWalls);
+        const visiblePlus = clipSegmentByWalls(p0_plus, p1_plus, wall.id, sameLevelWalls).flatMap((sub) =>
+          clipSegmentByColumns(sub.start, sub.end, sameLevelColumns)
+        );
         visiblePlus.forEach((sub) => {
           edgePoints.push(new THREE.Vector3(sub.start.x, sub.start.y, topZ), new THREE.Vector3(sub.end.x, sub.end.y, topZ));
           if (is3D) {
@@ -1001,7 +1032,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         // Linha longitudinal 2: Lado -halfW (Mundial)
         const p0_minus = { x: segStart.x - normX * halfW, y: segStart.y - normY * halfW };
         const p1_minus = { x: segEnd.x - normX * halfW, y: segEnd.y - normY * halfW };
-        const visibleMinus = clipSegmentByWalls(p0_minus, p1_minus, wall.id, sameLevelWalls);
+        const visibleMinus = clipSegmentByWalls(p0_minus, p1_minus, wall.id, sameLevelWalls).flatMap((sub) =>
+          clipSegmentByColumns(sub.start, sub.end, sameLevelColumns)
+        );
         visibleMinus.forEach((sub) => {
           edgePoints.push(new THREE.Vector3(sub.start.x, sub.start.y, topZ), new THREE.Vector3(sub.end.x, sub.end.y, topZ));
           if (is3D) {
@@ -1009,8 +1042,12 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           }
         });
 
-        // Tampa da ponta inicial: SÓ desenha se for ponta livre no ar (sem parede conectada ou encostada)
-        if (isWallStart && !isPointInsideAnyOtherWall(wall.start, wall.id, sameLevelWalls)) {
+        // Tampa da ponta inicial: SÓ desenha se for ponta livre no ar (sem parede nem pilar conectado)
+        if (
+          isWallStart &&
+          !isPointInsideAnyOtherWall(wall.start, wall.id, sameLevelWalls) &&
+          !isPointInsideOrTouchingColumn(wall.start, sameLevelColumns, 0.05)
+        ) {
           const c0 = { x: segStart.x - normX * halfW, y: segStart.y - normY * halfW };
           const c1 = { x: segStart.x + normX * halfW, y: segStart.y + normY * halfW };
           edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
@@ -1021,8 +1058,12 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           }
         }
 
-        // Tampa da ponta final: SÓ desenha se for ponta livre no ar (sem parede conectada ou encostada)
-        if (isWallEnd && !isPointInsideAnyOtherWall(wall.end, wall.id, sameLevelWalls)) {
+        // Tampa da ponta final: SÓ desenha se for ponta livre no ar (sem parede nem pilar conectado)
+        if (
+          isWallEnd &&
+          !isPointInsideAnyOtherWall(wall.end, wall.id, sameLevelWalls) &&
+          !isPointInsideOrTouchingColumn(wall.end, sameLevelColumns, 0.05)
+        ) {
           const c0 = { x: segEnd.x - normX * halfW, y: segEnd.y - normY * halfW };
           const c1 = { x: segEnd.x + normX * halfW, y: segEnd.y + normY * halfW };
           edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
