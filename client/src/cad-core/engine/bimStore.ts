@@ -20,6 +20,7 @@ import type {
   WindowCategory,
   HatchPattern,
   DetailLineStyle,
+  SurfaceKind,
   BlockKind,
   WallElement,
   DoorElement,
@@ -38,10 +39,16 @@ import type {
   DetailLineElement,
   FilledRegionElement,
   NorthArrowElement,
+  SiteBoundaryElement,
+  ProjectInfo,
   SectionElement,
   SnapConfig,
   Sheet,
   SheetViewport,
+  ViewportScale,
+  ViewportType,
+  VisualStyle,
+  ViewSettings,
   OpenViewTab,
   Point2D,
 } from '../types';
@@ -50,17 +57,27 @@ import {
   getConnectedWallAdjustments,
 } from '../geometry/wallConnections';
 import { syncDimensionsWithWalls } from '../geometry/associativeDimensions';
+import { DEFAULT_PROJECT_INFO } from '../geometry/urbanMetrics';
+import { getViewKey, resolveViewSettings } from '../geometry/viewDisplay';
+import {
+  computePlanBounds,
+  computeOrthoViewProjection,
+  computeSitePlanData,
+  computeViewportSizeMm,
+} from '../geometry/sheetProjection';
 
 export interface BIMState {
   levels: BIMLevel[];
   activeLevelId: string;
   activeTool: ToolType;
   drawMode: DrawMode;
-  activeView: 'plan' | '3d' | 'section' | 'elevation' | 'sheet';
+  activeView: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet';
   activeSectionId: string | null;
   activeElevationDir: ElevationDirection;
   activeSheetId: string;
   sheets: Sheet[];
+  projectInfo: ProjectInfo;
+  viewSettings: Record<string, ViewSettings>;
   openViewTabs: OpenViewTab[];
   activeTabId: string;
   underlayLevelId: string; // 'auto' (nível abaixo) | 'none' | '<levelId>'
@@ -83,7 +100,7 @@ export interface BIMState {
     wall: { thickness: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
     door: { width: number; height: number; category?: DoorCategory; typeId?: string };
     window: { width: number; height: number; sillHeight: number; category?: WindowCategory; typeId?: string };
-    floor: { thickness: number; hatchPattern?: HatchPattern; hatchSpacing?: number; typeId?: string };
+    floor: { thickness: number; hatchPattern?: HatchPattern; hatchSpacing?: number; surfaceKind?: SurfaceKind; typeId?: string };
     roof: { pitch: number; overhang: number; roofStyle?: RoofStyle; slopeDirectionDeg?: number; baseOffset?: number; typeId?: string };
     column: { shape: ColumnShape; width: number; depth: number; height: number; baseOffset?: number; topLevelId?: string | null; topOffset?: number; typeId?: string };
     block: { blockType: BlockKind; rotation: number };
@@ -91,7 +108,8 @@ export interface BIMState {
     railing: { height: number; style: RailingStyle; postSpacing: number; thickness: number; baseOffset?: number; typeId?: string };
     textNote: { text: string; fontSize: number; color: string };
     detailLine: { lineStyle: DetailLineStyle; color: string; lineWidth: number };
-    filledRegion: { pattern: HatchPattern; spacing: number; color: string };
+    filledRegion: { pattern: HatchPattern; spacing: number; color: string; surfaceKind?: SurfaceKind };
+    siteBoundary: { streetName: string; streetSide: 'top' | 'bottom' | 'left' | 'right'; leftNeighbor: string; rightNeighbor: string };
   };
 
   elements: {
@@ -112,6 +130,7 @@ export interface BIMState {
     detailLines: DetailLineElement[];
     filledRegions: FilledRegionElement[];
     northArrows: NorthArrowElement[];
+    siteBoundaries: SiteBoundaryElement[];
     sections: SectionElement[];
   };
 
@@ -207,31 +226,30 @@ const initialBimState: BIMState = {
       size: 'A1',
       orientation: 'landscape',
       stamp: {
-        projectTitle: 'PROJETO ARQUITETÔNICO RESIDENCIAL',
-        clientName: 'CLIENTE',
-        authorName: 'FRAVIT CAD/BIM',
-        sheetNumber: '01/01',
-        sheetTitle: 'PLANTAS, CORTES E QUADROS',
-        date: '26/10/2026',
+        municipalityHeader: 'PREFEITURA',
+        projectTitle: 'PROJETO ARQUITETÔNICO RESIDENCIAL UNIFAMILIAR',
+        clientName: 'NOME DO PROPRIETÁRIO',
+        clientCpf: '',
+        authorName: 'NOME DO RESPONSÁVEL TÉCNICO',
+        authorTitle: 'ENGENHEIRO CIVIL / ARQUITETO',
+        authorRegistry: '',
+        address: '',
+        legalDeclaration:
+          'Declaro sob as penas da lei que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.',
+        sheetNumber: 'ÚNICA',
+        sheetTitle: 'Planta Baixa, Cortes, Fachada, Cobertura e Situação',
+        date: 'MAIO / 2026',
         scale: 'INDICADA',
       },
-      viewports: [
-        {
-          id: 'vp-plan-1',
-          type: 'plan',
-          targetId: 'lvl-ground',
-          name: '01 - PLANTA BAIXA TÉRREO',
-          scale: '1:50',
-          x: 45,
-          y: 45,
-          width: 380,
-          height: 260,
-        },
-      ],
-      showSchedules: true,
+      viewports: [],
+      showSchedules: false,
+      showAreaSchedule: true,
+      showSanitationSchedule: false,
       schedulePosition: { x: 460, y: 45 },
     },
   ],
+  projectInfo: structuredClone(DEFAULT_PROJECT_INFO),
+  viewSettings: {},
   openViewTabs: [
     {
       id: 'plan:lvl-ground',
@@ -264,7 +282,7 @@ const initialBimState: BIMState = {
     wall: { thickness: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'wt-15-comum' },
     door: { width: 0.8, height: 2.1, category: 'Giro', typeId: 'dt-p80' },
     window: { width: 1.2, height: 1.0, sillHeight: 1.1, category: 'Correr', typeId: 'wt-j120' },
-    floor: { thickness: 0.15, hatchPattern: 'none', hatchSpacing: 0.45, typeId: 'ft-laje-15' },
+    floor: { thickness: 0.15, hatchPattern: 'none', hatchSpacing: 0.45, surfaceKind: 'indoor', typeId: 'ft-laje-15' },
     roof: { pitch: 30, overhang: 0.6, roofStyle: 'hip', slopeDirectionDeg: 0, typeId: 'rt-cer-30' },
     column: { shape: 'rectangular', width: 0.15, depth: 0.15, height: 2.8, baseOffset: 0, topLevelId: null, topOffset: 0, typeId: 'col-15x15' },
     block: { blockType: 'toilet', rotation: 0 },
@@ -272,7 +290,8 @@ const initialBimState: BIMState = {
     railing: { height: 1.05, style: 'parapet', postSpacing: 1.2, thickness: 0.12, baseOffset: 0, typeId: 'rl-parapet' },
     textNote: { text: 'NOTA TÉCNICA', fontSize: 12, color: '#f8fafc' },
     detailLine: { lineStyle: 'dashed', color: '#94a3b8', lineWidth: 1.5 },
-    filledRegion: { pattern: 'ceramic45', spacing: 0.45, color: '#38bdf8' },
+    filledRegion: { pattern: 'ceramic45', spacing: 0.45, color: '#38bdf8', surfaceKind: 'indoor' },
+    siteBoundary: { streetName: 'RUA PRINCIPAL', streetSide: 'top', leftNeighbor: 'LOTE VIZINHO ESQ.', rightNeighbor: 'LOTE VIZINHO DIR.' },
   },
   elements: {
     walls: [
@@ -298,6 +317,7 @@ const initialBimState: BIMState = {
     detailLines: [],
     filledRegions: [],
     northArrows: [],
+    siteBoundaries: [],
     sections: [],
   },
   history: {
@@ -325,7 +345,7 @@ const ELEVATION_LABELS: Record<ElevationDirection, string> = {
 
 function buildViewTab(
   state: BIMState,
-  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet',
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet',
   targetId?: string
 ): {
   tab: OpenViewTab;
@@ -342,6 +362,16 @@ function buildViewTab(
   if (type === '3d') {
     return {
       tab: { id: '3d', type: '3d', label: '{3D} Vista 3D' },
+      nextLevelId,
+      nextSectionId,
+      nextElevationDir,
+      nextSheetId,
+    };
+  }
+
+  if (type === 'sitePlan') {
+    return {
+      tab: { id: 'sitePlan', type: 'sitePlan', label: 'Situação e Cobertura' },
       nextLevelId,
       nextSectionId,
       nextElevationDir,
@@ -429,7 +459,7 @@ function buildViewTab(
 
 function withOpenedViewTab(
   state: BIMState,
-  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet',
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet',
   targetId?: string
 ): BIMState {
   const { tab, nextLevelId, nextSectionId, nextElevationDir, nextSheetId } = buildViewTab(state, type, targetId);
@@ -478,7 +508,7 @@ export const bimStore = {
     emitChange();
   },
 
-  openViewTab: (type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet', targetId?: string) => {
+  openViewTab: (type: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet', targetId?: string) => {
     currentState = withOpenedViewTab(currentState, type, targetId);
     emitChange();
   },
@@ -501,8 +531,136 @@ export const bimStore = {
     emitChange();
   },
 
-  setActiveView: (view: 'plan' | '3d' | 'section' | 'elevation' | 'sheet') => {
+  setActiveView: (view: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet') => {
     currentState = withOpenedViewTab(currentState, view);
+    emitChange();
+  },
+
+  /**
+   * Altera a escala de uma vista (Planta, Corte, Fachada ou Situação) e sincroniza bidirecionalmente
+   * todas as viewports dessa vista já inseridas nas Pranchas (atualizando escala + tamanho proporcional).
+   */
+  setViewScale: (type: ViewportType, targetId: string | undefined, scale: ViewportScale) => {
+    const key = getViewKey(type, targetId);
+    const prev = resolveViewSettings(currentState.viewSettings, type, targetId);
+    const nextViewSettings: Record<string, ViewSettings> = {
+      ...currentState.viewSettings,
+      [key]: { ...prev, scale },
+    };
+
+    // Sincronizar automaticamente todas as viewports nas Pranchas ligadas a esta vista
+    const nextSheets = currentState.sheets.map((sheet) => {
+      let changed = false;
+      const nextViewports = (sheet.viewports || []).map((vp) => {
+        const vpTarget = vp.type === 'plan' ? vp.targetId || currentState.levels[0]?.id : vp.targetId;
+        const resolvedTarget = type === 'plan' ? targetId || currentState.levels[0]?.id : targetId;
+        if (vp.type === type && getViewKey(vp.type, vpTarget) === getViewKey(type, resolvedTarget)) {
+          changed = true;
+          let widthM = 12;
+          let heightM = 8;
+          if (vp.type === 'plan') {
+            const b = computePlanBounds(currentState.elements, vpTarget);
+            widthM = b.widthM;
+            heightM = b.heightM;
+          } else if (vp.type === 'section' || vp.type === 'elevation') {
+            const p = computeOrthoViewProjection(vp.type, vpTarget, currentState.elements, currentState.levels);
+            widthM = p.bounds.widthM;
+            heightM = p.bounds.heightM;
+          } else if (vp.type === 'sitePlan') {
+            const sp = computeSitePlanData(currentState.elements, currentState.levels);
+            widthM = sp.bounds.widthM;
+            heightM = sp.bounds.heightM;
+          }
+          const { width: nextW, height: nextH } = computeViewportSizeMm(widthM, heightM, scale, 16);
+          const cx = vp.x + vp.width / 2;
+          const cy = vp.y + vp.height / 2;
+          return {
+            ...vp,
+            scale,
+            width: nextW,
+            height: nextH,
+            x: Math.max(2, Math.round(cx - nextW / 2)),
+            y: Math.max(2, Math.round(cy - nextH / 2)),
+          };
+        }
+        return vp;
+      });
+      return changed ? { ...sheet, viewports: nextViewports } : sheet;
+    });
+
+    currentState = {
+      ...currentState,
+      viewSettings: nextViewSettings,
+      sheets: nextSheets,
+    };
+    emitChange();
+  },
+
+  /**
+   * Altera o Estilo Visual (Revit: Estrutura de Arame, Linha Oculta, Sombreado, Cores Consistentes, Realista)
+   * de uma vista específica — refletindo imediatamente na vista, na Prancha e no PDF 1:1.
+   */
+  setViewVisualStyle: (type: ViewportType, targetId: string | undefined, visualStyle: VisualStyle) => {
+    const key = getViewKey(type, targetId);
+    const prev = resolveViewSettings(currentState.viewSettings, type, targetId);
+    currentState = {
+      ...currentState,
+      viewSettings: {
+        ...currentState.viewSettings,
+        [key]: { ...prev, visualStyle },
+      },
+    };
+    emitChange();
+  },
+
+  updateProjectInfo: (patch: Partial<ProjectInfo>, syncToSheets = true) => {
+    const nextInfo: ProjectInfo = {
+      ...currentState.projectInfo,
+      ...patch,
+      sanitation: patch.sanitation
+        ? {
+            septic: { ...currentState.projectInfo.sanitation.septic, ...patch.sanitation.septic },
+            filter: { ...currentState.projectInfo.sanitation.filter, ...patch.sanitation.filter },
+            soakaway: { ...currentState.projectInfo.sanitation.soakaway, ...patch.sanitation.soakaway },
+          }
+        : currentState.projectInfo.sanitation,
+    };
+
+    const nextSheets = syncToSheets
+      ? currentState.sheets.map((s) => ({
+          ...s,
+          stamp: {
+            ...s.stamp,
+            municipalityHeader: nextInfo.municipalityHeader,
+            projectTitle: nextInfo.projectDescription,
+            clientName: nextInfo.clientName,
+            clientCpf: nextInfo.clientCpf,
+            authorName: nextInfo.authorName,
+            authorTitle: nextInfo.authorTitle,
+            authorRegistry: nextInfo.authorRegistry,
+            address: nextInfo.address,
+            legalDeclaration: nextInfo.legalDeclaration,
+            date: nextInfo.defaultDate || s.stamp.date,
+          },
+        }))
+      : currentState.sheets;
+
+    currentState = {
+      ...currentState,
+      projectInfo: nextInfo,
+      sheets: nextSheets,
+    };
+    emitChange();
+  },
+
+  setSiteBoundaryDefaults: (patch: Partial<BIMState['defaults']['siteBoundary']>) => {
+    currentState = {
+      ...currentState,
+      defaults: {
+        ...currentState.defaults,
+        siteBoundary: { ...currentState.defaults.siteBoundary, ...patch },
+      },
+    };
     emitChange();
   },
 
@@ -922,6 +1080,7 @@ export const bimStore = {
       detailLines: elementType === 'detailLine' ? mapList(currentState.elements.detailLines) : currentState.elements.detailLines,
       filledRegions: elementType === 'filledRegion' ? mapList(currentState.elements.filledRegions) : currentState.elements.filledRegions,
       northArrows: elementType === 'northArrow' ? mapList(currentState.elements.northArrows) : currentState.elements.northArrows,
+      siteBoundaries: elementType === 'siteBoundary' ? mapList(currentState.elements.siteBoundaries) : currentState.elements.siteBoundaries,
       sections: elementType === 'section' ? mapList(currentState.elements.sections) : currentState.elements.sections,
     };
 
@@ -1067,6 +1226,12 @@ export const bimStore = {
         : na
     );
 
+    const newSiteBoundaries = currentState.elements.siteBoundaries.map((sb) =>
+      idSet.has(sb.id)
+        ? { ...sb, polygon: sb.polygon.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y })) }
+        : sb
+    );
+
     const newStairs = currentState.elements.stairs.map((st) => {
       if (idSet.has(st.id)) {
         return {
@@ -1143,6 +1308,7 @@ export const bimStore = {
         detailLines: newDetailLines,
         filledRegions: newFilledRegions,
         northArrows: newNorthArrows,
+        siteBoundaries: newSiteBoundaries,
         sections: newSections,
       },
       history: {
@@ -1294,6 +1460,7 @@ export const bimStore = {
         detailLines: filterList(currentState.elements.detailLines),
         filledRegions: filterList(currentState.elements.filledRegions),
         northArrows: filterList(currentState.elements.northArrows),
+        siteBoundaries: filterList(currentState.elements.siteBoundaries),
         sections: nextSections,
       },
       history: {
@@ -1619,6 +1786,17 @@ export const bimStore = {
     emitChange();
   },
 
+  // Adição de Terreno / Divisa do Lote
+  addSiteBoundary: (sb: SiteBoundaryElement) => {
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: { ...currentState.elements, siteBoundaries: [...currentState.elements.siteBoundaries, sb] },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
   // Adição de Linha de Corte (Section)
   addSection: (sec: SectionElement) => {
     const currentClone = structuredClone(currentState.elements);
@@ -1729,6 +1907,7 @@ export const bimStore = {
         detailLines: reassign(currentState.elements.detailLines),
         filledRegions: reassign(currentState.elements.filledRegions),
         northArrows: reassign(currentState.elements.northArrows),
+        siteBoundaries: reassign(currentState.elements.siteBoundaries),
         sections: reassign(currentState.elements.sections),
       },
     };
@@ -1781,12 +1960,112 @@ export const bimStore = {
     emitChange();
   },
 
-  // Carregar dados de um projeto aberto
-  loadProjectData: (bimData: any) => {
+  // Carregar dados de um projeto aberto (com normalização completa de pranchas antigas/incompletas)
+  loadProjectData: (bimData: any, fallbackProjectTitle?: string) => {
     if (!bimData) return;
     const nextLevels: BIMLevel[] = bimData.levels || currentState.levels;
     const nextActiveLevelId: string = bimData.activeLevelId || nextLevels[0]?.id || currentState.activeLevelId;
     const activeLvl = nextLevels.find((l) => l.id === nextActiveLevelId) || nextLevels[0];
+    const resolvedProjectTitle = (
+      fallbackProjectTitle ||
+      bimData.meta?.projectName ||
+      'PROJETO ARQUITETÔNICO'
+    ).toUpperCase();
+
+    const rawSheets: any[] =
+      Array.isArray(bimData.sheets) && bimData.sheets.length > 0 ? bimData.sheets : [];
+    const normalizedSheets: Sheet[] =
+      rawSheets.length > 0
+        ? rawSheets.map((s: any, idx: number) => {
+            const numLabel = s?.number || `A10${idx + 1}`;
+            const defaultName = s?.title ? `${numLabel} - ${s.title}` : `${numLabel} - Folha ${idx + 1}`;
+            const rawStamp = s?.stamp || {};
+            const validSizes = ['A1', 'A2', 'A3', 'A4'];
+            return {
+              id: s?.id || `sheet-${idx + 1}`,
+              name: typeof s?.name === 'string' && s.name.trim() ? s.name : defaultName,
+              size: validSizes.includes(s?.size) ? s.size : 'A1',
+              orientation: s?.orientation === 'portrait' ? 'portrait' : 'landscape',
+              stamp: {
+                municipalityHeader: rawStamp.municipalityHeader ?? 'PREFEITURA',
+                projectTitle: rawStamp.projectTitle || resolvedProjectTitle,
+                clientName: rawStamp.clientName || 'NOME DO PROPRIETÁRIO',
+                clientCpf: rawStamp.clientCpf ?? '',
+                authorName: rawStamp.authorName || bimData.meta?.author || 'NOME DO RESPONSÁVEL TÉCNICO',
+                authorTitle: rawStamp.authorTitle ?? 'ENGENHEIRO CIVIL / ARQUITETO',
+                authorRegistry: rawStamp.authorRegistry ?? '',
+                address: rawStamp.address ?? '',
+                legalDeclaration:
+                  rawStamp.legalDeclaration ??
+                  'Declaro sob as penas da lei que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.',
+                sheetNumber: rawStamp.sheetNumber || (rawSheets.length === 1 ? 'ÚNICA' : `0${idx + 1}/0${rawSheets.length}`),
+                sheetTitle: rawStamp.sheetTitle || s?.title || 'Planta Baixa, Cortes, Fachada, Cobertura e Situação',
+                date:
+                  rawStamp.date ||
+                  new Date().toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' }).toUpperCase(),
+                scale: rawStamp.scale || 'INDICADA',
+              },
+              viewports: Array.isArray(s?.viewports) ? s.viewports : [],
+              showSchedules: typeof s?.showSchedules === 'boolean' ? s.showSchedules : false,
+              showAreaSchedule: typeof s?.showAreaSchedule === 'boolean' ? s.showAreaSchedule : true,
+              showSanitationSchedule: typeof s?.showSanitationSchedule === 'boolean' ? s.showSanitationSchedule : false,
+              schedulePosition: s?.schedulePosition || { x: 460, y: 45 },
+            };
+          })
+        : [
+            {
+              id: 'sheet-1',
+              name: 'A101 - Folha Principal',
+              size: 'A1',
+              orientation: 'landscape',
+              stamp: {
+                municipalityHeader: 'PREFEITURA',
+                projectTitle: resolvedProjectTitle,
+                clientName: 'NOME DO PROPRIETÁRIO',
+                clientCpf: '',
+                authorName: bimData.meta?.author || 'NOME DO RESPONSÁVEL TÉCNICO',
+                authorTitle: 'ENGENHEIRO CIVIL / ARQUITETO',
+                authorRegistry: '',
+                address: '',
+                legalDeclaration:
+                  'Declaro sob as penas da lei que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.',
+                sheetNumber: 'ÚNICA',
+                sheetTitle: 'Planta Baixa, Cortes, Fachada, Cobertura e Situação',
+                date: new Date().toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' }).toUpperCase(),
+                scale: 'INDICADA',
+              },
+              viewports: [],
+              showSchedules: false,
+              showAreaSchedule: true,
+              showSanitationSchedule: false,
+              schedulePosition: { x: 460, y: 45 },
+            },
+          ];
+
+    const firstStamp = normalizedSheets[0]?.stamp;
+    const rawInfo = bimData.projectInfo || {};
+    const loadedProjectInfo: ProjectInfo = {
+      municipalityHeader: rawInfo.municipalityHeader ?? firstStamp?.municipalityHeader ?? DEFAULT_PROJECT_INFO.municipalityHeader,
+      projectDescription: rawInfo.projectDescription ?? firstStamp?.projectTitle ?? resolvedProjectTitle,
+      clientName: rawInfo.clientName ?? firstStamp?.clientName ?? DEFAULT_PROJECT_INFO.clientName,
+      clientCpf: rawInfo.clientCpf ?? firstStamp?.clientCpf ?? '',
+      authorName: rawInfo.authorName ?? firstStamp?.authorName ?? DEFAULT_PROJECT_INFO.authorName,
+      authorTitle: rawInfo.authorTitle ?? firstStamp?.authorTitle ?? DEFAULT_PROJECT_INFO.authorTitle,
+      authorRegistry: rawInfo.authorRegistry ?? firstStamp?.authorRegistry ?? '',
+      address: rawInfo.address ?? firstStamp?.address ?? '',
+      legalDeclaration: rawInfo.legalDeclaration ?? firstStamp?.legalDeclaration ?? DEFAULT_PROJECT_INFO.legalDeclaration,
+      defaultDate: rawInfo.defaultDate ?? firstStamp?.date ?? DEFAULT_PROJECT_INFO.defaultDate,
+      lotAreaOverrideM2: rawInfo.lotAreaOverrideM2,
+      sanitation: {
+        septic: { ...DEFAULT_PROJECT_INFO.sanitation.septic, ...(rawInfo.sanitation?.septic || {}) },
+        filter: { ...DEFAULT_PROJECT_INFO.sanitation.filter, ...(rawInfo.sanitation?.filter || {}) },
+        soakaway: { ...DEFAULT_PROJECT_INFO.sanitation.soakaway, ...(rawInfo.sanitation?.soakaway || {}) },
+      },
+    };
+
+    const resolvedActiveSheetId =
+      normalizedSheets.find((s) => s.id === bimData.activeSheetId)?.id || normalizedSheets[0].id;
+
     const initialTab: OpenViewTab = {
       id: `plan:${nextActiveLevelId}`,
       type: 'plan',
@@ -1800,8 +2079,10 @@ export const bimStore = {
       activeLevelId: nextActiveLevelId,
       activeView: 'plan',
       activeSectionId: null,
-      activeSheetId: bimData.activeSheetId || (bimData.sheets?.[0]?.id ?? currentState.activeSheetId),
-      sheets: bimData.sheets || currentState.sheets,
+      activeSheetId: resolvedActiveSheetId,
+      sheets: normalizedSheets,
+      projectInfo: loadedProjectInfo,
+      viewSettings: bimData.viewSettings && typeof bimData.viewSettings === 'object' ? bimData.viewSettings : {},
       openViewTabs: [initialTab],
       activeTabId: initialTab.id,
       elements: {
@@ -1822,6 +2103,7 @@ export const bimStore = {
         detailLines: bimData.elements?.detailLines || [],
         filledRegions: bimData.elements?.filledRegions || [],
         northArrows: bimData.elements?.northArrows || [],
+        siteBoundaries: bimData.elements?.siteBoundaries || [],
         sections: bimData.elements?.sections || [],
       },
       history: { past: [], future: [] },

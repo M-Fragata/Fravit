@@ -55,6 +55,7 @@ interface CADRibbonProps {
   onBack: () => void;
   onSave: () => void;
   onExportFravit: () => void;
+  onOpenProjectInfo?: (tab?: 'info' | 'areas' | 'sanitation') => void;
 }
 
 interface RibbonToolDef {
@@ -95,6 +96,7 @@ const TOOL_LABELS: Record<ToolType, string> = {
   detailLine: 'Linha de Detalhe (DL)',
   filledRegion: 'Hachura / Região (HR)',
   northArrow: 'Seta de Norte (NT)',
+  siteBoundary: 'Terreno / Lote (LT)',
   section: 'Corte (SC)',
 };
 
@@ -104,6 +106,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
   onBack,
   onSave,
   onExportFravit,
+  onOpenProjectInfo,
 }) => {
   const { activeTool, activeView, history, selectedElementIds, showOpeningTags } = useBIM();
   const [activeRibbonTab, setActiveRibbonTab] = useState<RibbonTabId>('architecture');
@@ -115,11 +118,11 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
       return;
     }
 
-    if (tool === 'dimension') {
-      if (activeView === 'sheet' || activeView === '3d' || activeView === 'elevation') {
+    if (tool === 'dimension' || tool === 'spotElevation') {
+      if (activeView === 'sheet' || activeView === '3d' || activeView === 'elevation' || activeView === 'sitePlan') {
         bimStore.openViewTab('plan');
       }
-      bimStore.setActiveTool('dimension');
+      bimStore.setActiveTool(tool);
       return;
     }
 
@@ -347,16 +350,22 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'propertyLine',
             label: 'Terreno',
-            tooltip: 'Perímetro do Lote, Divisas, Testada e Recuos — Em breve (Fase 8)',
+            tooltip: 'Traçar Perímetro do Lote, Divisas, Testada e Recuos (LT)',
+            shortcut: 'LT',
             icon: <Map size={20} />,
-            upcoming: true,
+            active: activeTool === 'siteBoundary',
+            onClick: () => activateTool('siteBoundary'),
           },
           {
             id: 'permeableArea',
             label: 'Área Perm.',
-            tooltip: 'Região Permeável / Pavimentada (Taxa de Permeabilidade) — Em breve (Fase 8)',
+            tooltip: 'Desenhar Região Permeável / Gramado (alimenta Taxa de Permeabilidade)',
             icon: <Trees size={20} />,
-            upcoming: true,
+            active: activeTool === 'filledRegion' && bimStore.getState().defaults.filledRegion.pattern === 'grass',
+            onClick: () => {
+              bimStore.setFilledRegionDefaults({ pattern: 'grass', color: '#22c55e', spacing: 0.45 });
+              activateTool('filledRegion');
+            },
           },
         ],
       },
@@ -420,10 +429,11 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           },
           {
             id: 'roofPlan',
-            label: 'Cobertura',
-            tooltip: 'Planta de Cobertura com caimentos e beirais — Em breve (Fase 8)',
+            label: 'Situação/Cob.',
+            tooltip: 'Abrir Vista de Situação e Cobertura (Lote, Telhados %, Recuos e Norte)',
             icon: <Layers size={20} />,
-            upcoming: true,
+            active: activeView === 'sitePlan',
+            onClick: () => bimStore.openViewTab('sitePlan'),
           },
         ],
       },
@@ -442,9 +452,16 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'areaSchedule',
             label: 'Quadro Áreas',
-            tooltip: 'Quadro de Áreas Urbanísticas (TO, CA, Permeabilidade) — Em breve (Fase 8)',
+            tooltip: 'Abrir Quadro de Áreas Urbanísticas (TO, TP, Permeabilidade) e Saneamento',
             icon: <Table size={20} />,
-            upcoming: true,
+            onClick: () => onOpenProjectInfo?.('areas'),
+          },
+          {
+            id: 'projectInfo',
+            label: 'Info. Projeto',
+            tooltip: 'Informações do Projeto e Prefeitura (alimenta o Carimbo de todas as pranchas)',
+            icon: <Building2 size={20} />,
+            onClick: () => onOpenProjectInfo?.('info'),
           },
         ],
       },

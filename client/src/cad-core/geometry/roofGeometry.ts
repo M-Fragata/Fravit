@@ -425,6 +425,160 @@ function addGableWallTriangle(
   }
 }
 
+export interface RoofFace3D {
+  points: { x: number; y: number; z: number }[];
+  /** Vetor unitário 2D de queda da água (aponta do ponto alto para o beiral baixo) */
+  fallDir: Point2D;
+}
+
+/**
+ * Avalia a cota Z da superfície inferior do telhado em um ponto (x, y),
+ * respeitando o tipo (flat/shed/gable/hip) e a direção `slopeDirectionDeg`.
+ */
+export function evaluateRoofSurfaceZ(roof: RoofElement, baseZ: number, pt: Point2D, eavesPoly?: Point2D[]): number {
+  const poly = eavesPoly || expandPolygonOutward(roof.polygon, roof.overhang || 0);
+  if (poly.length < 3) return baseZ;
+  const style = getEffectiveRoofStyle(roof);
+  const f = computeLocalFrame(poly, roof.slopeDirectionDeg ?? 0);
+  const slopeRatio = Math.max(0, roof.pitch || 0) / 100;
+  const u = pt.x * f.ux + pt.y * f.uy;
+  const v = pt.x * f.vx + pt.y * f.vy;
+
+  if (style === 'flat') {
+    return baseZ + Math.max(0, u - f.uMin) * Math.min(0.05, slopeRatio);
+  }
+  if (style === 'shed') {
+    return baseZ + Math.max(0, u - f.uMin) * slopeRatio;
+  }
+  if (style === 'gable') {
+    const distFromEdge = u <= f.uMid ? Math.max(0, u - f.uMin) : Math.max(0, f.uMax - u);
+    return baseZ + distFromEdge * slopeRatio;
+  }
+  // hip (4 águas)
+  const d = Math.max(0, Math.min(u - f.uMin, f.uMax - u, v - f.vMin, f.vMax - v));
+  return baseZ + d * slopeRatio;
+}
+
+/**
+ * Retorna os polígonos 3D exatos de cada água (face) do telhado para projeção ortográfica fiel em Cortes e Fachadas.
+ */
+export function computeRoofFaces3D(roof: RoofElement, baseZ: number): RoofFace3D[] {
+  const eavesPoly = expandPolygonOutward(roof.polygon, roof.overhang || 0);
+  if (eavesPoly.length < 3) return [];
+
+  const style = getEffectiveRoofStyle(roof);
+  const f = computeLocalFrame(eavesPoly, roof.slopeDirectionDeg ?? 0);
+  const slopeRatio = Math.max(0, roof.pitch || 0) / 100;
+  const faces: RoofFace3D[] = [];
+
+  const lift = (pts: Point2D[], zFn: (p: Point2D) => number, fallDir: Point2D) => {
+    const clean = cleanPolygonCCW(pts);
+    if (clean.length < 3) return;
+    faces.push({
+      points: clean.map((p) => ({ x: p.x, y: p.y, z: zFn(p) })),
+      fallDir,
+    });
+  };
+
+  if (style === 'flat') {
+    const sFlat = Math.min(0.05, slopeRatio);
+    lift(eavesPoly, (p) => baseZ + Math.max(0, p.x * f.ux + p.y * f.uy - f.uMin) * sFlat, { x: -f.ux, y: -f.uy });
+    return faces;
+  }
+
+  if (style === 'shed') {
+    lift(eavesPoly, (p) => baseZ + Math.max(0, p.x * f.ux + p.y * f.uy - f.uMin) * slopeRatio, { x: -f.ux, y: -f.uy });
+    return faces;
+  }
+
+  if (style === 'gable') {
+    const leftPoly = clipPolygonByU(eavesPoly, f, f.uMid, true);
+    const rightPoly = clipPolygonByU(eavesPoly, f, f.uMid, false);
+    if (leftPoly.length >= 3) {
+      lift(leftPoly, (p) => baseZ + Math.max(0, p.x * f.ux + p.y * f.uy - f.uMin) * slopeRatio, { x: -f.ux, y: -f.uy });
+    }
+    if (rightPoly.length >= 3) {
+      lift(rightPoly, (p) => baseZ + Math.max(0, f.uMax - (p.x * f.ux + p.y * f.uy)) * slopeRatio, { x: f.ux, y: f.uy });
+    }
+    return faces;
+  }
+
+  // hip (4 águas)
+  if (isNearlyRectangular(eavesPoly, f)) {
+    const c1 = fromUV(f.uMin, f.vMin, f);
+    const c2 = fromUV(f.uMax, f.vMin, f);
+    const c3 = fromUV(f.uMax, f.vMax, f);
+    const c4 = fromUV(f.uMin, f.vMax, f);
+    const zHip = (p: Point2D) => {
+      const u = p.x * f.ux + p.y * f.uy;
+      const v = p.x * f.vx + p.y * f.vy;
+      const d = Math.max(0, Math.min(u - f.uMin, f.uMax - u, v - f.vMin, f.vMax - v));
+      return baseZ + d * slopeRatio;
+    };
+
+    if (f.uSpan >= f.vSpan) {
+      const half = f.vSpan / 2;
+      const rA = fromUV(f.uMin + half, f.vMid, f);
+      const rB = fromUV(f.uMax - half, f.vMid, f);
+      const isSquare = Math.hypot(rB.x - rA.x, rB.y - rA.y) < 0.03;
+      if (isSquare) {
+        const apex = fromUV(f.uMid, f.vMid, f);
+        lift([c1, c2, apex], zHip, { x: -f.vx, y: -f.vy });
+        lift([c2, c3, apex], zHip, { x: f.ux, y: f.uy });
+        lift([c3, c4, apex], zHip, { x: f.vx, y: f.vy });
+        lift([c4, c1, apex], zHip, { x: -f.ux, y: -f.uy });
+      } else {
+        lift([c1, c2, rB, rA], zHip, { x: -f.vx, y: -f.vy });
+        lift([c2, c3, rB], zHip, { x: f.ux, y: f.uy });
+        lift([c3, c4, rA, rB], zHip, { x: f.vx, y: f.vy });
+        lift([c4, c1, rA], zHip, { x: -f.ux, y: -f.uy });
+      }
+    } else {
+      const half = f.uSpan / 2;
+      const rA = fromUV(f.uMid, f.vMin + half, f);
+      const rB = fromUV(f.uMid, f.vMax - half, f);
+      const isSquare = Math.hypot(rB.x - rA.x, rB.y - rA.y) < 0.03;
+      if (isSquare) {
+        const apex = fromUV(f.uMid, f.vMid, f);
+        lift([c1, c2, apex], zHip, { x: -f.vx, y: -f.vy });
+        lift([c2, c3, apex], zHip, { x: f.ux, y: f.uy });
+        lift([c3, c4, apex], zHip, { x: f.vx, y: f.vy });
+        lift([c4, c1, apex], zHip, { x: -f.ux, y: -f.uy });
+      } else {
+        lift([c1, c2, rA], zHip, { x: -f.vx, y: -f.vy });
+        lift([c2, c3, rB, rA], zHip, { x: f.ux, y: f.uy });
+        lift([c3, c4, rB], zHip, { x: f.vx, y: f.vy });
+        lift([c4, c1, rA, rB], zHip, { x: -f.ux, y: -f.uy });
+      }
+    }
+    return faces;
+  }
+
+  // Fallback irregular 4 águas
+  const center = getPolygonCentroid(eavesPoly);
+  let minDist = Infinity;
+  for (let i = 0; i < eavesPoly.length; i++) {
+    const a = eavesPoly[i];
+    const b = eavesPoly[(i + 1) % eavesPoly.length];
+    const d = Math.hypot((a.x + b.x) / 2 - center.x, (a.y + b.y) / 2 - center.y);
+    if (d < minDist) minDist = d;
+  }
+  const peakH = Math.max(0.2, (isFinite(minDist) ? minDist : 2) * slopeRatio);
+  for (let i = 0; i < eavesPoly.length; i++) {
+    const p1 = eavesPoly[i];
+    const p2 = eavesPoly[(i + 1) % eavesPoly.length];
+    const mx = (p1.x + p2.x) / 2 - center.x;
+    const my = (p1.y + p2.y) / 2 - center.y;
+    const mLen = Math.hypot(mx, my) || 1;
+    lift(
+      [p1, p2, center],
+      (p) => (Math.hypot(p.x - center.x, p.y - center.y) < 1e-3 ? baseZ + peakH : baseZ),
+      { x: mx / mLen, y: my / mLen }
+    );
+  }
+  return faces;
+}
+
 /**
  * Constrói a geometria 3D real do telhado (com beiral, inclinação em %, cumeeiras, espigões e testeiras)
  * posicionada na cota mundial Z a partir de `baseZ`.

@@ -1,12 +1,17 @@
 import { jsPDF } from 'jspdf';
 import type {
+  BIMLevel,
   Sheet,
   WallElement,
   DoorElement,
   WindowElement,
+  FloorElement,
+  RoofElement,
   ColumnElement,
+  StairElement,
   RailingElement,
   DimensionElement,
+  SectionElement,
   RoomElement,
   BlockElement,
   SpotElevationElement,
@@ -14,10 +19,27 @@ import type {
   DetailLineElement,
   FilledRegionElement,
   NorthArrowElement,
+  SiteBoundaryElement,
+  ProjectInfo,
+  ViewSettings,
 } from '../cad-core/types';
 import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
-import { formatElevationNBR, formatOpeningDimensionTag } from '../cad-core/geometry/annotations2D';
+import {
+  formatElevationNBR,
+  formatOpeningFractionTag,
+  resolveSectionSheetReference,
+} from '../cad-core/geometry/annotations2D';
+import { computeDimensionLabelLayout } from '../cad-core/geometry/revitDimension';
+import { generateClippedHatchSegments } from '../cad-core/geometry/hatchGeometry';
 import { getBlockCatalogItem } from '../cad-core/geometry/blockLibrary';
+import {
+  computePlanBounds,
+  computeOrthoViewProjection,
+  computeSitePlanData,
+} from '../cad-core/geometry/sheetProjection';
+import { computeUrbanMetrics, buildSanitationRows } from '../cad-core/geometry/urbanMetrics';
+import { resolveDimensionPoints } from '../cad-core/geometry/associativeDimensions';
+import { resolveViewSettings, PAPER_MM_SPEC, paperMmToPdfPt } from '../cad-core/geometry/viewDisplay';
 
 const PDF_DOOR_CAT_LABELS: Record<string, string> = {
   Giro: 'Porta de Abrir',
@@ -47,6 +69,47 @@ export const SCALE_RATIOS: Record<string, number> = {
   '1:200': 5, // 1m = 5mm no papel
 };
 
+/**
+ * Calcula a geometria exata em milímetros do Carimbo Padrão Prefeitura / ABNT NBR 13142
+ * (faixa vertical de 185 × 287 mm no canto inferior direito na A1, com adaptação proporcional p/ A2–A4).
+ */
+export function computeStampLayout(
+  sheetWidthMm: number,
+  sheetHeightMm: number,
+  leftMarginMm: number,
+  otherMarginMm: number
+) {
+  const rightMarginMm = sheetWidthMm - otherMarginMm;
+  const bottomMarginMm = sheetHeightMm - otherMarginMm;
+  const printableW = rightMarginMm - leftMarginMm;
+  const printableH = bottomMarginMm - otherMarginMm;
+
+  const baseW = 185;
+  const baseH = 287;
+  const widthMm = Math.min(baseW, printableW);
+  const scaleH = Math.min(1, (printableH * 0.65) / baseH);
+  const heightMm = Math.round(baseH * scaleH * 10) / 10;
+  const xMm = rightMarginMm - widthMm;
+  const yMm = bottomMarginMm - heightMm;
+
+  return {
+    widthMm,
+    heightMm,
+    xMm,
+    yMm,
+    scaleH,
+    rows: {
+      hHeader: 100 * scaleH,
+      hMeta: 22 * scaleH,
+      hDesc: 45 * scaleH,
+      hTech: 26 * scaleH,
+      hDecl: 34 * scaleH,
+      hAuthorSign: 30 * scaleH,
+      hOwnerSign: 30 * scaleH,
+    },
+  };
+}
+
 export const pdfExportService = {
   exportSheetToPDF: (
     sheet: Sheet,
@@ -54,9 +117,13 @@ export const pdfExportService = {
       walls: WallElement[];
       doors: DoorElement[];
       windows: WindowElement[];
+      floors?: FloorElement[];
+      roofs?: RoofElement[];
       columns?: ColumnElement[];
+      stairs?: StairElement[];
       railings?: RailingElement[];
       dimensions: DimensionElement[];
+      sections?: SectionElement[];
       rooms: RoomElement[];
       blocks?: BlockElement[];
       spotElevations?: SpotElevationElement[];
@@ -64,8 +131,13 @@ export const pdfExportService = {
       detailLines?: DetailLineElement[];
       filledRegions?: FilledRegionElement[];
       northArrows?: NorthArrowElement[];
+      siteBoundaries?: SiteBoundaryElement[];
     },
-    showOpeningTags = true
+    showOpeningTags = true,
+    levels: BIMLevel[] = [],
+    projectInfo?: ProjectInfo,
+    viewSettings?: Record<string, ViewSettings>,
+    allSheets: Sheet[] = [sheet]
   ) => {
     const dim = SHEET_DIMENSIONS[sheet.size] || SHEET_DIMENSIONS.A1;
     const isLandscape = sheet.orientation === 'landscape';
@@ -93,78 +165,165 @@ export const pdfExportService = {
     doc.setLineWidth(0.5);
     doc.rect(leftM, topM, rightM - leftM, bottomM - topM);
 
-    // 3. Carimbo / Selo Técnico NBR no canto inferior direito
-    const stampWidth = Math.min(178, rightM - leftM - 10);
-    const stampHeight = 65;
-    const stampX = rightM - stampWidth;
-    const stampY = bottomM - stampHeight;
+    // 3. Carimbo / Selo Técnico Padrão Prefeitura / ABNT NBR 13142 (faixa vertical à direita)
+    const stampLayout = computeStampLayout(pageWidth, pageHeight, leftM, dim.otherMargin);
+    const stampWidth = stampLayout.widthMm;
+    const stampHeight = stampLayout.heightMm;
+    const stampX = stampLayout.xMm;
+    const stampY = stampLayout.yMm;
+    const { hHeader, hMeta, hDesc, hTech, hDecl, hAuthorSign, hOwnerSign } = stampLayout.rows;
+    const sScale = stampLayout.scaleH;
 
-    doc.setLineWidth(0.4);
+    const stamp = sheet.stamp || {
+      municipalityHeader: 'PREFEITURA',
+      projectTitle: 'PROJETO ARQUITETÔNICO',
+      clientName: 'NOME DO PROPRIETÁRIO',
+      clientCpf: '',
+      authorName: 'NOME DO RESPONSÁVEL TÉCNICO',
+      authorTitle: 'ENGENHEIRO CIVIL / ARQUITETO',
+      authorRegistry: '',
+      address: '',
+      legalDeclaration:
+        'Declaro sob as penas da lei que este projeto será fielmente executado conforme normas técnicas vigentes.',
+      sheetNumber: 'ÚNICA',
+      sheetTitle: 'Planta Baixa, Cortes, Fachada, Cobertura e Situação',
+      date: new Date().toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' }).toUpperCase(),
+      scale: 'INDICADA',
+    };
+
+    // Contorno externo do carimbo
+    doc.setDrawColor(15, 23, 42);
+    doc.setLineWidth(0.45);
     doc.rect(stampX, stampY, stampWidth, stampHeight);
 
-    // Divisões do Carimbo
-    doc.line(stampX, stampY + 14, stampX + stampWidth, stampY + 14);
-    doc.line(stampX, stampY + 28, stampX + stampWidth, stampY + 28);
-    doc.line(stampX, stampY + 44, stampX + stampWidth, stampY + 44);
+    const y1 = stampY + hHeader;
+    const y2 = y1 + hMeta;
+    const y3 = y2 + hDesc;
+    const y4 = y3 + hTech;
+    const y5 = y4 + hDecl;
+    const y6 = y5 + hAuthorSign;
+    const y7 = y6 + hOwnerSign;
 
-    doc.line(stampX + stampWidth * 0.65, stampY + 28, stampX + stampWidth * 0.65, stampY + stampHeight);
-    doc.line(stampX + stampWidth * 0.35, stampY + 44, stampX + stampWidth * 0.35, stampY + stampHeight);
+    // Linhas horizontais divisórias dos 7 blocos
+    doc.setLineWidth(0.3);
+    [y1, y2, y3, y4, y5, y6].forEach((yy) => doc.line(stampX, yy, stampX + stampWidth, yy));
 
-    // Textos do Carimbo
-    doc.setTextColor(30, 30, 30);
+    // Bloco 1: Cabeçalho Órgão Aprovador / Prefeitura
+    doc.setTextColor(15, 23, 42);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.text(sheet.stamp.projectTitle || 'PROJETO ARQUITETÔNICO', stampX + 4, stampY + 9);
+    doc.setFontSize(Math.max(12, 20 * sScale));
+    doc.text((stamp.municipalityHeader || 'PREFEITURA').toUpperCase(), stampX + stampWidth / 2, stampY + hHeader * 0.42, {
+      align: 'center',
+    });
+
+    // Bloco 2: Escala / Data | Nº Prancha | Plantas
+    const b2Col1 = stampWidth * 0.3;
+    const b2Col2 = stampWidth * 0.2;
+    doc.line(stampX + b2Col1, y1, stampX + b2Col1, y2);
+    doc.line(stampX + b2Col1 + b2Col2, y1, stampX + b2Col1 + b2Col2, y2);
+    doc.line(stampX, y1 + hMeta / 2, stampX + b2Col1, y1 + hMeta / 2);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.text('PROPRIETÁRIO / CLIENTE:', stampX + 4, stampY + 19);
+    doc.setFontSize(Math.max(5.5, 6.8 * sScale));
+    doc.text(`Escala: ${stamp.scale || 'INDICADA'}`, stampX + 3, y1 + hMeta * 0.32);
+    doc.text(`Data: ${stamp.date || ''}`, stampX + 3, y1 + hMeta * 0.82);
+
+    doc.text('Nº Prancha:', stampX + b2Col1 + b2Col2 / 2, y1 + hMeta * 0.36, { align: 'center' });
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text(sheet.stamp.clientName || 'CLIENTE', stampX + 4, stampY + 24);
+    doc.text((stamp.sheetNumber || 'ÚNICA').toUpperCase(), stampX + b2Col1 + b2Col2 / 2, y1 + hMeta * 0.72, {
+      align: 'center',
+    });
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.text('CONTEÚDO:', stampX + 4, stampY + 33);
+    const plantasText = `Plantas: ${stamp.sheetTitle || ''}`;
+    const plantasLines = doc.splitTextToSize(plantasText, stampWidth - b2Col1 - b2Col2 - 5);
+    doc.text(plantasLines.slice(0, 3), stampX + b2Col1 + b2Col2 + 2.5, y1 + 4.5 * sScale);
+
+    // Bloco 3: Objeto / Descrição da Obra
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text(sheet.stamp.sheetTitle || 'PLANTAS, CORTES E QUADROS', stampX + 4, stampY + 39);
+    doc.setFontSize(Math.max(6, 7.6 * sScale));
+    const descLines = doc.splitTextToSize((stamp.projectTitle || 'PROJETO ARQUITETÔNICO').toUpperCase(), stampWidth - 14);
+    const descStartY = y2 + Math.max(7, (hDesc - descLines.length * 3.8 * sScale) / 2 + 2);
+    doc.text(descLines.slice(0, 6), stampX + 7, descStartY);
+
+    // Bloco 4: Responsável Técnico (Nome / Título) | Nº Registro | Endereço
+    const b4Col1 = stampWidth * 0.38;
+    const b4Col2 = stampWidth * 0.22;
+    doc.line(stampX + b4Col1, y3, stampX + b4Col1, y4);
+    doc.line(stampX + b4Col1 + b4Col2, y3, stampX + b4Col1 + b4Col2, y4);
+    doc.line(stampX, y3 + hTech / 2, stampX + b4Col1, y3 + hTech / 2);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.text('RESPONSÁVEL TÉCNICO / AUTOR:', stampX + stampWidth * 0.65 + 3, stampY + 33);
+    doc.setFontSize(Math.max(5.2, 6.2 * sScale));
+    doc.text(`Nome: ${(stamp.authorName || '').toUpperCase()}`, stampX + 2.5, y3 + hTech * 0.34, {
+      maxWidth: b4Col1 - 4,
+    });
+    doc.text(`Título: ${(stamp.authorTitle || '').toUpperCase()}`, stampX + 2.5, y3 + hTech * 0.82, {
+      maxWidth: b4Col1 - 4,
+    });
+
+    doc.text('Nº Registro (CREA/CAU)', stampX + b4Col1 + b4Col2 / 2, y3 + hTech * 0.38, { align: 'center' });
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    doc.text(sheet.stamp.authorName || 'FRAVIT BIM', stampX + stampWidth * 0.65 + 3, stampY + 39);
+    doc.text(stamp.authorRegistry || '-', stampX + b4Col1 + b4Col2 / 2, y3 + hTech * 0.72, { align: 'center' });
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.text('DATA:', stampX + 4, stampY + 49);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    doc.text(sheet.stamp.date || new Date().toLocaleDateString('pt-BR'), stampX + 4, stampY + 56);
+    const addrLines = doc.splitTextToSize(`Endereço: ${stamp.address || ''}`, stampWidth - b4Col1 - b4Col2 - 5);
+    doc.text(addrLines.slice(0, 4), stampX + b4Col1 + b4Col2 + 2.5, y3 + 4.5 * sScale);
 
+    // Bloco 5: Declaração Legal
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.text('ESCALA:', stampX + stampWidth * 0.35 + 3, stampY + 49);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    doc.text(sheet.stamp.scale || 'INDICADA', stampX + stampWidth * 0.35 + 3, stampY + 56);
+    doc.setFontSize(Math.max(5.5, 6.8 * sScale));
+    const declLines = doc.splitTextToSize(stamp.legalDeclaration || '', stampWidth - 10);
+    doc.text(declLines.slice(0, 5), stampX + 5, y4 + 7 * sScale);
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.text('PRANCHA:', stampX + stampWidth * 0.65 + 3, stampY + 49);
+    // Bloco 6: Assinatura Autor do Projeto
+    doc.setLineWidth(0.25);
+    const sigLine6Y = y5 + hAuthorSign * 0.56;
+    doc.line(stampX + 6, sigLine6Y, stampX + stampWidth - 6, sigLine6Y);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.text(sheet.stamp.sheetNumber || '01/01', stampX + stampWidth * 0.65 + 3, stampY + 58);
+    doc.setFontSize(Math.max(5.5, 6.5 * sScale));
+    doc.text('AUTOR DO PROJETO', stampX + 8, sigLine6Y + 4.5 * sScale);
+    doc.setFont('helvetica', 'normal');
+    doc.text((stamp.authorName || '').toUpperCase(), stampX + stampWidth * 0.65, sigLine6Y + 4.2 * sScale, {
+      align: 'center',
+    });
+    if (stamp.authorRegistry) {
+      doc.setFontSize(Math.max(5, 5.8 * sScale));
+      doc.text(`CREA / CAU: ${stamp.authorRegistry}`, stampX + stampWidth * 0.65, sigLine6Y + 8.2 * sScale, {
+        align: 'center',
+      });
+    }
+
+    // Bloco 7: Assinatura Proprietário
+    const sigLine7Y = y6 + hOwnerSign * 0.56;
+    doc.line(stampX + 6, sigLine7Y, stampX + stampWidth - 6, sigLine7Y);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(Math.max(5.5, 6.5 * sScale));
+    doc.text('PROPRIETÁRIO', stampX + 8, sigLine7Y + 4.5 * sScale);
+    doc.setFont('helvetica', 'normal');
+    doc.text(stamp.clientName || '', stampX + stampWidth * 0.65, sigLine7Y + 4.2 * sScale, {
+      align: 'center',
+    });
+    if (stamp.clientCpf) {
+      doc.setFontSize(Math.max(5, 5.8 * sScale));
+      doc.text(`CPF: ${stamp.clientCpf}`, stampX + stampWidth * 0.65, sigLine7Y + 8.2 * sScale, {
+        align: 'center',
+      });
+    }
+    void y7;
 
     // 4. Renderização das Viewports na Folha
-    sheet.viewports.forEach((vp, vpIndex) => {
+    (sheet.viewports || []).forEach((vp, vpIndex) => {
       const vpX = leftM + (vp.x || 30);
       const vpY = topM + (vp.y || 30);
       const vpW = vp.width || 300;
       const vpH = vp.height || 220;
       const mmPerMeter = SCALE_RATIOS[vp.scale] || 20;
+      const normalizedTarget = vp.type === 'plan' ? vp.targetId || levels[0]?.id : vp.targetId;
+      const vpStyle = resolveViewSettings(viewSettings, vp.type, normalizedTarget).visualStyle;
+      const isWire = vpStyle === 'wireframe';
+      const isHidden = vpStyle === 'hiddenLine';
+      const isColored = !isWire && !isHidden;
 
       // Moldura da Viewport (tracejado fino de referência)
       doc.setDrawColor(210, 215, 220);
@@ -173,16 +332,22 @@ export const pdfExportService = {
       doc.rect(vpX, vpY, vpW, vpH);
       doc.setLineDashPattern([], 0);
 
-      // Centro geométrico da viewport para projeção do modelo
-      const centerX = vpX + vpW / 2;
-      const centerY = vpY + vpH / 2;
+      // Recorte (clip) fiel ao crop da viewport no PDF
+      doc.saveGraphicsState();
+      doc.rect(vpX, vpY, vpW, vpH, null as any);
+      doc.clip();
+      doc.discardPath();
 
-      // Desenho dos Elementos da Planta Baixa na Escala (Filtrado pelo Nível da Viewport)
+      // Desenho dos Elementos da Planta Baixa na Escala (Auto-centralizado no bounding box real do nível)
       if (vp.type === 'plan') {
+        const planBounds = computePlanBounds(elements, vp.targetId);
+        const centerX = vpX + vpW / 2 - planBounds.cx * mmPerMeter;
+        const centerY = vpY + vpH / 2 + planBounds.cy * mmPerMeter;
         const matchLvl = (lvlId?: string) => !vp.targetId || !lvlId || lvlId === vp.targetId;
         const vpWalls = elements.walls.filter((w) => matchLvl(w.levelId));
         const vpDoors = elements.doors.filter((d) => matchLvl(d.levelId));
         const vpWindows = elements.windows.filter((w) => matchLvl(w.levelId));
+        const vpFloors = (elements.floors || []).filter((f) => matchLvl(f.levelId));
         const vpColumns = (elements.columns || []).filter((c) => matchLvl(c.levelId));
         const vpRailings = (elements.railings || []).filter((r) => matchLvl(r.levelId));
         const vpDims = elements.dimensions.filter((d) => (!d.view || d.view === 'plan') && matchLvl(d.levelId));
@@ -190,26 +355,57 @@ export const pdfExportService = {
         const vpBlocks = (elements.blocks || []).filter((b) => matchLvl(b.levelId));
         const vpFilledRegions = (elements.filledRegions || []).filter((fr) => matchLvl(fr.levelId));
         const vpDetailLines = (elements.detailLines || []).filter((dl) => matchLvl(dl.levelId));
-        const vpSpotElevations = (elements.spotElevations || []).filter((sp) => matchLvl(sp.levelId));
+        const vpSpotElevations = (elements.spotElevations || []).filter(
+          (sp) => (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId)
+        );
         const vpTextNotes = (elements.textNotes || []).filter((tn) => matchLvl(tn.levelId));
         const vpNorthArrows = (elements.northArrows || []).filter((na) => matchLvl(na.levelId));
 
-        // Regiões preenchidas / Hachuras (contorno técnico suave)
-        vpFilledRegions.forEach((fr) => {
-          if (fr.polygon.length < 3) return;
-          doc.setDrawColor(140, 150, 165);
-          doc.setLineWidth(0.18);
-          for (let i = 0; i < fr.polygon.length; i++) {
-            const p0 = fr.polygon[i];
-            const p1 = fr.polygon[(i + 1) % fr.polygon.length];
-            doc.line(
-              centerX + p0.x * mmPerMeter,
-              centerY - p0.y * mmPerMeter,
-              centerX + p1.x * mmPerMeter,
-              centerY - p1.y * mmPerMeter
-            );
-          }
-        });
+        // Hachuras Vetoriais reais em Pisos e Regiões Preenchidas (recortadas ao polígono)
+        if (!isWire) {
+          vpFloors.forEach((fl) => {
+            if (fl.polygon.length < 3 || !fl.hatchPattern || fl.hatchPattern === 'none') return;
+            const segs = generateClippedHatchSegments(fl.polygon, fl.hatchPattern, fl.hatchSpacing || 0.45, 260);
+            if (isColored && fl.hatchPattern === 'grass') doc.setDrawColor(34, 150, 70);
+            else doc.setDrawColor(145, 155, 168);
+            doc.setLineWidth(0.12);
+            segs.forEach((sg) => {
+              doc.line(
+                centerX + sg.a.x * mmPerMeter,
+                centerY - sg.a.y * mmPerMeter,
+                centerX + sg.b.x * mmPerMeter,
+                centerY - sg.b.y * mmPerMeter
+              );
+            });
+          });
+
+          vpFilledRegions.forEach((fr) => {
+            if (fr.polygon.length < 3) return;
+            if (isColored && fr.pattern === 'grass') doc.setDrawColor(34, 150, 70);
+            else doc.setDrawColor(isHidden ? 100 : 120, isHidden ? 100 : 132, isHidden ? 100 : 148);
+            doc.setLineWidth(0.18);
+            for (let i = 0; i < fr.polygon.length; i++) {
+              const p0 = fr.polygon[i];
+              const p1 = fr.polygon[(i + 1) % fr.polygon.length];
+              doc.line(
+                centerX + p0.x * mmPerMeter,
+                centerY - p0.y * mmPerMeter,
+                centerX + p1.x * mmPerMeter,
+                centerY - p1.y * mmPerMeter
+              );
+            }
+            const segs = generateClippedHatchSegments(fr.polygon, fr.pattern, fr.spacing || 0.45, 280);
+            doc.setLineWidth(0.12);
+            segs.forEach((sg) => {
+              doc.line(
+                centerX + sg.a.x * mmPerMeter,
+                centerY - sg.a.y * mmPerMeter,
+                centerX + sg.b.x * mmPerMeter,
+                centerY - sg.b.y * mmPerMeter
+              );
+            });
+          });
+        }
 
         // Linhas de Detalhe 2D
         vpDetailLines.forEach((dl) => {
@@ -280,7 +476,7 @@ export const pdfExportService = {
           }
         });
 
-        // Paredes com Linhas Fortes de Corte NBR
+        // Paredes (Estrutura de Arame = contorno vazado; Linha Oculta/Cor = preenchimento técnico NBR)
         doc.setDrawColor(0, 0, 0);
         doc.setFillColor(30, 40, 50);
 
@@ -290,21 +486,39 @@ export const pdfExportService = {
           const wEndX = centerX + wall.end.x * mmPerMeter;
           const wEndY = centerY - wall.end.y * mmPerMeter;
 
-          doc.setLineWidth(Math.max(0.4, wall.thickness * mmPerMeter));
-          doc.line(wStartX, wStartY, wEndX, wEndY);
+          if (isWire) {
+            const dx = wEndX - wStartX;
+            const dy = wEndY - wStartY;
+            const wLen = Math.hypot(dx, dy);
+            if (wLen < 0.01) return;
+            const halfT = (wall.thickness * mmPerMeter) / 2;
+            const nx = (-dy / wLen) * halfT;
+            const ny = (dx / wLen) * halfT;
+            doc.setLineWidth(0.22);
+            doc.line(wStartX + nx, wStartY + ny, wEndX + nx, wEndY + ny);
+            doc.line(wEndX + nx, wEndY + ny, wEndX - nx, wEndY - ny);
+            doc.line(wEndX - nx, wEndY - ny, wStartX - nx, wStartY - ny);
+            doc.line(wStartX - nx, wStartY - ny, wStartX + nx, wStartY + ny);
+          } else {
+            doc.setLineWidth(Math.max(0.4, wall.thickness * mmPerMeter));
+            doc.line(wStartX, wStartY, wEndX, wEndY);
+          }
         });
 
         // Pilares estruturais
+        doc.setDrawColor(15, 23, 42);
         doc.setFillColor(15, 23, 42);
+        doc.setLineWidth(0.25);
         vpColumns.forEach((col) => {
           const cx = centerX + col.position.x * mmPerMeter;
           const cy = centerY - col.position.y * mmPerMeter;
+          const colMode = isWire ? 'S' : 'F';
           if (col.shape === 'circular') {
-            doc.circle(cx, cy, (col.width / 2) * mmPerMeter, 'F');
+            doc.circle(cx, cy, (col.width / 2) * mmPerMeter, colMode);
           } else {
             const w = col.width * mmPerMeter;
             const d = col.depth * mmPerMeter;
-            doc.rect(cx - w / 2, cy - d / 2, w, d, 'F');
+            doc.rect(cx - w / 2, cy - d / 2, w, d, colMode);
           }
         });
 
@@ -348,13 +562,16 @@ export const pdfExportService = {
           const pRightX = centerX + (doorCx + ux * halfW) * mmPerMeter;
           const pRightY = centerY - (doorCy + uy * halfW) * mmPerMeter;
 
-          // Limpa abertura na parede
-          doc.setDrawColor(255, 255, 255);
-          doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
-          doc.line(pLeftX, pLeftY, pRightX, pRightY);
+          // Limpa abertura na parede (exceto em estrutura de arame)
+          if (!isWire) {
+            doc.setDrawColor(255, 255, 255);
+            doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
+            doc.line(pLeftX, pLeftY, pRightX, pRightY);
+          }
 
           doc.setLineWidth(0.25);
-          doc.setDrawColor(0, 0, 0);
+          if (isColored) doc.setDrawColor(160, 80, 15);
+          else doc.setDrawColor(0, 0, 0);
 
           if (cat === 'VaoLivre') {
             doc.setLineDashPattern([1.5, 1.2], 0);
@@ -401,13 +618,28 @@ export const pdfExportService = {
           }
 
           if (showOpeningTags && door.showTag !== false) {
-            const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
-            const tagX = centerX + (doorCx - nx * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
-            const tagY = centerY - (doorCy - ny * facing * (host.thickness / 2 + 0.3)) * mmPerMeter;
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(5.5);
-            doc.setTextColor(120, 60, 10);
-            doc.text(tag.main, tagX, tagY, { align: 'center' });
+            const frac = formatOpeningFractionTag(door.width, door.height, undefined, door.tagCode);
+            const tagX = centerX + (doorCx - nx * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
+            const tagY = centerY - (doorCy - ny * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
+            if (isColored) {
+              doc.setTextColor(120, 60, 10);
+              doc.setDrawColor(120, 60, 10);
+            } else {
+              doc.setTextColor(15, 23, 42);
+              doc.setDrawColor(15, 23, 42);
+            }
+            const hw = PAPER_MM_SPEC.openingLineHalfW;
+            if (frac.code) {
+              doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingSillFont));
+              doc.text(frac.code, tagX - hw - 0.5, tagY + 0.4, { align: 'right' });
+              doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
+            }
+            doc.text(frac.widthText, tagX, tagY - 0.4, { align: 'center' });
+            doc.setLineWidth(0.16);
+            doc.line(tagX - hw, tagY + 0.1, tagX + hw, tagY + 0.1);
+            doc.text(frac.heightText, tagX, tagY + PAPER_MM_SPEC.openingFont + 0.15, { align: 'center' });
           }
         });
 
@@ -433,67 +665,123 @@ export const pdfExportService = {
           const p2X = centerX + (winCx + ux * halfW) * mmPerMeter;
           const p2Y = centerY - (winCy + uy * halfW) * mmPerMeter;
 
-          doc.setDrawColor(255, 255, 255);
-          doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
-          doc.line(p1X, p1Y, p2X, p2Y);
+          if (!isWire) {
+            doc.setDrawColor(255, 255, 255);
+            doc.setLineWidth(Math.max(0.5, host.thickness * mmPerMeter + 0.3));
+            doc.line(p1X, p1Y, p2X, p2Y);
+          }
 
           doc.setLineWidth(0.3);
-          doc.setDrawColor(0, 100, 180);
+          if (isColored) doc.setDrawColor(0, 100, 180);
+          else doc.setDrawColor(15, 23, 42);
           if (win.category === 'Basculante') doc.setLineDashPattern([1.5, 0.9], 0);
           doc.line(p1X, p1Y, p2X, p2Y);
           doc.setLineDashPattern([], 0);
 
           if (showOpeningTags && win.showTag !== false) {
-            const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
-            const tagX = centerX + (winCx + nx * (host.thickness / 2 + 0.32)) * mmPerMeter;
-            const tagY = centerY - (winCy + ny * (host.thickness / 2 + 0.32)) * mmPerMeter;
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(5.5);
-            doc.setTextColor(0, 90, 150);
-            doc.text(tag.main, tagX, tagY, { align: 'center' });
-            if (tag.sub) {
-              doc.setFontSize(4.8);
-              doc.setTextColor(80, 90, 105);
-              doc.text(tag.sub, tagX, tagY + 2.2, { align: 'center' });
+            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, win.tagCode);
+            const tagX = centerX + (winCx + nx * (host.thickness / 2 + 0.36)) * mmPerMeter;
+            const tagY = centerY - (winCy + ny * (host.thickness / 2 + 0.36)) * mmPerMeter;
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
+            if (isColored) {
+              doc.setTextColor(0, 90, 150);
+              doc.setDrawColor(0, 90, 150);
+            } else {
+              doc.setTextColor(15, 23, 42);
+              doc.setDrawColor(15, 23, 42);
+            }
+            const hw = PAPER_MM_SPEC.openingLineHalfW;
+            if (frac.code) {
+              doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingSillFont));
+              doc.text(frac.code, tagX - hw - 0.5, tagY + 0.4, { align: 'right' });
+              doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
+            }
+            doc.text(frac.widthText, tagX, tagY - 0.4, { align: 'center' });
+            doc.setLineWidth(0.16);
+            doc.line(tagX - hw, tagY + 0.1, tagX + hw, tagY + 0.1);
+            doc.text(frac.heightText, tagX, tagY + PAPER_MM_SPEC.openingFont + 0.15, { align: 'center' });
+            if (frac.sillText) {
+              doc.setFont('helvetica', 'normal');
+              doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingSillFont));
+              doc.setTextColor(70, 80, 95);
+              doc.text(frac.sillText, tagX + hw + 0.6, tagY + 0.45, { align: 'left' });
             }
           }
         });
 
-        // Cotas no Padrão Revit
-        vpDims.forEach((dim) => {
-            const dx = dim.end.x - dim.start.x;
-            const dy = dim.end.y - dim.start.y;
-            const len = Math.hypot(dx, dy);
-            if (len < 0.05) return;
+        // Cotas no Padrão Revit (calibração ABNT NBR: 2.0mm + linhas de chamada + ticks 45° + anti-sobreposição em 0.15)
+        vpDims.forEach((dim, dIdx) => {
+          const resolved = resolveDimensionPoints(dim, vpWalls);
+          if (!resolved.valid) return;
+          const dx = resolved.end.x - resolved.start.x;
+          const dy = resolved.end.y - resolved.start.y;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.05) return;
 
-            const ux = dx / len;
-            const uy = dy / len;
-            const nx = -uy;
-            const ny = ux;
-            const offset = dim.offset || 0.4;
+          const ux = dx / len;
+          const uy = dy / len;
+          const nx = -uy;
+          const ny = ux;
+          const offset = dim.offset ?? 0.4;
 
-            const c1X = centerX + (dim.start.x + nx * offset) * mmPerMeter;
-            const c1Y = centerY - (dim.start.y + ny * offset) * mmPerMeter;
-            const c2X = centerX + (dim.end.x + nx * offset) * mmPerMeter;
-            const c2Y = centerY - (dim.end.y + ny * offset) * mmPerMeter;
+          const s1X = centerX + resolved.start.x * mmPerMeter;
+          const s1Y = centerY - resolved.start.y * mmPerMeter;
+          const s2X = centerX + resolved.end.x * mmPerMeter;
+          const s2Y = centerY - resolved.end.y * mmPerMeter;
+          const c1X = centerX + (resolved.start.x + nx * offset) * mmPerMeter;
+          const c1Y = centerY - (resolved.start.y + ny * offset) * mmPerMeter;
+          const c2X = centerX + (resolved.end.x + nx * offset) * mmPerMeter;
+          const c2Y = centerY - (resolved.end.y + ny * offset) * mmPerMeter;
 
-            doc.setLineWidth(0.2);
-            doc.setDrawColor(0, 100, 160);
-            doc.line(c1X, c1Y, c2X, c2Y);
+          if (isColored) doc.setDrawColor(0, 100, 160);
+          else doc.setDrawColor(15, 23, 42);
 
-            // Ticks a 45°
-            doc.setLineWidth(0.4);
-            doc.line(c1X - 1.2, c1Y + 1.2, c1X + 1.2, c1Y - 1.2);
-            doc.line(c2X - 1.2, c2Y + 1.2, c2X + 1.2, c2Y - 1.2);
+          // Linhas de chamada (extensão)
+          const extDx = c1X - s1X;
+          const extDy = c1Y - s1Y;
+          const extLen = Math.hypot(extDx, extDy) || 1;
+          const extUx = extDx / extLen;
+          const extUy = extDy / extLen;
+          doc.setLineWidth(0.14);
+          doc.line(s1X + extUx * 0.5, s1Y + extUy * 0.5, c1X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c1Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
+          doc.line(s2X + extUx * 0.5, s2Y + extUy * 0.5, c2X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c2Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
 
-            // Texto sem 'm'
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(7);
-            doc.setTextColor(0, 80, 140);
-            doc.text(len.toFixed(2), (c1X + c2X) / 2, (c1Y + c2Y) / 2 - 1.2, { align: 'center' });
-          });
+          // Linha principal da cota
+          doc.setLineWidth(0.2);
+          doc.line(c1X, c1Y, c2X, c2Y);
 
-        // Tags de Cômodos com Área m² (ponto interno garantido para ambientes em L/U)
+          // Ticks a 45°
+          const tk = PAPER_MM_SPEC.dimTick;
+          doc.setLineWidth(0.35);
+          doc.line(c1X - tk, c1Y + tk, c1X + tk, c1Y - tk);
+          doc.line(c2X - tk, c2Y + tk, c2X + tk, c2Y - tk);
+
+          // Texto com anti-sobreposição + linha líder fina para trechos curtos
+          const labelStr = len.toFixed(2);
+          const layout = computeDimensionLabelLayout(
+            { x: c1X, y: c1Y },
+            { x: c2X, y: c2Y },
+            extUx,
+            extUy,
+            labelStr.length * (PAPER_MM_SPEC.dimFont * 0.62),
+            PAPER_MM_SPEC.dimTextOffset,
+            dIdx
+          );
+          if (layout.isTight) {
+            doc.setLineWidth(0.12);
+            doc.line(layout.leaderStart.x, layout.leaderStart.y, layout.leaderEnd.x, layout.leaderEnd.y);
+          }
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.dimFont));
+          if (isColored) doc.setTextColor(0, 80, 140);
+          else doc.setTextColor(15, 23, 42);
+          const degCCW = -((layout.angleRad * 180) / Math.PI);
+          doc.text(labelStr, layout.textX, layout.textY, { align: 'center', angle: degCCW });
+        });
+
+        // Tags de Cômodos com Área m² (calibração única ABNT NBR: 2.4mm / 2.0mm)
         vpRooms.forEach((room) => {
           if (room.polygon.length < 3) return;
           const lp = computeInteriorLabelPoint(room.polygon);
@@ -504,47 +792,48 @@ export const pdfExportService = {
           const tY = centerY - cy * mmPerMeter;
 
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(8);
-          doc.setTextColor(30, 30, 30);
-          doc.text(room.name.toUpperCase(), tX, tY, { align: 'center' });
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.roomTitleFont));
+          doc.setTextColor(20, 20, 20);
+          doc.text(room.name.toUpperCase(), tX, tY - 0.5, { align: 'center' });
 
           doc.setFont('helvetica', 'normal');
-          doc.setFontSize(7);
-          doc.setTextColor(50, 120, 50);
-          doc.text(`${room.areaM2.toFixed(2)} m²`, tX, tY + 3.5, { align: 'center' });
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.roomAreaFont));
+          if (isColored) doc.setTextColor(50, 120, 50);
+          else doc.setTextColor(55, 65, 81);
+          doc.text(`${room.areaM2.toFixed(2)} m²`, tX, tY + PAPER_MM_SPEC.roomLineGap - 0.4, { align: 'center' });
         });
 
-        // Cotas de Nível NBR 6492
+        // Cotas de Nível NBR 6492 (calibração única ABNT NBR: r=1.6mm, texto=2.0mm)
         vpSpotElevations.forEach((sp) => {
           const sx = centerX + sp.position.x * mmPerMeter;
           const sy = centerY - sp.position.y * mmPerMeter;
-          const r = 2.0;
+          const r = PAPER_MM_SPEC.spotRadius;
           doc.setDrawColor(20, 20, 20);
-          doc.setLineWidth(0.25);
+          doc.setLineWidth(0.22);
           doc.circle(sx, sy, r, 'S');
-          doc.line(sx - r - 1, sy, sx + r + 1, sy);
-          doc.line(sx, sy - r - 1, sx, sy + r + 1);
+          doc.line(sx - r - 0.7, sy, sx + r + 6.5, sy);
+          doc.line(sx, sy - r - 0.7, sx, sy + r + 0.7);
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(6);
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.spotFont));
           doc.setTextColor(20, 20, 20);
-          doc.text(formatElevationNBR(sp.elevation), sx + r + 1.8, sy + 0.9);
+          doc.text(formatElevationNBR(sp.elevation), sx + r + 0.9, sy - 0.45);
         });
 
-        // Textos Livres
+        // Textos Livres (calibração única ABNT NBR)
         vpTextNotes.forEach((tn) => {
           const tx = centerX + tn.position.x * mmPerMeter;
           const ty = centerY - tn.position.y * mmPerMeter;
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(Math.max(5.5, (tn.fontSize || 12) * 0.5));
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12)));
           doc.setTextColor(25, 25, 25);
           doc.text(tn.text, tx, ty);
         });
 
-        // Seta de Norte
+        // Seta de Norte (calibração única ABNT NBR: r=4.5mm)
         vpNorthArrows.forEach((na) => {
           const nxPos = centerX + na.position.x * mmPerMeter;
           const nyPos = centerY - na.position.y * mmPerMeter;
-          const r = 5.5 * (na.scale || 1);
+          const r = PAPER_MM_SPEC.northRadius * (na.scale || 1);
           const rad = -((na.rotation || 0) * Math.PI) / 180;
           const tipX = nxPos + Math.sin(rad) * r;
           const tipY = nyPos - Math.cos(rad) * r;
@@ -555,17 +844,411 @@ export const pdfExportService = {
 
           doc.setDrawColor(20, 20, 20);
           doc.setFillColor(20, 20, 20);
-          doc.setLineWidth(0.3);
+          doc.setLineWidth(0.28);
           doc.circle(nxPos, nyPos, r, 'S');
           doc.triangle(tipX, tipY, baseRX, baseRY, nxPos, nyPos, 'F');
           doc.triangle(tipX, tipY, baseLX, baseLY, nxPos, nyPos, 'S');
 
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(7);
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.northFont));
           doc.setTextColor(20, 20, 20);
-          doc.text('N', nxPos + Math.sin(rad) * (r + 3.2), nyPos - Math.cos(rad) * (r + 3.2) + 1, { align: 'center' });
+          doc.text('N', nxPos + Math.sin(rad) * (r + 2.5), nyPos - Math.cos(rad) * (r + 2.5) + 0.8, { align: 'center' });
         });
+
+        // Linhas de Corte Normativas NBR / Revit com referência da Prancha (r=3.5mm)
+        (elements.sections || []).forEach((sec) => {
+          const dx = sec.end.x - sec.start.x;
+          const dy = sec.end.y - sec.start.y;
+          const sLen = Math.hypot(dx, dy);
+          if (sLen < 0.2) return;
+          const nx = -dy / sLen;
+          const ny = dx / sLen;
+          const dir = sec.direction ?? 1;
+          const lookX = nx * dir;
+          const lookY = ny * dir;
+          const x1 = centerX + sec.start.x * mmPerMeter;
+          const y1 = centerY - sec.start.y * mmPerMeter;
+          const x2 = centerX + sec.end.x * mmPerMeter;
+          const y2 = centerY - sec.end.y * mmPerMeter;
+          const secRef = resolveSectionSheetReference(sec, allSheets);
+
+          if (isColored) {
+            doc.setDrawColor(190, 24, 93);
+            doc.setFillColor(190, 24, 93);
+            doc.setTextColor(190, 24, 93);
+          } else {
+            doc.setDrawColor(15, 23, 42);
+            doc.setFillColor(15, 23, 42);
+            doc.setTextColor(15, 23, 42);
+          }
+          doc.setLineWidth(0.24);
+          doc.setLineDashPattern([3.2, 1.4, 0.7, 1.4], 0);
+          doc.line(x1, y1, x2, y2);
+          doc.setLineDashPattern([], 0);
+
+          const r = PAPER_MM_SPEC.sectionMarkerRadius;
+          const adx = lookX;
+          const ady = -lookY;
+          const px = -ady;
+          const py = adx;
+          [
+            { x: x1, y: y1 },
+            { x: x2, y: y2 },
+          ].forEach((pt) => {
+            const tipX = pt.x + adx * (r + 2.2);
+            const tipY = pt.y + ady * (r + 2.2);
+            const b1X = pt.x + adx * (r * 0.78) - px * 1.7;
+            const b1Y = pt.y + ady * (r * 0.78) - py * 1.7;
+            const b2X = pt.x + adx * (r * 0.78) + px * 1.7;
+            const b2Y = pt.y + ady * (r * 0.78) + py * 1.7;
+            if (isColored) doc.setFillColor(190, 24, 93);
+            else doc.setFillColor(15, 23, 42);
+            doc.triangle(tipX, tipY, b1X, b1Y, b2X, b2Y, 'F');
+            doc.setFillColor(255, 255, 255);
+            doc.setLineWidth(0.32);
+            doc.circle(pt.x, pt.y, r, 'FD');
+            doc.setLineWidth(0.2);
+            doc.line(pt.x - r + 0.4, pt.y, pt.x + r - 0.4, pt.y);
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.sectionTopFont));
+            doc.text(secRef.top, pt.x, pt.y - 0.7, { align: 'center' });
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.sectionBottomFont));
+            doc.text(secRef.bottom, pt.x, pt.y + 2.1, { align: 'center' });
+          });
+        });
+      } else if (vp.type === 'section' || vp.type === 'elevation') {
+        // Projeção Vetorial Ortográfica 2D Real para Cortes e Fachadas
+        const proj = computeOrthoViewProjection(vp.type, vp.targetId, elements, levels);
+        const { cu, cz, minU, maxU } = proj.bounds;
+        const originX = vpX + vpW / 2 - cu * mmPerMeter;
+        const originY = vpY + vpH / 2 + cz * mmPerMeter;
+
+        // Linhas de Nível NBR
+        proj.levelLines.forEach((lvl) => {
+          const y = originY - lvl.z * mmPerMeter;
+          const xL = originX + (minU - 0.5) * mmPerMeter;
+          const xR = originX + (maxU + 0.5) * mmPerMeter;
+          doc.setDrawColor(148, 163, 184);
+          doc.setLineWidth(0.15);
+          doc.setLineDashPattern([2.5, 1.2, 0.5, 1.2], 0);
+          doc.line(xL, y, xR, y);
+          doc.setLineDashPattern([], 0);
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(5);
+          doc.setTextColor(51, 65, 85);
+          doc.text(lvl.elevText, xR + 1.2, y + 0.8);
+        });
+
+        // Polígonos projetados (paredes cortadas/em vista, lajes, telhados inclinados, aberturas, blocos)
+        const parseHex = (hex: string): [number, number, number] => {
+          const clean = hex.replace('#', '');
+          if (clean.length !== 6) return [245, 247, 250];
+          return [
+            parseInt(clean.slice(0, 2), 16),
+            parseInt(clean.slice(2, 4), 16),
+            parseInt(clean.slice(4, 6), 16),
+          ];
+        };
+
+        proj.polygons.forEach((poly) => {
+          if (poly.points.length < 3) return;
+          const [fr, fg, fb] = isHidden
+            ? poly.isCut
+              ? [30, 41, 59]
+              : [255, 255, 255]
+            : parseHex(poly.fill);
+          const [sr, sg, sb] = isWire || isHidden ? [15, 23, 42] : parseHex(poly.stroke);
+          doc.setFillColor(fr, fg, fb);
+          doc.setDrawColor(sr, sg, sb);
+          doc.setLineWidth(Math.max(0.15, poly.strokeWidth * 0.55));
+          if (poly.dashed) doc.setLineDashPattern([1.5, 1.0], 0);
+          else doc.setLineDashPattern([], 0);
+
+          const p0 = poly.points[0];
+          const x0 = originX + p0.u * mmPerMeter;
+          const y0 = originY - p0.z * mmPerMeter;
+          const segs: [number, number][] = [];
+          for (let i = 1; i < poly.points.length; i++) {
+            const prev = poly.points[i - 1];
+            const curr = poly.points[i];
+            segs.push([(curr.u - prev.u) * mmPerMeter, -(curr.z - prev.z) * mmPerMeter]);
+          }
+          doc.lines(segs, x0, y0, [1, 1], isWire ? 'S' : 'FD', true);
+        });
+        doc.setLineDashPattern([], 0);
+
+        // Linhas internas (divisões de folhas de janelas/portas)
+        proj.lines.forEach((ln) => {
+          const [sr, sg, sb] = isWire || isHidden ? [15, 23, 42] : parseHex(ln.stroke);
+          doc.setDrawColor(sr, sg, sb);
+          doc.setLineWidth(Math.max(0.12, ln.strokeWidth * 0.55));
+          doc.line(
+            originX + ln.u1 * mmPerMeter,
+            originY - ln.z1 * mmPerMeter,
+            originX + ln.u2 * mmPerMeter,
+            originY - ln.z2 * mmPerMeter
+          );
+        });
+
+        // Tags de Ambientes cortados pela Linha de Corte (calibração única ABNT NBR)
+        proj.roomTags.forEach((rt) => {
+          const rx = originX + rt.u * mmPerMeter;
+          const ry = originY - rt.z * mmPerMeter;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.sectionRoomTitleFont));
+          doc.setTextColor(15, 23, 42);
+          doc.text(rt.name.toUpperCase(), rx, ry - 0.6, { align: 'center' });
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.sectionRoomAreaFont));
+          if (isColored) doc.setTextColor(22, 140, 65);
+          else doc.setTextColor(55, 65, 81);
+          doc.text(`${rt.areaM2.toFixed(0)} m²`, rx, ry + PAPER_MM_SPEC.sectionRoomLineGap - 0.4, { align: 'center' });
+        });
+
+        // Cotas de Nível no Corte (NBR 6492 — calibração única)
+        proj.spotElevations.forEach((sp) => {
+          const sx = originX + sp.u * mmPerMeter;
+          const sy = originY - sp.z * mmPerMeter;
+          const r = PAPER_MM_SPEC.spotRadius;
+          doc.setDrawColor(15, 23, 42);
+          doc.setFillColor(255, 255, 255);
+          doc.setLineWidth(0.22);
+          doc.circle(sx, sy, r, 'FD');
+          doc.line(sx - r - 0.6, sy, sx + r + 6.5, sy);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.spotFont));
+          doc.setTextColor(15, 23, 42);
+          doc.text(formatElevationNBR(sp.elevation), sx + r + 0.9, sy - 0.45);
+        });
+
+        // Cotas do Corte (suportando cotas verticais, horizontais e inclinadas + anti-sobreposição!)
+        proj.dimensions.forEach((d, dIdx) => {
+          const du = d.end.x - d.start.x;
+          const dz = d.end.y - d.start.y;
+          const len = Math.hypot(du, dz);
+          if (len < 0.05) return;
+          const nu = -dz / len;
+          const nz = du / len;
+          const off = d.offset ?? 0.4;
+
+          const s1X = originX + d.start.x * mmPerMeter;
+          const s1Y = originY - d.start.y * mmPerMeter;
+          const s2X = originX + d.end.x * mmPerMeter;
+          const s2Y = originY - d.end.y * mmPerMeter;
+          const c1X = originX + (d.start.x + nu * off) * mmPerMeter;
+          const c1Y = originY - (d.start.y + nz * off) * mmPerMeter;
+          const c2X = originX + (d.end.x + nu * off) * mmPerMeter;
+          const c2Y = originY - (d.end.y + nz * off) * mmPerMeter;
+
+          const extDx = c1X - s1X;
+          const extDy = c1Y - s1Y;
+          const extLen = Math.hypot(extDx, extDy) || 1;
+          const extUx = extDx / extLen;
+          const extUy = extDy / extLen;
+
+          if (isColored) doc.setDrawColor(0, 100, 160);
+          else doc.setDrawColor(15, 23, 42);
+          doc.setLineWidth(0.14);
+          doc.line(s1X + extUx * 0.5, s1Y + extUy * 0.5, c1X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c1Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
+          doc.line(s2X + extUx * 0.5, s2Y + extUy * 0.5, c2X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c2Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
+
+          doc.setLineWidth(0.2);
+          doc.line(c1X, c1Y, c2X, c2Y);
+          const tk = PAPER_MM_SPEC.dimTick;
+          doc.setLineWidth(0.35);
+          doc.line(c1X - tk, c1Y + tk, c1X + tk, c1Y - tk);
+          doc.line(c2X - tk, c2Y + tk, c2X + tk, c2Y - tk);
+
+          const labelStr = len.toFixed(2);
+          const layout = computeDimensionLabelLayout(
+            { x: c1X, y: c1Y },
+            { x: c2X, y: c2Y },
+            extUx,
+            extUy,
+            labelStr.length * (PAPER_MM_SPEC.dimFont * 0.62),
+            PAPER_MM_SPEC.dimTextOffset,
+            dIdx
+          );
+          if (layout.isTight) {
+            doc.setLineWidth(0.12);
+            doc.line(layout.leaderStart.x, layout.leaderStart.y, layout.leaderEnd.x, layout.leaderEnd.y);
+          }
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.dimFont));
+          if (isColored) doc.setTextColor(0, 90, 150);
+          else doc.setTextColor(15, 23, 42);
+          const degCCW = -((layout.angleRad * 180) / Math.PI);
+          doc.text(labelStr, layout.textX, layout.textY, { align: 'center', angle: degCCW });
+        });
+      } else if (vp.type === 'sitePlan') {
+        // Projeção Vetorial 1:1 da Planta de Situação e Cobertura
+        const siteData = computeSitePlanData(elements, levels);
+        const sOriginX = vpX + vpW / 2 - siteData.bounds.cx * mmPerMeter;
+        const sOriginY = vpY + vpH / 2 + siteData.bounds.cy * mmPerMeter;
+
+        // Divisas do lote + medidas + rua + vizinhos
+        siteData.lots.forEach((lot) => {
+          doc.setDrawColor(15, 23, 42);
+          doc.setLineWidth(0.45);
+          doc.setLineDashPattern([3.5, 1.5, 0.7, 1.5], 0);
+          for (let i = 0; i < lot.polygon.length; i++) {
+            const p0 = lot.polygon[i];
+            const p1 = lot.polygon[(i + 1) % lot.polygon.length];
+            doc.line(
+              sOriginX + p0.x * mmPerMeter,
+              sOriginY - p0.y * mmPerMeter,
+              sOriginX + p1.x * mmPerMeter,
+              sOriginY - p1.y * mmPerMeter
+            );
+          }
+          doc.setLineDashPattern([], 0);
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(5.5);
+          doc.setTextColor(15, 23, 42);
+          lot.edges.forEach((e) => {
+            doc.text(e.lengthM.toFixed(2), sOriginX + e.mid.x * mmPerMeter, sOriginY - e.mid.y * mmPerMeter - 1, {
+              align: 'center',
+            });
+          });
+
+          const midTopX = sOriginX + ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter;
+          const midTopY = sOriginY - lot.bbox.maxY * mmPerMeter;
+          const midBotY = sOriginY - lot.bbox.minY * mmPerMeter;
+          const midLeftX = sOriginX + lot.bbox.minX * mmPerMeter;
+          const midRightX = sOriginX + lot.bbox.maxX * mmPerMeter;
+          const midY = sOriginY - ((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter;
+
+          if (lot.streetName) {
+            doc.setFontSize(6.5);
+            const sx = lot.streetSide === 'left' ? midLeftX - 7 : lot.streetSide === 'right' ? midRightX + 7 : midTopX;
+            const sy = lot.streetSide === 'bottom' ? midBotY + 6 : lot.streetSide === 'left' || lot.streetSide === 'right' ? midY : midTopY - 5;
+            doc.text(lot.streetName.toUpperCase(), sx, sy, { align: 'center' });
+          }
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(5.5);
+          if (lot.leftNeighbor) doc.text(lot.leftNeighbor, midLeftX - 2.5, midY, { align: 'right' });
+          if (lot.rightNeighbor) doc.text(lot.rightNeighbor, midRightX + 2.5, midY, { align: 'left' });
+        });
+
+        // Projeção tracejada das paredes do térreo
+        doc.setDrawColor(100, 116, 139);
+        doc.setLineWidth(0.25);
+        if (siteData.roofOverlays.length > 0) doc.setLineDashPattern([1.6, 1.0], 0);
+        siteData.footprintWalls.forEach((w) => {
+          doc.line(
+            sOriginX + w.start.x * mmPerMeter,
+            sOriginY - w.start.y * mmPerMeter,
+            sOriginX + w.end.x * mmPerMeter,
+            sOriginY - w.end.y * mmPerMeter
+          );
+        });
+        doc.setLineDashPattern([], 0);
+
+        // Coberturas / Telhados com cumeeiras, espigões e setas %
+        siteData.roofOverlays.forEach(({ overlay }) => {
+          doc.setDrawColor(15, 23, 42);
+          if (isColored) doc.setFillColor(254, 215, 170);
+          else doc.setFillColor(248, 250, 252);
+          doc.setLineWidth(0.4);
+          if (overlay.eavesPolygon.length >= 3) {
+            const p0 = overlay.eavesPolygon[0];
+            const segs: [number, number][] = [];
+            for (let i = 1; i < overlay.eavesPolygon.length; i++) {
+              const prev = overlay.eavesPolygon[i - 1];
+              const curr = overlay.eavesPolygon[i];
+              segs.push([(curr.x - prev.x) * mmPerMeter, -(curr.y - prev.y) * mmPerMeter]);
+            }
+            doc.lines(segs, sOriginX + p0.x * mmPerMeter, sOriginY - p0.y * mmPerMeter, [1, 1], isWire ? 'S' : 'FD', true);
+          }
+          doc.setLineWidth(0.3);
+          [...overlay.ridgeLines, ...overlay.hipLines].forEach((ln) => {
+            doc.line(
+              sOriginX + ln.start.x * mmPerMeter,
+              sOriginY - ln.start.y * mmPerMeter,
+              sOriginX + ln.end.x * mmPerMeter,
+              sOriginY - ln.end.y * mmPerMeter
+            );
+          });
+          overlay.slopeArrows.forEach((arr) => {
+            const ax = sOriginX + arr.start.x * mmPerMeter;
+            const ay = sOriginY - arr.start.y * mmPerMeter;
+            const bx = sOriginX + arr.end.x * mmPerMeter;
+            const by = sOriginY - arr.end.y * mmPerMeter;
+            doc.setLineWidth(0.25);
+            doc.line(ax, ay, bx, by);
+            doc.setFillColor(15, 23, 42);
+            doc.circle(bx, by, 0.55, 'F');
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(5);
+            doc.setTextColor(15, 23, 42);
+            doc.text(arr.label, (ax + bx) / 2, (ay + by) / 2 - 1, { align: 'center' });
+          });
+        });
+
+        // Infraestrutura externa (F.S, F.A, SUM., CX.1000L)
+        siteData.infraBlocks.forEach((b) => {
+          const cx = sOriginX + b.position.x * mmPerMeter;
+          const cy = sOriginY - b.position.y * mmPerMeter;
+          const r = Math.max(1.8, (b.width / 2) * mmPerMeter);
+          const cat = getBlockCatalogItem(b.blockType);
+          doc.setDrawColor(15, 23, 42);
+          doc.setLineWidth(0.3);
+          if (b.blockType === 'water_tank') doc.setLineDashPattern([1.2, 0.8], 0);
+          doc.circle(cx, cy, r, 'S');
+          doc.setLineDashPattern([], 0);
+          const tag = b.label || cat.shortTag;
+          if (tag) {
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(4.5);
+            doc.text(tag, cx, cy + 0.9, { align: 'center' });
+          }
+        });
+
+        // Recuos automáticos
+        siteData.setbacks.forEach((sb) => {
+          const ax = sOriginX + sb.p1.x * mmPerMeter;
+          const ay = sOriginY - sb.p1.y * mmPerMeter;
+          const bx = sOriginX + sb.p2.x * mmPerMeter;
+          const by = sOriginY - sb.p2.y * mmPerMeter;
+          doc.setDrawColor(0, 100, 160);
+          doc.setLineWidth(0.2);
+          doc.setLineDashPattern([1.2, 0.8], 0);
+          doc.line(ax, ay, bx, by);
+          doc.setLineDashPattern([], 0);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(5);
+          doc.setTextColor(0, 90, 150);
+          doc.text(sb.label, (ax + bx) / 2, (ay + by) / 2 - 0.8, { align: 'center' });
+        });
+
+        // Seta de Norte
+        const na = siteData.northArrow;
+        const nxPos = sOriginX + na.position.x * mmPerMeter;
+        const nyPos = sOriginY - na.position.y * mmPerMeter;
+        const nr = 4.5 * na.scale;
+        const nRad = -(na.rotation * Math.PI) / 180;
+        doc.setDrawColor(15, 23, 42);
+        doc.setFillColor(15, 23, 42);
+        doc.setLineWidth(0.3);
+        doc.circle(nxPos, nyPos, nr, 'S');
+        doc.triangle(
+          nxPos + Math.sin(nRad) * nr,
+          nyPos - Math.cos(nRad) * nr,
+          nxPos + Math.sin(nRad + 2.4) * (nr * 0.6),
+          nyPos - Math.cos(nRad + 2.4) * (nr * 0.6),
+          nxPos,
+          nyPos,
+          'F'
+        );
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6);
+        doc.setTextColor(15, 23, 42);
+        doc.text('N', nxPos + Math.sin(nRad) * (nr + 2.8), nyPos - Math.cos(nRad) * (nr + 2.8) + 0.8, { align: 'center' });
       }
+
+      doc.restoreGraphicsState();
 
       // Rótulo Técnico Inferior da Viewport (NBR 6492)
       const labelY = vpY + vpH + 7;
@@ -595,11 +1278,89 @@ export const pdfExportService = {
       doc.text(`ESCALA ${vp.scale}`, vpX + 11, labelY + 5);
     });
 
-    // 5. Quadro de Quantitativos Opcional (Tabela de Esquadrias e Ambientes)
+    // 5. Coluna Direita de Quadros Normativos acima do Carimbo (Quadro de Áreas + Fossa/Filtro/Sumidouro + Esquadrias)
+    let rightColCurY = topM + 12;
+    const rightColX = stampX;
+    const rightColW = stampWidth;
+
+    // 5A. QUADRO DE ÁREAS URBANÍSTICAS
+    if (sheet.showAreaSchedule) {
+      const urban = computeUrbanMetrics(elements, levels, projectInfo);
+      const startY = rightColCurY;
+      doc.setLineWidth(0.35);
+      doc.setDrawColor(15, 23, 42);
+      doc.setFillColor(245, 247, 250);
+      doc.rect(rightColX, rightColCurY, rightColW, 6.5, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('QUADRO DE ÁREAS', rightColX + rightColW / 2, rightColCurY + 4.5, { align: 'center' });
+      rightColCurY += 6.5;
+
+      const splitX = rightColX + rightColW * 0.62;
+      urban.rows.forEach((r) => {
+        doc.setLineWidth(0.25);
+        doc.line(rightColX, rightColCurY, rightColX + rightColW, rightColCurY);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.2);
+        doc.text(r.label, rightColX + 3, rightColCurY + 3.8);
+        doc.setFont('helvetica', 'normal');
+        doc.text(r.value, splitX + (rightColW * 0.38) / 2, rightColCurY + 3.8, { align: 'center' });
+        rightColCurY += 5.2;
+      });
+      doc.setLineWidth(0.35);
+      doc.rect(rightColX, startY, rightColW, rightColCurY - startY);
+      doc.line(splitX, startY + 6.5, splitX, rightColCurY);
+      rightColCurY += 8;
+    }
+
+    // 5B. TABELA FOSSA, FILTRO E SUMIDOURO
+    if (sheet.showSanitationSchedule) {
+      const sanRows = buildSanitationRows(projectInfo, elements.blocks);
+      const startY = rightColCurY;
+      doc.setLineWidth(0.35);
+      doc.setDrawColor(15, 23, 42);
+      doc.setFillColor(245, 247, 250);
+      doc.rect(rightColX, rightColCurY, rightColW, 6.5, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.2);
+      doc.setTextColor(15, 23, 42);
+      doc.text('FOSSA, FILTRO E SUMIDOURO', rightColX + rightColW / 2, rightColCurY + 4.5, { align: 'center' });
+      rightColCurY += 6.5;
+
+      const cols = [0, 0.17, 0.42, 0.56, 0.69, 0.83, 1.0].map((f) => rightColX + rightColW * f);
+      doc.setFillColor(248, 250, 252);
+      doc.rect(rightColX, rightColCurY, rightColW, 5.2, 'FD');
+      doc.setFontSize(5.8);
+      ['', 'CAPACIDADE', 'C', 'Ø', 'ALT.', 'VOL.'].forEach((h, i) => {
+        if (h) doc.text(h, (cols[i] + cols[i + 1]) / 2, rightColCurY + 3.6, { align: 'center' });
+      });
+      rightColCurY += 5.2;
+
+      sanRows.forEach((row) => {
+        doc.setLineWidth(0.25);
+        doc.line(rightColX, rightColCurY, rightColX + rightColW, rightColCurY);
+        const vals = [row.unit, row.spec.capacity, row.spec.length, row.spec.diameter, row.spec.height, row.spec.volume];
+        vals.forEach((v, i) => {
+          doc.setFont('helvetica', i === 0 || i === 5 ? 'bold' : 'normal');
+          doc.setFontSize(5.8);
+          doc.text(v, (cols[i] + cols[i + 1]) / 2, rightColCurY + 3.6, { align: 'center' });
+        });
+        rightColCurY += 5.2;
+      });
+      doc.setLineWidth(0.35);
+      doc.rect(rightColX, startY, rightColW, rightColCurY - startY);
+      for (let i = 1; i < cols.length - 1; i++) {
+        doc.line(cols[i], startY + 6.5, cols[i], rightColCurY);
+      }
+      rightColCurY += 8;
+    }
+
+    // 5C. Quadro de Quantitativos Opcional (Esquadrias)
     if (sheet.showSchedules) {
-      const schX = sheet.schedulePosition?.x ? leftM + sheet.schedulePosition.x : rightM - stampWidth;
-      const schY = sheet.schedulePosition?.y ? topM + sheet.schedulePosition.y : topM + 15;
-      const schW = stampWidth;
+      const schX = rightColX;
+      const schY = rightColCurY;
+      const schW = rightColW;
 
       doc.setLineWidth(0.35);
       doc.setDrawColor(30, 30, 30);
@@ -690,8 +1451,8 @@ export const pdfExportService = {
     }
 
     // Salva o PDF
-    const safeTitle = (sheet.stamp.projectTitle || 'Projeto_Fravit').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filename = `${safeTitle}_Prancha_${sheet.stamp.sheetNumber || '01'}.pdf`;
+    const safeTitle = (stamp.projectTitle || 'Projeto_Fravit').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const filename = `${safeTitle}_Prancha_${stamp.sheetNumber || '01'}.pdf`;
     doc.save(filename);
   },
 };

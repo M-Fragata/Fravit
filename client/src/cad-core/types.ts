@@ -56,6 +56,7 @@ export type ToolType =
   | 'detailLine'
   | 'filledRegion'
   | 'northArrow'
+  | 'siteBoundary'
   | 'section';
 
 export type DrawMode = 'line' | 'rectangle';
@@ -68,6 +69,7 @@ export type DoorCategory = 'Giro' | 'Dupla' | 'Correr' | 'Pivotante' | 'VaoLivre
 export type WindowCategory = 'Correr' | 'Basculante' | 'Fixo';
 export type HatchPattern = 'none' | 'ceramic45' | 'ceramic90' | 'diagonal' | 'grass' | 'concrete' | 'solid';
 export type DetailLineStyle = 'solid' | 'dashed' | 'dashdot';
+export type SurfaceKind = 'indoor' | 'paved' | 'permeable';
 export type BlockKind =
   | 'toilet'
   | 'sink'
@@ -213,6 +215,7 @@ export interface FloorElement {
   elevationOffset: number; // ex: 0.00 ou -0.05
   hatchPattern?: HatchPattern; // none | ceramic45 | ceramic90 | grass | concrete
   hatchSpacing?: number; // espaçamento em m (ex: 0.45m)
+  surfaceKind?: SurfaceKind; // indoor (construída) | paved (pavimentada) | permeable (permeável/grama)
   levelId: string;
   typeName?: string;
   material?: string;
@@ -358,6 +361,8 @@ export interface SpotElevationElement {
   autoCompute?: boolean;
   label?: string;
   levelId: string;
+  view?: 'plan' | 'section';
+  sectionId?: string;
 }
 
 export interface TextNoteElement {
@@ -390,6 +395,7 @@ export interface FilledRegionElement {
   spacing: number; // em metros (ex: 0.45m para cerâmica)
   color?: string;
   opacity?: number;
+  surfaceKind?: SurfaceKind; // indoor | paved | permeable (alimenta Quadro de Áreas)
   levelId: string;
 }
 
@@ -400,6 +406,47 @@ export interface NorthArrowElement {
   rotation: number; // graus (0 = Norte para cima/+Y)
   scale?: number;
   levelId: string;
+}
+
+export interface SiteBoundaryElement {
+  id: string;
+  type: 'siteBoundary';
+  polygon: Point2D[];
+  streetName?: string; // ex: "RUA GOVERNADOR LEONEL BRIZOLA"
+  streetSide?: 'top' | 'bottom' | 'left' | 'right';
+  leftNeighbor?: string; // ex: "LOTE 3"
+  rightNeighbor?: string; // ex: "LOTE 5"
+  backNeighbor?: string; // ex: "FUNDOS"
+  lotNumber?: string; // ex: "LOTE 4"
+  blockNumber?: string; // ex: "QUADRA 530"
+  levelId: string;
+}
+
+export interface SanitationUnitSpec {
+  capacity: string; // ex: "5 PESSOAS"
+  length: string; // C (m) ou "-"
+  diameter: string; // Ø (m)
+  height: string; // ALT. (m)
+  volume: string; // VOL. (ex: "1.413L")
+}
+
+export interface ProjectInfo {
+  municipalityHeader: string;
+  projectDescription: string;
+  clientName: string;
+  clientCpf: string;
+  authorName: string;
+  authorTitle: string;
+  authorRegistry: string;
+  address: string;
+  legalDeclaration: string;
+  defaultDate: string;
+  lotAreaOverrideM2?: number; // opcional se o usuário quiser informar a área de escritura manualmente
+  sanitation: {
+    septic: SanitationUnitSpec;
+    filter: SanitationUnitSpec;
+    soakaway: SanitationUnitSpec;
+  };
 }
 
 export type BIMElement =
@@ -420,6 +467,7 @@ export type BIMElement =
   | DetailLineElement
   | FilledRegionElement
   | NorthArrowElement
+  | SiteBoundaryElement
   | SectionElement;
 
 export interface BIMLevel {
@@ -432,28 +480,41 @@ export interface BIMLevel {
 export type SheetSize = 'A1' | 'A2' | 'A3' | 'A4';
 export type SheetOrientation = 'landscape' | 'portrait';
 export type ViewportScale = '1:25' | '1:50' | '1:100' | '1:200';
-export type ViewportType = 'plan' | 'section' | '3d';
+export type ViewportType = 'plan' | 'section' | 'elevation' | 'sitePlan' | '3d';
+export type VisualStyle = 'wireframe' | 'hiddenLine' | 'shaded' | 'consistentColors' | 'realistic';
+
+export interface ViewSettings {
+  scale: ViewportScale;
+  visualStyle: VisualStyle;
+}
 
 export interface SheetViewport {
   id: string;
   type: ViewportType;
-  targetId?: string; // id do level ou id da section
+  targetId?: string; // id do level, id da section ou direção da fachada ('south' | 'north' | 'east' | 'west')
   name: string;
   scale: ViewportScale;
-  x: number; // posição X na prancha em mm
-  y: number; // posição Y na prancha em mm
+  x: number; // posição X na prancha em mm (relativa à margem interna)
+  y: number; // posição Y na prancha em mm (relativa à margem interna)
   width: number; // largura da viewport em mm
   height: number; // altura da viewport em mm
 }
 
 export interface SheetStamp {
-  projectTitle: string;
-  clientName: string;
-  authorName: string;
-  sheetNumber: string; // ex: "01/01" ou "A101"
-  sheetTitle: string; // ex: "PLANTAS, CORTES E QUADROS"
-  date: string;
-  scale: string; // ex: "INDICADA"
+  projectTitle: string; // Objeto / descrição da obra (Bloco 3)
+  clientName: string; // Nome do Proprietário (Bloco 7)
+  authorName: string; // Nome do Autor / Responsável Técnico (Blocos 4 e 6)
+  sheetNumber: string; // Nº Prancha (ex: "ÚNICA" ou "01/01")
+  sheetTitle: string; // Plantas / Conteúdo da prancha (Bloco 2)
+  date: string; // Data (ex: "MAIO / 2026")
+  scale: string; // Escala (ex: "INDICADA")
+  // Campos adicionais do Carimbo Padrão Prefeitura (ABNT NBR 13142 - 185×287mm)
+  municipalityHeader?: string; // Órgão aprovador / Prefeitura (Bloco 1, ex: "PMM")
+  authorTitle?: string; // Título profissional (ex: "ENGENHEIRO CIVIL")
+  authorRegistry?: string; // Nº Registro CREA / CAU
+  address?: string; // Endereço completo do imóvel / obra
+  legalDeclaration?: string; // Declaração legal / termo de responsabilidade
+  clientCpf?: string; // CPF / CNPJ do proprietário
 }
 
 export interface Sheet {
@@ -464,12 +525,14 @@ export interface Sheet {
   stamp: SheetStamp;
   viewports: SheetViewport[];
   showSchedules: boolean;
+  showAreaSchedule?: boolean; // Quadro de Áreas Urbanísticas (TO, TP, Permeabilidade)
+  showSanitationSchedule?: boolean; // Tabela Fossa, Filtro e Sumidouro
   schedulePosition?: { x: number; y: number };
 }
 
 export interface OpenViewTab {
-  id: string; // ex: 'plan:lvl-ground', '3d', 'section:sec-1', 'elevation:south', 'sheet:sheet-1'
-  type: 'plan' | '3d' | 'section' | 'elevation' | 'sheet';
+  id: string; // ex: 'plan:lvl-ground', '3d', 'section:sec-1', 'elevation:south', 'sitePlan', 'sheet:sheet-1'
+  type: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet';
   targetId?: string;
   label: string;
 }

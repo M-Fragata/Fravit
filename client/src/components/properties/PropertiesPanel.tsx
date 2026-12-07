@@ -14,6 +14,7 @@ import type {
   WindowCategory,
   HatchPattern,
   DetailLineStyle,
+  SurfaceKind,
   BlockKind,
   ToolType,
   BIMElement,
@@ -32,8 +33,10 @@ import type {
   DetailLineElement,
   FilledRegionElement,
   NorthArrowElement,
+  SiteBoundaryElement,
   SectionElement,
 } from '../../cad-core/types';
+import { computePolygonAreaM2 } from '../../cad-core/geometry/urbanMetrics';
 import { getVerticalBounds, getLevelAbove } from '../../cad-core/geometry/levelUtils';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import { BLOCK_CATALOG, getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
@@ -68,6 +71,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   detailLine: 'Linhas de Detalhe',
   filledRegion: 'Hachuras / Regiões',
   northArrow: 'Seta de Norte',
+  siteBoundary: 'Terreno / Lote',
   section: 'Cortes',
 };
 
@@ -139,6 +143,7 @@ export const PropertiesPanel: React.FC = () => {
     ...elements.detailLines,
     ...elements.filledRegions,
     ...elements.northArrows,
+    ...(elements.siteBoundaries || []),
     ...elements.sections,
   ];
   const selectedIdSet = new Set(selectedElementIds);
@@ -172,6 +177,7 @@ export const PropertiesPanel: React.FC = () => {
   const selectedDetailLines = sameTypeSelected && selectedElement?.type === 'detailLine' ? (selectedElements as DetailLineElement[]) : [];
   const selectedFilledRegions = sameTypeSelected && selectedElement?.type === 'filledRegion' ? (selectedElements as FilledRegionElement[]) : [];
   const selectedNorthArrows = sameTypeSelected && selectedElement?.type === 'northArrow' ? (selectedElements as NorthArrowElement[]) : [];
+  const selectedSiteBoundaries = sameTypeSelected && selectedElement?.type === 'siteBoundary' ? (selectedElements as SiteBoundaryElement[]) : [];
   const selectedSections = sameTypeSelected && selectedElement?.type === 'section' ? (selectedElements as SectionElement[]) : [];
 
   // Categoria ativa (ou do conjunto selecionado do mesmo tipo, ou da ferramenta de desenho ativa)
@@ -862,6 +868,7 @@ export const PropertiesPanel: React.FC = () => {
           currentCategory === 'floor' ||
           currentCategory === 'roof' ||
           currentCategory === 'filledRegion' ||
+          currentCategory === 'siteBoundary' ||
           currentCategory === 'roomSeparator') && (
           <div
             style={{
@@ -1538,6 +1545,31 @@ export const PropertiesPanel: React.FC = () => {
                   <option value="concrete">Concreto / Cimentado</option>
                 </select>
               </div>
+
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Classificação Urbanística (Quadro de Áreas)
+                </label>
+                <select
+                  value={
+                    selectedFloors.length > 0
+                      ? getCommonString(selectedFloors, (f) => f.surfaceKind || (f.hatchPattern === 'grass' ? 'permeable' : 'indoor'))
+                      : (defaults.floor.surfaceKind || 'indoor')
+                  }
+                  onChange={(e) => {
+                    const sk = e.target.value as SurfaceKind;
+                    if (!sk) return;
+                    if (selectedFloors.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'floor', { surfaceKind: sk });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="indoor">Área Construída / Interna</option>
+                  <option value="paved">Área Pavimentada (Externa)</option>
+                  <option value="permeable">Área Permeável (Grama / Solo)</option>
+                </select>
+              </div>
             </>
           )}
 
@@ -1623,40 +1655,87 @@ export const PropertiesPanel: React.FC = () => {
 
               <div>
                 <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
-                  Orientação da Água / Cumeeira
-                </label>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  {[0, 90, 180, 270].map((deg) => {
-                    const curDeg =
+                  {(() => {
+                    const effStyle =
                       selectedRoofs.length > 0
-                        ? getCommonNumber(selectedRoofs, (r) => r.slopeDirectionDeg ?? 0, 0.5)
-                        : (defaults.roof?.slopeDirectionDeg ?? 0);
-                    const isAct = curDeg === deg;
-                    return (
-                      <button
-                        key={deg}
-                        onClick={() => {
-                          bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, { slopeDirectionDeg: deg });
-                          if (selectedRoofs.length > 0) {
-                            bimStore.updateElements(selectedCategoryIds, 'roof', { slopeDirectionDeg: deg });
-                          }
-                        }}
-                        style={{
-                          flex: 1,
-                          padding: '4px 0',
-                          fontSize: '11px',
-                          fontFamily: 'var(--font-mono)',
-                          borderRadius: '4px',
-                          background: isAct ? 'rgba(37, 99, 235, 0.25)' : 'var(--bg-main)',
-                          border: `1px solid ${isAct ? 'var(--cad-blue)' : 'var(--border-color)'}`,
-                          color: isAct ? 'var(--cad-cyan)' : 'var(--text-muted)',
-                        }}
-                      >
-                        {deg}°
-                      </button>
-                    );
-                  })}
-                </div>
+                        ? getCommonString(selectedRoofs, (r) => r.roofStyle || (r.pitch <= 3 ? 'flat' : 'hip'))
+                        : defaults.roof?.roofStyle || 'hip';
+                    return effStyle === 'shed'
+                      ? 'Direção da Queda (1 Água)'
+                      : effStyle === 'gable'
+                        ? 'Orientação da Cumeeira (2 Águas)'
+                        : 'Orientação do Caimento / Cumeeira';
+                  })()}
+                </label>
+                {(() => {
+                  const effStyle =
+                    selectedRoofs.length > 0
+                      ? getCommonString(selectedRoofs, (r) => r.roofStyle || (r.pitch <= 3 ? 'flat' : 'hip'))
+                      : defaults.roof?.roofStyle || 'hip';
+                  const curDeg =
+                    selectedRoofs.length > 0
+                      ? getCommonNumber(selectedRoofs, (r) => r.slopeDirectionDeg ?? 0, 0.5)
+                      : defaults.roof?.slopeDirectionDeg ?? 0;
+                  const dirOptions =
+                    effStyle === 'shed'
+                      ? [
+                          { deg: 0, label: '← Oeste', title: 'Água cai para a Esquerda (-X / 0°)' },
+                          { deg: 90, label: '↓ Sul', title: 'Água cai para Baixo (-Y / 90°)' },
+                          { deg: 180, label: '→ Leste', title: 'Água cai para a Direita (+X / 180°)' },
+                          { deg: 270, label: '↑ Norte', title: 'Água cai para Cima (+Y / 270°)' },
+                        ]
+                      : effStyle === 'gable'
+                        ? [
+                            { deg: 0, label: '↕ N–S', title: 'Cumeeira Vertical Norte-Sul (0°)' },
+                            { deg: 90, label: '↔ L–O', title: 'Cumeeira Horizontal Leste-Oeste (90°)' },
+                            { deg: 45, label: '⤢ 45°', title: 'Cumeeira Diagonal 45°' },
+                            { deg: 135, label: '⤡ 135°', title: 'Cumeeira Diagonal 135°' },
+                          ]
+                        : [
+                            { deg: 0, label: '0°', title: 'Orientação padrão 0°' },
+                            { deg: 90, label: '90°', title: 'Orientação 90°' },
+                            { deg: 180, label: '180°', title: 'Orientação 180°' },
+                            { deg: 270, label: '270°', title: 'Orientação 270°' },
+                          ];
+                  return (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+                        {dirOptions.map((opt) => {
+                          const isAct = curDeg === opt.deg;
+                          return (
+                            <button
+                              key={opt.deg}
+                              title={opt.title}
+                              onClick={() => {
+                                bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, {
+                                  slopeDirectionDeg: opt.deg,
+                                });
+                                if (selectedRoofs.length > 0) {
+                                  bimStore.updateElements(selectedCategoryIds, 'roof', { slopeDirectionDeg: opt.deg });
+                                }
+                              }}
+                              style={{
+                                padding: '5px 2px',
+                                fontSize: '10.5px',
+                                fontWeight: isAct ? 700 : 500,
+                                borderRadius: '4px',
+                                background: isAct ? 'rgba(37, 99, 235, 0.25)' : 'var(--bg-main)',
+                                border: `1px solid ${isAct ? 'var(--cad-blue)' : 'var(--border-color)'}`,
+                                color: isAct ? 'var(--cad-cyan)' : 'var(--text-muted)',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div style={{ fontSize: '10px', color: 'var(--text-dim)', marginTop: 4 }}>
+                        Atalho: pressione <strong>[Espaço]</strong> com o telhado selecionado para girar 90°.
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <div>
@@ -1685,6 +1764,117 @@ export const PropertiesPanel: React.FC = () => {
                   }}
                   style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
                 />
+              </div>
+            </>
+          )}
+
+          {/* Propriedades do Terreno / Lote */}
+          {currentCategory === 'siteBoundary' && (
+            <>
+              {selectedSiteBoundaries.length > 0 && (
+                <div
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 4,
+                    background: 'rgba(16, 185, 129, 0.12)',
+                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: '#34d399',
+                  }}
+                >
+                  Área do Terreno: {computePolygonAreaM2(selectedSiteBoundaries[0].polygon).toFixed(2)} m²
+                </div>
+              )}
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Nome da Rua / Logradouro
+                </label>
+                <input
+                  type="text"
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetName || '')
+                      : defaults.siteBoundary.streetName
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    bimStore.setSiteBoundaryDefaults({ streetName: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetName: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Lado da Testada (Rua)
+                </label>
+                <select
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetSide || 'top')
+                      : defaults.siteBoundary.streetSide
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value as 'top' | 'bottom' | 'left' | 'right';
+                    bimStore.setSiteBoundaryDefaults({ streetSide: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetSide: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="top">Superior (Norte / +Y)</option>
+                  <option value="bottom">Inferior (Sul / -Y)</option>
+                  <option value="left">Esquerda (Oeste / -X)</option>
+                  <option value="right">Direita (Leste / +X)</option>
+                </select>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Esq.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.leftNeighbor || '')
+                        : defaults.siteBoundary.leftNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ leftNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { leftNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Dir.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.rightNeighbor || '')
+                        : defaults.siteBoundary.rightNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ rightNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { rightNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
               </div>
             </>
           )}
@@ -2428,6 +2618,141 @@ export const PropertiesPanel: React.FC = () => {
                   style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
                 />
               </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Classificação no Quadro de Áreas
+                </label>
+                <select
+                  value={
+                    selectedFilledRegions.length > 0
+                      ? getCommonString(selectedFilledRegions, (f) => f.surfaceKind || (f.pattern === 'grass' ? 'permeable' : 'indoor'))
+                      : (defaults.filledRegion.surfaceKind || 'indoor')
+                  }
+                  onChange={(e) => {
+                    const sk = e.target.value as SurfaceKind;
+                    if (!sk) return;
+                    if (selectedFilledRegions.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'filledRegion', { surfaceKind: sk });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="indoor">Apenas Hachura / Interna</option>
+                  <option value="paved">Área Pavimentada</option>
+                  <option value="permeable">Área Permeável (Grama / Solo)</option>
+                </select>
+              </div>
+            </>
+          )}
+
+          {/* Propriedades do Terreno / Lote */}
+          {currentCategory === 'siteBoundary' && (
+            <>
+              {selectedSiteBoundaries.length > 0 && (
+                <div
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 4,
+                    background: 'rgba(16, 185, 129, 0.12)',
+                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: '#34d399',
+                  }}
+                >
+                  Área do Terreno: {computePolygonAreaM2(selectedSiteBoundaries[0].polygon).toFixed(2)} m²
+                </div>
+              )}
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Nome da Rua / Logradouro
+                </label>
+                <input
+                  type="text"
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetName || '')
+                      : defaults.siteBoundary.streetName
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    bimStore.setSiteBoundaryDefaults({ streetName: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetName: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Lado da Testada (Rua)
+                </label>
+                <select
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetSide || 'top')
+                      : defaults.siteBoundary.streetSide
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value as 'top' | 'bottom' | 'left' | 'right';
+                    bimStore.setSiteBoundaryDefaults({ streetSide: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetSide: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="top">Superior (Norte / +Y)</option>
+                  <option value="bottom">Inferior (Sul / -Y)</option>
+                  <option value="left">Esquerda (Oeste / -X)</option>
+                  <option value="right">Direita (Leste / +X)</option>
+                </select>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Esq.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.leftNeighbor || '')
+                        : defaults.siteBoundary.leftNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ leftNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { leftNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Dir.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.rightNeighbor || '')
+                        : defaults.siteBoundary.rightNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ rightNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { rightNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
+              </div>
             </>
           )}
 
@@ -2493,6 +2818,141 @@ export const PropertiesPanel: React.FC = () => {
                   }}
                   style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
                 />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Classificação no Quadro de Áreas
+                </label>
+                <select
+                  value={
+                    selectedFilledRegions.length > 0
+                      ? getCommonString(selectedFilledRegions, (f) => f.surfaceKind || (f.pattern === 'grass' ? 'permeable' : 'indoor'))
+                      : (defaults.filledRegion.surfaceKind || 'indoor')
+                  }
+                  onChange={(e) => {
+                    const sk = e.target.value as SurfaceKind;
+                    if (!sk) return;
+                    if (selectedFilledRegions.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'filledRegion', { surfaceKind: sk });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="indoor">Apenas Hachura / Interna</option>
+                  <option value="paved">Área Pavimentada</option>
+                  <option value="permeable">Área Permeável (Grama / Solo)</option>
+                </select>
+              </div>
+            </>
+          )}
+
+          {/* Propriedades do Terreno / Lote */}
+          {currentCategory === 'siteBoundary' && (
+            <>
+              {selectedSiteBoundaries.length > 0 && (
+                <div
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 4,
+                    background: 'rgba(16, 185, 129, 0.12)',
+                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: '#34d399',
+                  }}
+                >
+                  Área do Terreno: {computePolygonAreaM2(selectedSiteBoundaries[0].polygon).toFixed(2)} m²
+                </div>
+              )}
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Nome da Rua / Logradouro
+                </label>
+                <input
+                  type="text"
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetName || '')
+                      : defaults.siteBoundary.streetName
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    bimStore.setSiteBoundaryDefaults({ streetName: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetName: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                  Lado da Testada (Rua)
+                </label>
+                <select
+                  value={
+                    selectedSiteBoundaries.length > 0
+                      ? getCommonString(selectedSiteBoundaries, (s) => s.streetSide || 'top')
+                      : defaults.siteBoundary.streetSide
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value as 'top' | 'bottom' | 'left' | 'right';
+                    bimStore.setSiteBoundaryDefaults({ streetSide: val });
+                    if (selectedSiteBoundaries.length > 0) {
+                      bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { streetSide: val });
+                    }
+                  }}
+                  style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                >
+                  <option value="top">Superior (Norte / +Y)</option>
+                  <option value="bottom">Inferior (Sul / -Y)</option>
+                  <option value="left">Esquerda (Oeste / -X)</option>
+                  <option value="right">Direita (Leste / +X)</option>
+                </select>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Esq.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.leftNeighbor || '')
+                        : defaults.siteBoundary.leftNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ leftNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { leftNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: 3 }}>
+                    Lote Vizinho Dir.
+                  </label>
+                  <input
+                    type="text"
+                    value={
+                      selectedSiteBoundaries.length > 0
+                        ? getCommonString(selectedSiteBoundaries, (s) => s.rightNeighbor || '')
+                        : defaults.siteBoundary.rightNeighbor
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      bimStore.setSiteBoundaryDefaults({ rightNeighbor: val });
+                      if (selectedSiteBoundaries.length > 0) {
+                        bimStore.updateElements(selectedCategoryIds, 'siteBoundary', { rightNeighbor: val });
+                      }
+                    }}
+                    style={{ width: '100%', fontSize: '11px' }}
+                  />
+                </div>
               </div>
             </>
           )}

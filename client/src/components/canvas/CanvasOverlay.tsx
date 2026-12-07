@@ -22,8 +22,10 @@ import type {
   DetailLineElement,
   FilledRegionElement,
   NorthArrowElement,
+  SiteBoundaryElement,
   SectionElement,
 } from '../../cad-core/types';
+import { computePolygonAreaM2 } from '../../cad-core/geometry/urbanMetrics';
 import { findNearestHostWall } from '../../cad-core/geometry/wallGeometry';
 import { computeRoofOverlay2D } from '../../cad-core/geometry/roofGeometry';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
@@ -38,8 +40,16 @@ import {
   drawNorthArrow2D,
   drawOpeningTag2D,
   formatOpeningDimensionTag,
+  formatOpeningFractionTag,
+  resolveSectionSheetReference,
 } from '../../cad-core/geometry/annotations2D';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
+import {
+  resolveViewSettings,
+  getAnnotationScaleFactor,
+  PAPER_MM_SPEC,
+  paperMmToPx,
+} from '../../cad-core/geometry/viewDisplay';
 import {
   calculateStretchedWall,
   getConnectedWallAdjustments,
@@ -159,7 +169,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const state = useBIM();
-  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds, showOpeningTags } = state;
+  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds, showOpeningTags, viewSettings } = state;
+
+  // Escala da Vista (1:25, 1:50, 1:100, 1:200) e Estilo Visual (Revit) da Planta Ativa
+  const planViewCfg = resolveViewSettings(viewSettings, 'plan', activeLevelId);
+  const annotScale = getAnnotationScaleFactor(planViewCfg.scale);
+  const isMonoPlan = planViewCfg.visualStyle === 'hiddenLine';
+  const isWirePlan = planViewCfg.visualStyle === 'wireframe';
 
   // Isolamento estrito por pavimento na Planta 2D (Cortes são planos globais visíveis em todos os níveis)
   const levelWalls = elements.walls.filter((w) => w.levelId === activeLevelId);
@@ -174,11 +190,15 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const levelRooms = elements.rooms.filter((rm) => rm.levelId === activeLevelId);
   const levelSeparators = elements.roomSeparators.filter((s) => s.levelId === activeLevelId);
   const levelDimensions = elements.dimensions.filter((d) => d.levelId === activeLevelId);
-  const levelSpotElevations = elements.spotElevations.filter((sp) => sp.levelId === activeLevelId);
+  const levelSpotElevations = elements.spotElevations.filter(
+    (sp) => (!sp.view || sp.view === 'plan') && sp.levelId === activeLevelId
+  );
   const levelTextNotes = elements.textNotes.filter((tn) => tn.levelId === activeLevelId);
   const levelDetailLines = elements.detailLines.filter((dl) => dl.levelId === activeLevelId);
   const levelFilledRegions = elements.filledRegions.filter((fr) => fr.levelId === activeLevelId);
   const levelNorthArrows = elements.northArrows.filter((na) => na.levelId === activeLevelId);
+  // Terrenos/Lotes ficam sempre visíveis como referência global na planta
+  const allSiteBoundaries = elements.siteBoundaries || [];
 
   // Estados de desenho interativo
   const [drawingStart, setDrawingStart] = useState<Point2D | null>(null);
@@ -466,6 +486,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const snapped = currentSnapped?.point;
       const zoom = zoomRef.current;
       const rawWorld = rawWorldMouseRef.current;
+      // Escala real de papel (padrão Revit): 1 mm no papel = paperMmToPx(1, escala, zoom) pixels na tela
+      const pxPerMm = paperMmToPx(1, planViewCfg.scale, zoom);
 
       // ==========================================
       // I. ELEMENTOS BIM EXISTENTES (2D NBR)
@@ -474,14 +496,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       // A. Pisos Existentes (Hachura 45°/90°/Grama opcional + Preenchimento Sutil - Filtrado por Nível)
       levelFloors.forEach((fl) => {
         if (fl.polygon.length < 3) return;
-        if (fl.hatchPattern && fl.hatchPattern !== 'none') {
+        if (!isWirePlan && fl.hatchPattern && fl.hatchPattern !== 'none') {
           drawHatchPolygon2D(
             ctx,
             fl.polygon,
             fl.hatchPattern,
             fl.hatchSpacing || 0.45,
-            fl.hatchPattern === 'grass' ? '#22c55e' : '#38bdf8',
-            0.38,
+            isMonoPlan ? '#cbd5e1' : fl.hatchPattern === 'grass' ? '#22c55e' : '#38bdf8',
+            isMonoPlan ? 0.3 : 0.38,
             worldToScreen,
             zoom
           );
@@ -494,26 +516,110 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(pt.x, pt.y);
         }
         ctx.closePath();
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.3)';
+        if (!isWirePlan) {
+          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.04)' : 'rgba(56, 189, 248, 0.04)';
+          ctx.fill();
+        }
+        ctx.strokeStyle = isMonoPlan
+          ? 'rgba(226, 232, 240, 0.45)'
+          : isWirePlan
+            ? 'rgba(148, 163, 184, 0.55)'
+            : 'rgba(56, 189, 248, 0.3)';
         ctx.lineWidth = 1;
         ctx.stroke();
+      });
+
+      // A0. Terreno / Divisa do Lote (SiteBoundary — linha traço-ponto normativa com medidas das divisas e área)
+      allSiteBoundaries.forEach((sb) => {
+        if (sb.polygon.length < 3) return;
+        const isSel = selectedElementIds.includes(sb.id);
+        ctx.save();
+        ctx.beginPath();
+        const s0 = worldToScreen(sb.polygon[0].x, sb.polygon[0].y);
+        ctx.moveTo(s0.x, s0.y);
+        for (let i = 1; i < sb.polygon.length; i++) {
+          const si = worldToScreen(sb.polygon[i].x, sb.polygon[i].y);
+          ctx.lineTo(si.x, si.y);
+        }
+        ctx.closePath();
+        if (!isWirePlan) {
+          ctx.fillStyle = isSel
+            ? 'rgba(16, 185, 129, 0.08)'
+            : isMonoPlan
+              ? 'rgba(226, 232, 240, 0.02)'
+              : 'rgba(16, 185, 129, 0.03)';
+          ctx.fill();
+        }
+        ctx.setLineDash([12, 5, 2, 5]);
+        ctx.strokeStyle = isSel ? '#38bdf8' : isMonoPlan ? '#e2e8f0' : '#10b981';
+        ctx.lineWidth = isSel ? 2.6 : 1.8;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Cotas das divisas do terreno em cada aresta (escala real de papel, texto limpo sem caixinha)
+        const edgeFs = PAPER_MM_SPEC.siteEdgeFont * pxPerMm;
+        if (edgeFs >= 2.2) {
+          ctx.font = `700 ${edgeFs}px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#e2e8f0' : '#34d399';
+          for (let i = 0; i < sb.polygon.length; i++) {
+            const pA = sb.polygon[i];
+            const pB = sb.polygon[(i + 1) % sb.polygon.length];
+            const lenM = Math.hypot(pB.x - pA.x, pB.y - pA.y);
+            if (lenM < 0.2) continue;
+            const midS = worldToScreen((pA.x + pB.x) / 2, (pA.y + pB.y) / 2);
+            ctx.fillText(`${lenM.toFixed(2)}m`, midS.x, midS.y - edgeFs * 0.7);
+          }
+        }
+
+        // Rótulo do terreno (Rua + Área total — escala real de papel, limpo sem barra gigante)
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        sb.polygon.forEach((p) => {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        });
+        const badgeFs = PAPER_MM_SPEC.siteStreetFont * pxPerMm;
+        if (badgeFs >= 2.2) {
+          const areaM2 = computePolygonAreaM2(sb.polygon);
+          const topMid = worldToScreen((minX + maxX) / 2, maxY);
+          const badge = `${sb.streetName ? `${sb.streetName} • ` : ''}TERRENO ${areaM2.toFixed(2)} m²`;
+          ctx.font = `700 ${badgeFs}px "Inter", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          if (isSel) {
+            const bw = ctx.measureText(badge).width;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(topMid.x - bw / 2 - 4, topMid.y - badgeFs * 2.1, bw + 8, badgeFs * 1.45, 3);
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#f8fafc' : '#6ee7b7';
+          ctx.fillText(badge, topMid.x, topMid.y - badgeFs * 0.8);
+        }
+        ctx.restore();
       });
 
       // A2. Regiões Preenchidas / Hachuras 2D (Cerâmica 45°, Grama, Concreto, Sólido)
       levelFilledRegions.forEach((fr) => {
         if (fr.polygon.length < 3) return;
-        drawHatchPolygon2D(
-          ctx,
-          fr.polygon,
-          fr.pattern,
-          fr.spacing || 0.45,
-          fr.color || '#38bdf8',
-          fr.opacity ?? 0.45,
-          worldToScreen,
-          zoom
-        );
+        if (!isWirePlan) {
+          drawHatchPolygon2D(
+            ctx,
+            fr.polygon,
+            fr.pattern,
+            fr.spacing || 0.45,
+            isMonoPlan ? '#cbd5e1' : fr.color || '#38bdf8',
+            isMonoPlan ? Math.min(0.32, fr.opacity ?? 0.32) : fr.opacity ?? 0.45,
+            worldToScreen,
+            zoom
+          );
+        }
         ctx.save();
         ctx.beginPath();
         const f0 = worldToScreen(fr.polygon[0].x, fr.polygon[0].y);
@@ -523,7 +629,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(fi.x, fi.y);
         }
         ctx.closePath();
-        ctx.strokeStyle = fr.color || 'rgba(56, 189, 248, 0.55)';
+        ctx.strokeStyle = isMonoPlan ? '#cbd5e1' : fr.color || 'rgba(56, 189, 248, 0.55)';
         ctx.lineWidth = 1;
         ctx.stroke();
         ctx.restore();
@@ -562,16 +668,18 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(pt.x, pt.y);
         }
         ctx.closePath();
-        ctx.fillStyle = 'rgba(249, 115, 22, 0.05)';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(249, 115, 22, 0.72)';
+        if (!isWirePlan) {
+          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.04)' : 'rgba(249, 115, 22, 0.05)';
+          ctx.fill();
+        }
+        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(249, 115, 22, 0.72)';
         ctx.lineWidth = 1.4;
         ctx.setLineDash([7, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
 
         // Cumeeiras (traço contínuo forte)
-        ctx.strokeStyle = '#f97316';
+        ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f97316';
         ctx.lineWidth = 2;
         overlay.ridgeLines.forEach((ln) => {
           const s = worldToScreen(ln.start.x, ln.start.y);
@@ -583,7 +691,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // Espigões (4 águas)
-        ctx.strokeStyle = 'rgba(249, 115, 22, 0.78)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(249, 115, 22, 0.78)';
         ctx.lineWidth = 1.3;
         overlay.hipLines.forEach((ln) => {
           const s = worldToScreen(ln.start.x, ln.start.y);
@@ -604,8 +712,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           if (aLen < 10) return;
           const ang = Math.atan2(ady, adx);
 
-          ctx.strokeStyle = '#fb923c';
-          ctx.fillStyle = '#fb923c';
+          ctx.strokeStyle = isMonoPlan ? '#e2e8f0' : '#fb923c';
+          ctx.fillStyle = isMonoPlan ? '#e2e8f0' : '#fb923c';
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.moveTo(s.x, s.y);
@@ -613,7 +721,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.stroke();
 
           // Ponta da seta
-          const head = 6;
+          const head = Math.max(2, 1.4 * pxPerMm);
           ctx.beginPath();
           ctx.moveTo(e.x, e.y);
           ctx.lineTo(e.x - head * Math.cos(ang - 0.45), e.y - head * Math.sin(ang - 0.45));
@@ -623,11 +731,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           const mx = (s.x + e.x) / 2;
           const my = (s.y + e.y) / 2;
-          ctx.font = '700 10px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'bottom';
-          ctx.fillStyle = '#fdba74';
-          ctx.fillText(arrow.label, mx, my - 4);
+          const slopeFs = PAPER_MM_SPEC.roofSlopeFont * pxPerMm;
+          if (slopeFs >= 2.0) {
+            ctx.font = `700 ${slopeFs}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillStyle = isMonoPlan ? '#f8fafc' : '#fdba74';
+            ctx.fillText(arrow.label, mx, my - Math.max(1, 0.6 * pxPerMm));
+          }
         });
         ctx.restore();
       });
@@ -637,12 +748,16 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         const sc = worldToScreen(col.position.x, col.position.y);
         ctx.save();
         ctx.translate(sc.x, sc.y);
+        const colFill = isMonoPlan ? 'rgba(226, 232, 240, 0.28)' : 'rgba(148, 163, 184, 0.45)';
+        const colDiag = isMonoPlan ? '#cbd5e1' : 'rgba(56, 189, 248, 0.7)';
         if (col.shape === 'circular') {
           const rPx = Math.max(4, (col.width / 2) * zoom);
           ctx.beginPath();
           ctx.arc(0, 0, rPx, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-          ctx.fill();
+          if (!isWirePlan) {
+            ctx.fillStyle = colFill;
+            ctx.fill();
+          }
           ctx.strokeStyle = '#e2e8f0';
           ctx.lineWidth = 1.8;
           ctx.stroke();
@@ -653,14 +768,16 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.moveTo(0, -rPx * 0.6);
           ctx.lineTo(0, rPx * 0.6);
           ctx.lineWidth = 1;
-          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeStyle = colDiag;
           ctx.stroke();
         } else {
           ctx.rotate(-((col.rotation || 0) * Math.PI) / 180);
           const wPx = Math.max(6, col.width * zoom);
           const dPx = Math.max(6, col.depth * zoom);
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-          ctx.fillRect(-wPx / 2, -dPx / 2, wPx, dPx);
+          if (!isWirePlan) {
+            ctx.fillStyle = colFill;
+            ctx.fillRect(-wPx / 2, -dPx / 2, wPx, dPx);
+          }
           ctx.strokeStyle = '#e2e8f0';
           ctx.lineWidth = 1.8;
           ctx.strokeRect(-wPx / 2, -dPx / 2, wPx, dPx);
@@ -670,7 +787,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(wPx / 2, dPx / 2);
           ctx.moveTo(wPx / 2, -dPx / 2);
           ctx.lineTo(-wPx / 2, dPx / 2);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.strokeStyle = colDiag;
           ctx.lineWidth = 0.9;
           ctx.stroke();
         }
@@ -776,7 +893,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const l2s = worldToScreen(doorCx - ux * (halfW * 0.15) - perpX * off, doorCy - uy * (halfW * 0.15) - perpY * off);
           const l2e = worldToScreen(doorCx + ux * halfW - perpX * off, doorCy + uy * halfW - perpY * off);
           ctx.save();
-          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#38bdf8';
           ctx.lineWidth = 2.2;
           ctx.beginPath();
           ctx.moveTo(l1s.x, l1s.y);
@@ -795,7 +912,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const tipLScr = worldToScreen(hLeft.x + perpX * (leafW * facingSign), hLeft.y + perpY * (leafW * facingSign));
           const tipRScr = worldToScreen(hRight.x + perpX * (leafW * facingSign), hRight.y + perpY * (leafW * facingSign));
 
-          ctx.strokeStyle = '#f59e0b';
+          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f59e0b';
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.moveTo(hLScr.x, hLScr.y);
@@ -806,7 +923,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           ctx.save();
           ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(245, 158, 11, 0.72)';
           ctx.lineWidth = 1.2;
           const endAngle = baseAngle + (Math.PI / 2) * facingSign;
           ctx.beginPath();
@@ -830,13 +947,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.beginPath();
           ctx.moveTo(hingeScreen.x, hingeScreen.y);
           ctx.lineTo(leafScreen.x, leafScreen.y);
-          ctx.strokeStyle = '#f59e0b';
+          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f59e0b';
           ctx.lineWidth = 2;
           ctx.stroke();
 
           ctx.save();
           ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.7)' : 'rgba(245, 158, 11, 0.7)';
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
@@ -854,15 +971,25 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.restore();
         }
 
-        // Tag automática NBR L/H da Porta (ex: 80/2.10)
-        if (showOpeningTags && door.showTag !== false && zoom >= 24) {
-          const tagOffsetM = host.thickness / 2 + 0.34;
+        // Tag automática NBR em fração vertical (ex: 80 / 2.10) — escala real de papel sem caixinha
+        if (showOpeningTags && door.showTag !== false) {
+          const tagOffsetM = host.thickness / 2 + 0.36;
           const tagWorld = {
             x: doorCx - perpX * tagOffsetM * facingSign,
             y: doorCy - perpY * tagOffsetM * facingSign,
           };
           const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
-          drawOpeningTag2D(ctx, worldToScreen(tagWorld.x, tagWorld.y), tag.main, undefined, '#f59e0b');
+          const frac = formatOpeningFractionTag(door.width, door.height, undefined, door.tagCode);
+          drawOpeningTag2D(
+            ctx,
+            worldToScreen(tagWorld.x, tagWorld.y),
+            tag.main,
+            undefined,
+            isMonoPlan ? '#e2e8f0' : '#f59e0b',
+            annotScale,
+            frac,
+            pxPerMm
+          );
         }
       });
 
@@ -891,7 +1018,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
         ctx.lineTo(p2.x, p2.y);
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#38bdf8';
         ctx.lineWidth = 2.5;
         ctx.stroke();
 
@@ -901,7 +1028,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const bp1 = worldToScreen(winCx - ux * halfW + perpX * proj, winCy - uy * halfW + perpY * proj);
           const bp2 = worldToScreen(winCx + ux * halfW + perpX * proj, winCy + uy * halfW + perpY * proj);
           ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.7)' : 'rgba(56, 189, 248, 0.7)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(p1.x, p1.y);
@@ -912,12 +1039,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
         ctx.restore();
 
-        // Tag automática NBR L/H + Peitoril da Janela (ex: 1.20/1.00 P=1.10)
-        if (showOpeningTags && win.showTag !== false && zoom >= 24) {
-          const tagOffsetM = host.thickness / 2 + 0.36;
+        // Tag automática NBR em fração vertical + Peitoril ao lado — escala real de papel sem caixinha
+        if (showOpeningTags && win.showTag !== false) {
+          const tagOffsetM = host.thickness / 2 + 0.38;
           const tagWorld = { x: winCx + perpX * tagOffsetM, y: winCy + perpY * tagOffsetM };
           const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
-          drawOpeningTag2D(ctx, worldToScreen(tagWorld.x, tagWorld.y), tag.main, tag.sub, '#38bdf8');
+          const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, win.tagCode);
+          drawOpeningTag2D(
+            ctx,
+            worldToScreen(tagWorld.x, tagWorld.y),
+            tag.main,
+            tag.sub,
+            isMonoPlan ? '#e2e8f0' : '#38bdf8',
+            annotScale,
+            frac,
+            pxPerMm
+          );
         }
       });
 
@@ -983,9 +1120,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           const midPt = computed.walkLine[Math.floor(computed.walkLine.length / 2)];
           const midScreen = worldToScreen(midPt.x, midPt.y);
-          ctx.font = '700 10px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText(`SOBE (${computed.stepsCount}d)`, midScreen.x, midScreen.y - 8);
+          const stairFs = PAPER_MM_SPEC.stairLabelFont * pxPerMm;
+          if (stairFs >= 2.0) {
+            ctx.font = `700 ${stairFs}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'center';
+            ctx.fillText(`SOBE (${computed.stepsCount}d)`, midScreen.x, midScreen.y - stairFs * 0.75);
+          }
         }
         ctx.restore();
       });
@@ -994,93 +1134,109 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       levelRooms.forEach((room) => {
         if (room.polygon.length < 3) return;
 
-        // Fundo do Ambiente
-        ctx.beginPath();
-        const start = worldToScreen(room.polygon[0].x, room.polygon[0].y);
-        ctx.moveTo(start.x, start.y);
-        for (let i = 1; i < room.polygon.length; i++) {
-          const pt = worldToScreen(room.polygon[i].x, room.polygon[i].y);
-          ctx.lineTo(pt.x, pt.y);
+        // Fundo do Ambiente (oculto em Estrutura de Arame e Linha Oculta P&B)
+        if (!isWirePlan && !isMonoPlan) {
+          ctx.beginPath();
+          const start = worldToScreen(room.polygon[0].x, room.polygon[0].y);
+          ctx.moveTo(start.x, start.y);
+          for (let i = 1; i < room.polygon.length; i++) {
+            const pt = worldToScreen(room.polygon[i].x, room.polygon[i].y);
+            ctx.lineTo(pt.x, pt.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(34, 197, 94, 0.05)';
+          ctx.fill();
         }
-        ctx.closePath();
-        ctx.fillStyle = 'rgba(34, 197, 94, 0.05)';
-        ctx.fill();
 
         const labelPt = computeInteriorLabelPoint(room.polygon);
         const tagScreen = worldToScreen(labelPt.x, labelPt.y);
 
-        // Tag Revit / NBR do Ambiente
-        const title = room.name.toUpperCase();
-        const areaStr = `${room.areaM2.toFixed(2)} m²`;
+        // Tag Revit / NBR do Ambiente (escala real de papel, texto limpo sem caixinha — destaque apenas ao selecionar)
+        const titleFs = PAPER_MM_SPEC.roomTitleFont * pxPerMm;
+        const areaFs = PAPER_MM_SPEC.roomAreaFont * pxPerMm;
+        if (titleFs >= 1.8) {
+          const title = room.name.toUpperCase();
+          const areaStr = `${room.areaM2.toFixed(2)} m²`;
+          const lineGap = PAPER_MM_SPEC.roomLineGap * pxPerMm;
+          const isSelRoom = selectedElementIds.includes(room.id);
 
-        ctx.font = '700 12px "Inter", sans-serif';
-        const titleW = ctx.measureText(title).width;
-        ctx.font = '600 11px "JetBrains Mono", monospace';
-        const areaW = ctx.measureText(areaStr).width;
-        const boxW = Math.max(titleW, areaW) + 24;
-        const boxH = 40;
+          ctx.save();
+          if (isSelRoom) {
+            ctx.font = `700 ${titleFs}px "Inter", sans-serif`;
+            const titleW = ctx.measureText(title).width;
+            ctx.font = `700 ${areaFs}px "JetBrains Mono", monospace`;
+            const areaW = ctx.measureText(areaStr).width;
+            const bw = Math.max(titleW, areaW) + titleFs * 1.1;
+            const bh = titleFs + areaFs + lineGap * 0.8;
+            ctx.fillStyle = 'rgba(37, 99, 235, 0.2)';
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(tagScreen.x - bw / 2, tagScreen.y - bh / 2, bw, bh, 3);
+            ctx.fill();
+            ctx.stroke();
+          }
 
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-        ctx.strokeStyle = '#22c55e'; // Verde de ambiente
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.roundRect(tagScreen.x - boxW / 2, tagScreen.y - boxH / 2, boxW, boxH, 6);
-        ctx.fill();
-        ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = isSelRoom ? '#38bdf8' : '#f8fafc';
+          ctx.font = `700 ${titleFs}px "Inter", sans-serif`;
+          ctx.fillText(title, tagScreen.x, tagScreen.y - lineGap * 0.45);
 
-        ctx.fillStyle = '#f8fafc';
-        ctx.font = '700 11px "Inter", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(title, tagScreen.x, tagScreen.y - 4);
-
-        ctx.fillStyle = '#22c55e';
-        ctx.font = '700 10px "JetBrains Mono", monospace';
-        ctx.fillText(areaStr, tagScreen.x, tagScreen.y + 12);
+          ctx.fillStyle = isSelRoom ? '#93c5fd' : isMonoPlan ? '#cbd5e1' : '#4ade80';
+          ctx.font = `700 ${areaFs}px "JetBrains Mono", monospace`;
+          ctx.fillText(areaStr, tagScreen.x, tagScreen.y + lineGap * 0.5);
+          ctx.restore();
+        }
       });
 
-      // G2. Cotas de Nível 2D (Spot Elevations NBR 6492)
+      // G2. Cotas de Nível 2D (Spot Elevations NBR 6492 — escala real de papel)
       levelSpotElevations.forEach((sp) => {
         drawSpotElevation2D(ctx, sp.position, sp.elevation, worldToScreen, {
           selected: selectedElementIds.includes(sp.id),
           label: sp.label,
+          pxPerMm,
         });
       });
 
-      // G3. Textos / Notas Livres 2D
+      // G3. Textos / Notas Livres 2D (escala real de papel)
       levelTextNotes.forEach((tn) => {
+        const fSize = PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12) * pxPerMm;
+        if (fSize < 1.8) return;
         const sc = worldToScreen(tn.position.x, tn.position.y);
         const isSel = selectedElementIds.includes(tn.id);
         ctx.save();
         ctx.translate(sc.x, sc.y);
         if (tn.rotation) ctx.rotate(-(tn.rotation * Math.PI) / 180);
-        const fSize = Math.max(9, tn.fontSize || 12);
         ctx.font = `700 ${fSize}px "Inter", sans-serif`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         const lines = (tn.text || 'TEXTO').split('\n');
         const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width));
-        const totalH = lines.length * (fSize + 4);
+        const lineStep = fSize * 1.25;
+        const totalH = lines.length * lineStep;
         if (isSel) {
           ctx.fillStyle = 'rgba(37, 99, 235, 0.22)';
           ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 1.2;
+          ctx.lineWidth = 1.1;
           ctx.beginPath();
-          ctx.roundRect(-6, -totalH / 2 - 4, maxW + 12, totalH + 8, 4);
+          ctx.roundRect(-4, -totalH / 2 - 3, maxW + 8, totalH + 6, 3);
           ctx.fill();
           ctx.stroke();
         }
-        ctx.fillStyle = isSel ? '#38bdf8' : tn.color || '#f8fafc';
+        ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#f8fafc' : tn.color || '#f8fafc';
         lines.forEach((line, idx) => {
-          const yOff = (idx - (lines.length - 1) / 2) * (fSize + 4);
+          const yOff = (idx - (lines.length - 1) / 2) * lineStep;
           ctx.fillText(line, 0, yOff);
         });
         ctx.restore();
       });
 
-      // G4. Setas de Norte 2D (Compass / North Arrows)
+      // G4. Setas de Norte 2D (Compass / North Arrows — escala real de papel)
       levelNorthArrows.forEach((na) => {
         drawNorthArrow2D(ctx, na.position, na.rotation, na.scale || 1, worldToScreen, {
           selected: selectedElementIds.includes(na.id),
+          pxPerMm,
         });
       });
 
@@ -1100,7 +1256,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
       levelDimensions
         .filter((dim) => !dim.view || dim.view === 'plan')
-        .forEach((dim) => {
+        .forEach((dim, dimIdx) => {
           const resolved = resolveDimensionPoints(dim, levelWalls);
           if (!resolved.valid) return;
 
@@ -1132,8 +1288,10 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             (dim.startRef?.wallId === singleSelWallId || dim.endRef?.wallId === singleSelWallId);
 
           drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
-            color: isDrivingForSelectedWall ? '#60a5fa' : '#38bdf8',
+            color: isDrivingForSelectedWall ? '#60a5fa' : isMonoPlan ? '#e2e8f0' : '#38bdf8',
             textColor: isDrivingForSelectedWall ? '#93c5fd' : '#f8fafc',
+            pxPerMm,
+            staggerIndex: dimIdx,
           });
 
           // Driving Dimension (Revit): quando uma parede vinculada está selecionada, o valor da cota permanente fica clicável/editável!
@@ -1211,10 +1369,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.save();
 
         // 1. Linha de Corte Traço-Ponto
+        const secAccent = isMonoPlan ? '#e2e8f0' : '#ec4899';
         ctx.beginPath();
         ctx.moveTo(s1.x, s1.y);
         ctx.lineTo(s2.x, s2.y);
-        ctx.strokeStyle = '#ec4899';
+        ctx.strokeStyle = secAccent;
         ctx.lineWidth = 1.8;
         ctx.setLineDash([14, 4, 3, 4]); // Traço-ponto NBR
         ctx.stroke();
@@ -1233,16 +1392,20 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.lineTo(f1.x, f1.y);
         ctx.lineTo(f2.x, f2.y);
         ctx.lineTo(s2.x, s2.y);
-        ctx.strokeStyle = 'rgba(236, 72, 153, 0.25)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.25)' : 'rgba(236, 72, 153, 0.25)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // 3. Símbolos de Ponta Normatizados NBR (Círculo + Letra + Seta de Visão)
-        const letterMatch = sec.name.match(/[A-Za-z]/);
-        const letter = letterMatch ? letterMatch[0].toUpperCase() : 'A';
-        const radius = 13;
+        // 3. Símbolos de Ponta Normatizados NBR / Revit em escala real de papel (4 / A101 + Seta de Visão)
+        const secRef = resolveSectionSheetReference(sec, state.sheets);
+        const radius = PAPER_MM_SPEC.sectionMarkerRadius * pxPerMm;
+        const arrowTipOffset = 2.2 * pxPerMm;
+        const arrowHalfBase = 1.65 * pxPerMm;
+        const topFs = PAPER_MM_SPEC.sectionTopFont * pxPerMm;
+        const botFs = PAPER_MM_SPEC.sectionBottomFont * pxPerMm;
+        const secStrokeW = Math.max(0.7, Math.min(2.0, 0.28 * pxPerMm));
 
         // Sentido da seta na tela (Y da tela é invertido em relação a mundo)
         const arrowDirX = lookNx;
@@ -1250,39 +1413,53 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         const perpX = -arrowDirY;
         const perpY = arrowDirX;
 
-        [s1, s2].forEach((pt) => {
-          // Círculo
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-          ctx.fillStyle = '#0f172a';
-          ctx.fill();
-          ctx.strokeStyle = '#ec4899';
-          ctx.lineWidth = 2;
-          ctx.stroke();
+        if (radius >= 2.0) {
+          [s1, s2].forEach((pt) => {
+            // Seta de Sentido de Visão
+            const tipX = pt.x + arrowDirX * (radius + arrowTipOffset);
+            const tipY = pt.y + arrowDirY * (radius + arrowTipOffset);
+            const baseLeftX = pt.x + arrowDirX * (radius * 0.82) - perpX * arrowHalfBase;
+            const baseLeftY = pt.y + arrowDirY * (radius * 0.82) - perpY * arrowHalfBase;
+            const baseRightX = pt.x + arrowDirX * (radius * 0.82) + perpX * arrowHalfBase;
+            const baseRightY = pt.y + arrowDirY * (radius * 0.82) + perpY * arrowHalfBase;
 
-          // Seta de Sentido de Visão
-          const tipX = pt.x + arrowDirX * (radius + 9);
-          const tipY = pt.y + arrowDirY * (radius + 9);
-          const baseLeftX = pt.x + arrowDirX * radius - perpX * 6;
-          const baseLeftY = pt.y + arrowDirY * radius - perpY * 6;
-          const baseRightX = pt.x + arrowDirX * radius + perpX * 6;
-          const baseRightY = pt.y + arrowDirY * radius + perpY * 6;
+            ctx.beginPath();
+            ctx.moveTo(tipX, tipY);
+            ctx.lineTo(baseLeftX, baseLeftY);
+            ctx.lineTo(baseRightX, baseRightY);
+            ctx.closePath();
+            ctx.fillStyle = secAccent;
+            ctx.fill();
 
-          ctx.beginPath();
-          ctx.moveTo(tipX, tipY);
-          ctx.lineTo(baseLeftX, baseLeftY);
-          ctx.lineTo(baseRightX, baseRightY);
-          ctx.closePath();
-          ctx.fillStyle = '#ec4899';
-          ctx.fill();
+            // Círculo normativo dividido horizontalmente (Revit Callout)
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+            ctx.fillStyle = '#0f172a';
+            ctx.fill();
+            ctx.strokeStyle = secAccent;
+            ctx.lineWidth = secStrokeW;
+            ctx.stroke();
 
-          // Letra do Corte
-          ctx.fillStyle = '#ffffff';
-          ctx.font = '700 12px "Inter", sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(letter, pt.x, pt.y);
-        });
+            ctx.beginPath();
+            ctx.moveTo(pt.x - radius + secStrokeW, pt.y);
+            ctx.lineTo(pt.x + radius - secStrokeW, pt.y);
+            ctx.strokeStyle = secAccent;
+            ctx.lineWidth = Math.max(0.55, secStrokeW * 0.65);
+            ctx.stroke();
+
+            if (topFs >= 2.0) {
+              ctx.fillStyle = '#ffffff';
+              ctx.font = `700 ${topFs}px "Inter", sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(secRef.top, pt.x, pt.y - radius * 0.44);
+
+              ctx.fillStyle = secRef.isLinked ? '#cbd5e1' : '#94a3b8';
+              ctx.font = `700 ${botFs}px "JetBrains Mono", monospace`;
+              ctx.fillText(secRef.bottom, pt.x, pt.y + radius * 0.44);
+            }
+          });
+        }
 
         ctx.restore();
       });
@@ -1667,7 +1844,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
       }
 
-      // B. Ferramenta PORTA (Ghost Preview na Parede mais próxima do nível ativo)
+      // B. Ferramenta PORTA (Ghost Preview na Parede mais próxima do nível ativo — formato fiel por categoria)
       if (activeTool === 'door') {
         const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
@@ -1682,45 +1859,135 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const cx = host.projectedPoint.x;
           const cy = host.projectedPoint.y;
           const halfW = defaults.door.width / 2;
-
-          const isLeftHinge = !doorFlipHand;
-          const hingeX = isLeftHinge ? cx - ux * halfW : cx + ux * halfW;
-          const hingeY = isLeftHinge ? cy - uy * halfW : cy + uy * halfW;
-          const hingeScreen = worldToScreen(hingeX, hingeY);
-
           const facingSign = doorFlipFacing ? -1 : 1;
-          const leafEndX = hingeX + perpX * (defaults.door.width * facingSign);
-          const leafEndY = hingeY + perpY * (defaults.door.width * facingSign);
-          const leafScreen = worldToScreen(leafEndX, leafEndY);
-
-          // Folha da Porta Preview
-          ctx.beginPath();
-          ctx.moveTo(hingeScreen.x, hingeScreen.y);
-          ctx.lineTo(leafScreen.x, leafScreen.y);
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 3;
-          ctx.stroke();
-
-          // Arco de Giro Preview
-          ctx.save();
-          ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
+          const doorCat = defaults.door.category || 'Giro';
           const baseAngle = Math.atan2(uy, ux);
-          const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
-          const endAngle = baseAngle + (Math.PI / 2) * facingSign;
-          const anticlockwise = isLeftHinge ? facingSign > 0 : facingSign < 0;
-          ctx.arc(
-            hingeScreen.x,
-            hingeScreen.y,
-            defaults.door.width * zoom,
-            -startAngle,
-            -endAngle,
-            anticlockwise
-          );
+          const centerScreen = worldToScreen(cx, cy);
+
+          // Destaque sutil do vão sobre a parede durante o posicionamento
+          const pOpenStart = worldToScreen(cx - ux * halfW, cy - uy * halfW);
+          const pOpenEnd = worldToScreen(cx + ux * halfW, cy + uy * halfW);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(11, 17, 32, 0.88)';
+          ctx.lineWidth = Math.max(4, host.wall.thickness * zoom + 1);
+          ctx.beginPath();
+          ctx.moveTo(pOpenStart.x, pOpenStart.y);
+          ctx.lineTo(pOpenEnd.x, pOpenEnd.y);
           ctx.stroke();
           ctx.restore();
+
+          let tipColor = '#f59e0b';
+          let tipText = 'Clique para fixar porta • [Espaço] 4 opções (lado / abertura)';
+
+          if (doorCat === 'VaoLivre') {
+            // Vão Livre / Passagem aberta: 2 linhas tracejadas de projeção de verga
+            const pA1 = worldToScreen(cx - ux * halfW + perpX * (host.wall.thickness / 2), cy - uy * halfW + perpY * (host.wall.thickness / 2));
+            const pB1 = worldToScreen(cx + ux * halfW + perpX * (host.wall.thickness / 2), cy + uy * halfW + perpY * (host.wall.thickness / 2));
+            const pA2 = worldToScreen(cx - ux * halfW - perpX * (host.wall.thickness / 2), cy - uy * halfW - perpY * (host.wall.thickness / 2));
+            const pB2 = worldToScreen(cx + ux * halfW - perpX * (host.wall.thickness / 2), cy + uy * halfW - perpY * (host.wall.thickness / 2));
+            ctx.save();
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(pA1.x, pA1.y);
+            ctx.lineTo(pB1.x, pB1.y);
+            ctx.moveTo(pA2.x, pA2.y);
+            ctx.lineTo(pB2.x, pB2.y);
+            ctx.stroke();
+            ctx.restore();
+            tipColor = '#cbd5e1';
+            tipText = `Vão Livre ${defaults.door.width.toFixed(2)}m • Clique para inserir`;
+          } else if (doorCat === 'Correr') {
+            // Porta de Correr: 2 folhas paralelas sobrepostas
+            const off = host.wall.thickness * 0.22;
+            const l1s = worldToScreen(cx - ux * halfW + perpX * off, cy - uy * halfW + perpY * off);
+            const l1e = worldToScreen(cx + ux * (halfW * 0.15) + perpX * off, cy + uy * (halfW * 0.15) + perpY * off);
+            const l2s = worldToScreen(cx - ux * (halfW * 0.15) - perpX * off, cy - uy * (halfW * 0.15) - perpY * off);
+            const l2e = worldToScreen(cx + ux * halfW - perpX * off, cy + uy * halfW - perpY * off);
+            ctx.save();
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2.6;
+            ctx.beginPath();
+            ctx.moveTo(l1s.x, l1s.y);
+            ctx.lineTo(l1e.x, l1e.y);
+            ctx.moveTo(l2s.x, l2s.y);
+            ctx.lineTo(l2e.x, l2e.y);
+            ctx.stroke();
+            ctx.restore();
+            tipColor = '#38bdf8';
+            tipText = `Porta de Correr ${defaults.door.width.toFixed(2)}m • Clique para inserir`;
+          } else if (doorCat === 'Dupla') {
+            // Porta / Portão Folha Dupla: 2 folhas de meia largura + 2 arcos de 90° opostos
+            const leafW = defaults.door.width / 2;
+            const hLeft = { x: cx - ux * halfW, y: cy - uy * halfW };
+            const hRight = { x: cx + ux * halfW, y: cy + uy * halfW };
+            const hLScr = worldToScreen(hLeft.x, hLeft.y);
+            const hRScr = worldToScreen(hRight.x, hRight.y);
+            const tipLScr = worldToScreen(hLeft.x + perpX * (leafW * facingSign), hLeft.y + perpY * (leafW * facingSign));
+            const tipRScr = worldToScreen(hRight.x + perpX * (leafW * facingSign), hRight.y + perpY * (leafW * facingSign));
+
+            ctx.save();
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 2.6;
+            ctx.beginPath();
+            ctx.moveTo(hLScr.x, hLScr.y);
+            ctx.lineTo(tipLScr.x, tipLScr.y);
+            ctx.moveTo(hRScr.x, hRScr.y);
+            ctx.lineTo(tipRScr.x, tipRScr.y);
+            ctx.stroke();
+
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 1.6;
+            const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+            ctx.beginPath();
+            ctx.arc(hLScr.x, hLScr.y, leafW * zoom, -baseAngle, -endAngle, facingSign > 0);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(hRScr.x, hRScr.y, leafW * zoom, -(baseAngle + Math.PI), -endAngle, facingSign < 0);
+            ctx.stroke();
+            ctx.restore();
+            tipText = 'Porta Dupla • Clique para fixar • [Espaço] inverter abertura';
+          } else {
+            // Porta de Giro / Pivotante (1 folha + arco 90°)
+            const isLeftHinge = !doorFlipHand;
+            const hingeX = isLeftHinge ? cx - ux * halfW : cx + ux * halfW;
+            const hingeY = isLeftHinge ? cy - uy * halfW : cy + uy * halfW;
+            const hingeScreen = worldToScreen(hingeX, hingeY);
+
+            const leafEndX = hingeX + perpX * (defaults.door.width * facingSign);
+            const leafEndY = hingeY + perpY * (defaults.door.width * facingSign);
+            const leafScreen = worldToScreen(leafEndX, leafEndY);
+
+            // Folha da Porta Preview
+            ctx.beginPath();
+            ctx.moveTo(hingeScreen.x, hingeScreen.y);
+            ctx.lineTo(leafScreen.x, leafScreen.y);
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            // Arco de Giro Preview
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
+            const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+            const anticlockwise = isLeftHinge ? facingSign > 0 : facingSign < 0;
+            ctx.arc(
+              hingeScreen.x,
+              hingeScreen.y,
+              defaults.door.width * zoom,
+              -startAngle,
+              -endAngle,
+              anticlockwise
+            );
+            ctx.stroke();
+            ctx.restore();
+          }
 
           // Cotas Temporárias do Revit: distâncias laterais até as extremidades/paredes adjacentes (com desconto da face interna)
           const doorHoverTempDims = computeApertureTempDimensions(
@@ -1747,24 +2014,26 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             });
           }
 
-          // Dica Flutuante
+          // Dica Flutuante centralizada no vão
+          ctx.save();
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          ctx.strokeStyle = '#f59e0b';
+          ctx.strokeStyle = tipColor;
           ctx.lineWidth = 1;
           ctx.font = '600 11px "Inter", sans-serif';
-          const tipText = 'Clique para fixar porta • [Espaço] 4 opções (lado / abertura)';
           const tipW = ctx.measureText(tipText).width;
           ctx.beginPath();
-          ctx.roundRect(hingeScreen.x - tipW / 2, hingeScreen.y - 36, tipW + 16, 22, 4);
+          ctx.roundRect(centerScreen.x - tipW / 2 - 8, centerScreen.y - 36, tipW + 16, 22, 4);
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = '#f59e0b';
+          ctx.fillStyle = tipColor;
           ctx.textAlign = 'center';
-          ctx.fillText(tipText, hingeScreen.x + 8, hingeScreen.y - 22);
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tipText, centerScreen.x, centerScreen.y - 25);
+          ctx.restore();
         }
       }
 
-      // C. Ferramenta JANELA (Ghost Preview na Parede do nível ativo)
+      // C. Ferramenta JANELA (Ghost Preview na Parede do nível ativo — formato fiel por categoria)
       if (activeTool === 'window') {
         const host = findNearestHostWall(rawWorld, levelWalls, 1.2);
         if (host) {
@@ -1773,20 +2042,50 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const len = Math.sqrt(dx * dx + dy * dy);
           const ux = dx / len;
           const uy = dy / len;
+          const perpX = -uy;
+          const perpY = ux;
 
           const cx = host.projectedPoint.x;
           const cy = host.projectedPoint.y;
           const halfW = defaults.window.width / 2;
+          const winCat = defaults.window.category || 'Correr';
 
           const p1 = worldToScreen(cx - ux * halfW, cy - uy * halfW);
           const p2 = worldToScreen(cx + ux * halfW, cy + uy * halfW);
 
+          ctx.save();
+          // Recorte do vão na parede
+          ctx.strokeStyle = 'rgba(11, 17, 32, 0.88)';
+          ctx.lineWidth = Math.max(4, host.wall.thickness * zoom + 1);
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+
+          // Linha principal de esquadria/vidro
           ctx.beginPath();
           ctx.moveTo(p1.x, p1.y);
           ctx.lineTo(p2.x, p2.y);
           ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 4;
+          ctx.lineWidth = 3;
           ctx.stroke();
+
+          // Projeção tracejada para Janela Basculante / Maxim-ar
+          if (winCat === 'Basculante') {
+            const proj = host.wall.thickness * 0.85;
+            const bp1 = worldToScreen(cx - ux * halfW + perpX * proj, cy - uy * halfW + perpY * proj);
+            const bp2 = worldToScreen(cx + ux * halfW + perpX * proj, cy + uy * halfW + perpY * proj);
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(bp1.x, bp1.y);
+            ctx.lineTo(bp2.x, bp2.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
+          }
+          ctx.restore();
 
           // Cotas Temporárias do Revit para Janela (com desconto de face interna nas quinas)
           const winHoverTempDims = computeApertureTempDimensions(
@@ -1813,34 +2112,58 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             });
           }
 
+          ctx.save();
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
           ctx.strokeStyle = '#38bdf8';
           ctx.lineWidth = 1;
           ctx.font = '600 11px "Inter", sans-serif';
-          const tipText = `Janela ${defaults.window.width}m • Clique na parede para inserir`;
+          const catLabel = winCat === 'Basculante' ? 'Basculante' : winCat === 'Fixo' ? 'Fixa' : 'de Correr';
+          const tipText = `Janela ${catLabel} ${defaults.window.width.toFixed(2)}m • Clique na parede para inserir`;
           const tipW = ctx.measureText(tipText).width;
           ctx.beginPath();
-          ctx.roundRect((p1.x + p2.x) / 2 - tipW / 2, (p1.y + p2.y) / 2 - 32, tipW + 16, 22, 4);
+          ctx.roundRect((p1.x + p2.x) / 2 - tipW / 2 - 8, (p1.y + p2.y) / 2 - 34, tipW + 16, 22, 4);
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = '#38bdf8';
           ctx.textAlign = 'center';
-          ctx.fillText(tipText, (p1.x + p2.x) / 2 + 8, (p1.y + p2.y) / 2 - 18);
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tipText, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2 - 23);
+          ctx.restore();
         }
       }
 
-      // D. Ferramenta PISO / TELHADO / HACHURA (Polígono ou Retângulo em Construção)
-      if ((activeTool === 'floor' || activeTool === 'roof' || activeTool === 'filledRegion') && snapped) {
+      // D. Ferramenta PISO / TELHADO / HACHURA / TERRENO (Polígono ou Retângulo em Construção)
+      if (
+        (activeTool === 'floor' ||
+          activeTool === 'roof' ||
+          activeTool === 'filledRegion' ||
+          activeTool === 'siteBoundary') &&
+        snapped
+      ) {
         const previewColor =
-          activeTool === 'floor' ? '#38bdf8' : activeTool === 'roof' ? '#ef4444' : '#22c55e';
+          activeTool === 'floor'
+            ? '#38bdf8'
+            : activeTool === 'roof'
+              ? '#ef4444'
+              : activeTool === 'siteBoundary'
+                ? '#10b981'
+                : '#22c55e';
         const previewFill =
           activeTool === 'floor'
             ? 'rgba(56, 189, 248, 0.15)'
             : activeTool === 'roof'
               ? 'rgba(239, 68, 68, 0.15)'
-              : 'rgba(34, 197, 94, 0.16)';
+              : activeTool === 'siteBoundary'
+                ? 'rgba(16, 185, 129, 0.12)'
+                : 'rgba(34, 197, 94, 0.16)';
         const previewName =
-          activeTool === 'floor' ? 'Piso' : activeTool === 'roof' ? 'Telhado' : 'Hachura';
+          activeTool === 'floor'
+            ? 'Piso'
+            : activeTool === 'roof'
+              ? 'Telhado'
+              : activeTool === 'siteBoundary'
+                ? 'Terreno / Lote'
+                : 'Hachura';
 
         if (drawMode === 'rectangle' && drawingStart) {
           const p1 = worldToScreen(drawingStart.x, drawingStart.y);
@@ -3207,6 +3530,19 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               ctx.stroke();
             }
           });
+          allSiteBoundaries.forEach((sb) => {
+            if (selSet.has(sb.id) && sb.polygon.length >= 3) {
+              ctx.beginPath();
+              const s0 = worldToScreen(sb.polygon[0].x + dDx, sb.polygon[0].y + dDy);
+              ctx.moveTo(s0.x, s0.y);
+              for (let i = 1; i < sb.polygon.length; i++) {
+                const pt = worldToScreen(sb.polygon[i].x + dDx, sb.polygon[i].y + dDy);
+                ctx.lineTo(pt.x, pt.y);
+              }
+              ctx.closePath();
+              ctx.stroke();
+            }
+          });
           levelRooms.forEach((rm) => {
             if (selSet.has(rm.id) && rm.polygon.length >= 3) {
               ctx.beginPath();
@@ -3310,6 +3646,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     columnRotation,
     northRotation,
     showOpeningTags,
+    planViewCfg.scale,
+    planViewCfg.visualStyle,
+    state.sheets,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -3422,6 +3761,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           dl: 'detailLine',
           hr: 'filledRegion',
           nt: 'northArrow',
+          lt: 'siteBoundary',
           sc: 'section',
         };
 
@@ -3452,17 +3792,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       if (e.code === 'Space') {
         if (activeTool === 'door') {
           e.preventDefault();
-          // Ciclo de 4 opções: (false, false) -> (false, true) -> (true, false) -> (true, true) -> (false, false)
-          if (!doorFlipFacing && !doorFlipHand) {
-            setDoorFlipHand(true);
-          } else if (!doorFlipFacing && doorFlipHand) {
-            setDoorFlipFacing(true);
-            setDoorFlipHand(false);
-          } else if (doorFlipFacing && !doorFlipHand) {
-            setDoorFlipHand(true);
+          if (defaults.door.category === 'Dupla') {
+            // Porta Dupla é simétrica: alterna apenas lado interno/externo
+            setDoorFlipFacing((prev) => !prev);
           } else {
-            setDoorFlipFacing(false);
-            setDoorFlipHand(false);
+            // Ciclo de 4 opções: (false, false) -> (false, true) -> (true, false) -> (true, true) -> (false, false)
+            if (!doorFlipFacing && !doorFlipHand) {
+              setDoorFlipHand(true);
+            } else if (!doorFlipFacing && doorFlipHand) {
+              setDoorFlipFacing(true);
+              setDoorFlipHand(false);
+            } else if (doorFlipFacing && !doorFlipHand) {
+              setDoorFlipHand(true);
+            } else {
+              setDoorFlipFacing(false);
+              setDoorFlipHand(false);
+            }
           }
         } else if (activeTool === 'column') {
           e.preventDefault();
@@ -3478,11 +3823,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           bimStore.setStairDefaults({
             turnDirection: defaults.stair.turnDirection === 'right' ? 'left' : 'right',
           });
+        } else if (activeTool === 'roof') {
+          e.preventDefault();
+          const nextDeg = ((defaults.roof.slopeDirectionDeg ?? 0) + 90) % 360;
+          bimStore.setRoofDefaults(defaults.roof.pitch, defaults.roof.overhang, undefined, {
+            slopeDirectionDeg: nextDeg,
+          });
         } else if (activeTool === 'select' && state.selectedElementIds.length > 0) {
           const selDoor = levelDoors.find((d) => state.selectedElementIds.includes(d.id));
+          const selRoof = levelRoofs.find((r) => state.selectedElementIds.includes(r.id));
           if (selDoor) {
             e.preventDefault();
             bimStore.flipDoor(selDoor.id);
+          } else if (selRoof) {
+            e.preventDefault();
+            const nextDeg = ((selRoof.slopeDirectionDeg ?? 0) + 90) % 360;
+            bimStore.updateElements([selRoof.id], 'roof', { slopeDirectionDeg: nextDeg });
           } else {
             isSpacePressedRef.current = true;
           }
@@ -3888,6 +4244,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               foundId = rf.id;
               break;
             }
+          }
+        }
+
+        // I2. Checa Bordas de Terreno / Lote (clique próximo à divisa)
+        if (!foundId) {
+          for (const sb of allSiteBoundaries) {
+            if (sb.polygon.length < 3) continue;
+            for (let i = 0; i < sb.polygon.length; i++) {
+              const a = sb.polygon[i];
+              const b = sb.polygon[(i + 1) % sb.polygon.length];
+              if (distToSegment(p, a, b) < 0.28) {
+                foundId = sb.id;
+                break;
+              }
+            }
+            if (foundId) break;
           }
         }
 
@@ -4376,6 +4748,57 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
+      // 5J. TERRENO / LOTE (SiteBoundary — retângulo ou polígono)
+      if (activeTool === 'siteBoundary') {
+        if (drawMode === 'rectangle') {
+          if (!drawingStart) {
+            setDrawingStart(clickPoint);
+          } else {
+            const x1 = drawingStart.x;
+            const y1 = drawingStart.y;
+            const x2 = clickPoint.x;
+            const y2 = clickPoint.y;
+            if (Math.abs(x2 - x1) > 0.5 && Math.abs(y2 - y1) > 0.5) {
+              const newSb: SiteBoundaryElement = {
+                id: `site-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+                type: 'siteBoundary',
+                polygon: [
+                  { x: Math.min(x1, x2), y: Math.min(y1, y2) },
+                  { x: Math.max(x1, x2), y: Math.min(y1, y2) },
+                  { x: Math.max(x1, x2), y: Math.max(y1, y2) },
+                  { x: Math.min(x1, x2), y: Math.max(y1, y2) },
+                ],
+                streetName: defaults.siteBoundary.streetName,
+                streetSide: defaults.siteBoundary.streetSide,
+                leftNeighbor: defaults.siteBoundary.leftNeighbor,
+                rightNeighbor: defaults.siteBoundary.rightNeighbor,
+                levelId: activeLevelId,
+              };
+              bimStore.addSiteBoundary(newSb);
+            }
+            setDrawingStart(null);
+          }
+        } else {
+          if (polygonPoints.length >= 2 && distance(clickPoint, polygonPoints[0]) < 0.35) {
+            const newSb: SiteBoundaryElement = {
+              id: `site-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+              type: 'siteBoundary',
+              polygon: [...polygonPoints],
+              streetName: defaults.siteBoundary.streetName,
+              streetSide: defaults.siteBoundary.streetSide,
+              leftNeighbor: defaults.siteBoundary.leftNeighbor,
+              rightNeighbor: defaults.siteBoundary.rightNeighbor,
+              levelId: activeLevelId,
+            };
+            bimStore.addSiteBoundary(newSb);
+            setPolygonPoints([]);
+          } else {
+            setPolygonPoints((prev) => [...prev, clickPoint]);
+          }
+        }
+        return;
+      }
+
       // 5I. SETA DE NORTE (North Arrow — 1 clique com rotação no Espaço)
       if (activeTool === 'northArrow') {
         const newNa: NorthArrowElement = {
@@ -4795,6 +5218,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             hitIds.push(fr.id);
           }
         });
+        allSiteBoundaries.forEach((sb) => {
+          if (isCrossing) {
+            if (polygonIntersectsBox(sb.polygon, minX, maxX, minY, maxY)) hitIds.push(sb.id);
+          } else if (sb.polygon.every((pt) => isPointInBox(pt, minX, maxX, minY, maxY))) {
+            hitIds.push(sb.id);
+          }
+        });
 
         // 3C. Guarda-corpos (nível ativo)
         levelRailings.forEach((rl) => {
@@ -5091,8 +5521,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         </div>
       )}
 
-      {/* Barra de Ajuda / Conclusão para Polígonos de Piso, Telhado ou Hachura */}
-      {(activeTool === 'floor' || activeTool === 'roof' || activeTool === 'filledRegion') && polygonPoints.length > 0 && (
+      {/* Barra de Ajuda / Conclusão para Polígonos de Piso, Telhado, Hachura ou Terreno */}
+      {(activeTool === 'floor' ||
+        activeTool === 'roof' ||
+        activeTool === 'filledRegion' ||
+        activeTool === 'siteBoundary') &&
+        polygonPoints.length > 0 && (
         <div
           style={{
             position: 'absolute',
@@ -5125,6 +5559,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                     elevationOffset: 0.0,
                     hatchPattern: defaults.floor?.hatchPattern || 'none',
                     hatchSpacing: defaults.floor?.hatchSpacing || 0.45,
+                    surfaceKind: defaults.floor?.surfaceKind || 'indoor',
                     levelId: activeLevelId,
                   });
                 } else if (activeTool === 'filledRegion') {
@@ -5136,6 +5571,18 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                     spacing: defaults.filledRegion.spacing,
                     color: defaults.filledRegion.color,
                     opacity: 0.48,
+                    surfaceKind: defaults.filledRegion.surfaceKind,
+                    levelId: activeLevelId,
+                  });
+                } else if (activeTool === 'siteBoundary') {
+                  bimStore.addSiteBoundary({
+                    id: `site-${Date.now()}`,
+                    type: 'siteBoundary',
+                    polygon: [...polygonPoints],
+                    streetName: defaults.siteBoundary.streetName,
+                    streetSide: defaults.siteBoundary.streetSide,
+                    leftNeighbor: defaults.siteBoundary.leftNeighbor,
+                    rightNeighbor: defaults.siteBoundary.rightNeighbor,
                     levelId: activeLevelId,
                   });
                 } else {

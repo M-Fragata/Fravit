@@ -4,16 +4,19 @@ import type { Point2D } from '../../cad-core/types';
 import { projectService } from '../../services/api';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
 import { CADViewport } from '../canvas/CADViewport';
+import { SitePlanView } from '../canvas/SitePlanView';
 import { CADRibbon } from '../layout/CADRibbon';
 import { CADStatusBar } from '../layout/CADStatusBar';
 import { PropertiesPanel } from '../properties/PropertiesPanel';
 import { SheetView } from '../sheets/SheetView';
+import { ProjectInfoModal } from './ProjectInfoModal';
 import {
   Box,
   Square,
   FileText,
   Scissors,
   Building2,
+  Map,
   Plus,
   Trash2,
   X,
@@ -24,6 +27,64 @@ interface EditorPreviewProps {
   onBack: () => void;
 }
 
+class SheetErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Erro ao renderizar a prancha.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: '100%',
+            height: '100%',
+            background: '#090d16',
+            color: '#e2e8f0',
+            gap: 12,
+            padding: 24,
+            textAlign: 'center',
+          }}
+        >
+          <div style={{ fontSize: 14, fontWeight: 700, color: '#f87171' }}>
+            Não foi possível exibir esta prancha
+          </div>
+          <div style={{ fontSize: 12, color: '#94a3b8', maxWidth: 420 }}>{this.state.message}</div>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            style={{
+              background: '#2563eb',
+              color: '#fff',
+              border: 'none',
+              padding: '6px 14px',
+              borderRadius: 6,
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Tentar novamente
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack }) => {
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -32,6 +93,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
   const [newLevelName, setNewLevelName] = useState('');
   const [newLevelElevation, setNewLevelElevation] = useState('2.80');
   const [newLevelHeight, setNewLevelHeight] = useState('2.80');
+  const [projectInfoModalTab, setProjectInfoModalTab] = useState<'info' | 'areas' | 'sanitation' | null>(null);
 
   const {
     activeView,
@@ -42,6 +104,8 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
     activeElevationDir,
     sheets,
     activeSheetId,
+    projectInfo,
+    viewSettings,
     openViewTabs,
     activeTabId,
   } = useBIM();
@@ -54,8 +118,8 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         const data = await projectService.get(projectId);
         if (isMounted) {
           setProject(data);
-          // Inicializar bimStore com dados do projeto
-          bimStore.loadProjectData(data.bimData);
+          // Inicializar bimStore com dados do projeto (passando título como fallback p/ carimbo da prancha)
+          bimStore.loadProjectData(data.bimData, data.title);
         }
       } catch (err: any) {
         alert(err.message || 'Erro ao carregar projeto.');
@@ -86,6 +150,8 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         elements,
         sheets,
         activeSheetId,
+        projectInfo,
+        viewSettings,
       };
 
       await projectService.update(project.id, {
@@ -96,7 +162,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
     } catch (err: any) {
       alert(err.message || 'Erro ao salvar projeto.');
     }
-  }, [project, activeLevelId, levels, elements, sheets, activeSheetId]);
+  }, [project, activeLevelId, levels, elements, sheets, activeSheetId, projectInfo, viewSettings]);
 
   // Atalhos Globais de Teclado (Ctrl+Z para Desfazer, Ctrl+Shift+Z / Ctrl+Y para Refazer, Ctrl+S para Salvar)
   useEffect(() => {
@@ -217,8 +283,9 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         levelsCount={levels.length}
         onBack={onBack}
         onSave={handleSave}
+        onOpenProjectInfo={(tab) => setProjectInfoModalTab(tab || 'info')}
         onExportFravit={() =>
-          projectService.exportToFile(project, { ...project.bimData, elements, levels, sheets, activeSheetId })
+          projectService.exportToFile(project, { ...project.bimData, elements, levels, sheets, activeSheetId, projectInfo, viewSettings })
         }
       />
 
@@ -240,9 +307,11 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                     ? Scissors
                     : tab.type === 'elevation'
                       ? Building2
-                      : tab.type === 'sheet'
-                        ? FileText
-                        : Square;
+                      : tab.type === 'sitePlan'
+                        ? Map
+                        : tab.type === 'sheet'
+                          ? FileText
+                          : Square;
 
               return (
                 <div
@@ -288,10 +357,14 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
             })}
           </div>
 
-          {/* Viewport Central Three.js ou Prancha Técnica Interativa */}
+          {/* Viewport Central Three.js, Situação/Cobertura ou Prancha Técnica Interativa */}
           <div style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 0 }}>
             {activeView === 'sheet' ? (
-              <SheetView />
+              <SheetErrorBoundary>
+                <SheetView onOpenProjectInfo={(tab) => setProjectInfoModalTab(tab || 'info')} />
+              </SheetErrorBoundary>
+            ) : activeView === 'sitePlan' ? (
+              <SitePlanView />
             ) : (
               <CADViewport onCursorMove={(pos) => setCursorPos(pos)} />
             )}
@@ -311,6 +384,23 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
           <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-color)', fontSize: '13px', fontWeight: 600 }}>
             Navegador de Projeto
           </div>
+
+          {activeView === 'sheet' && (
+            <div
+              style={{
+                margin: '10px 12px 0',
+                padding: '6px 8px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(56, 189, 248, 0.1)',
+                border: '1px dashed rgba(56, 189, 248, 0.45)',
+                fontSize: '10.5px',
+                color: '#7dd3fc',
+                lineHeight: 1.35,
+              }}
+            >
+              Arraste qualquer <strong>Planta</strong>, <strong>Corte</strong> ou <strong>Fachada</strong> abaixo e solte sobre a folha.
+            </div>
+          )}
 
           <div style={{ padding: 12, overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 16 }}>
             {/* Plantas de Piso / Gerenciador de Níveis */}
@@ -471,14 +561,26 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                 return (
                   <div
                     key={lvl.id}
+                    draggable
+                    onDragStart={(e) => {
+                      const payload = JSON.stringify({
+                        type: 'plan',
+                        targetId: lvl.id,
+                        name: `Planta Baixa - ${lvl.name}`,
+                      });
+                      e.dataTransfer.setData('application/x-fravit-view', payload);
+                      e.dataTransfer.setData('text/plain', payload);
+                      e.dataTransfer.effectAllowed = 'copy';
+                    }}
                     onClick={() => bimStore.openViewTab('plan', lvl.id)}
+                    title={activeView === 'sheet' ? 'Arraste para a folha ou clique para abrir' : 'Clique para abrir vista'}
                     style={{
                       padding: '8px 10px',
                       borderRadius: 'var(--radius-sm)',
                       background: isSelected ? 'rgba(37, 99, 235, 0.15)' : 'rgba(255, 255, 255, 0.02)',
                       border: `1px solid ${isSelected ? 'var(--cad-blue)' : 'var(--border-color)'}`,
                       fontSize: '12px',
-                      cursor: 'pointer',
+                      cursor: activeView === 'sheet' ? 'grab' : 'pointer',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 4,
@@ -616,6 +718,46 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
               </div>
             </div>
 
+            {/* Situação e Cobertura (Arrastável para a Prancha) */}
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase' }}>
+                  Situação e Cobertura
+                </span>
+              </div>
+              <div
+                draggable
+                onDragStart={(e) => {
+                  const payload = JSON.stringify({
+                    type: 'sitePlan',
+                    targetId: 'sitePlan',
+                    name: 'Situação e Cobertura',
+                  });
+                  e.dataTransfer.setData('application/x-fravit-view', payload);
+                  e.dataTransfer.setData('text/plain', payload);
+                  e.dataTransfer.effectAllowed = 'copy';
+                }}
+                onClick={() => bimStore.openViewTab('sitePlan')}
+                title={activeView === 'sheet' ? 'Arraste para a folha ou clique para abrir' : 'Abrir Planta de Situação e Cobertura'}
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: activeView === 'sitePlan' ? 'rgba(56, 189, 248, 0.15)' : 'transparent',
+                  border: `1px solid ${activeView === 'sitePlan' ? 'var(--cad-cyan)' : 'transparent'}`,
+                  fontSize: '12px',
+                  cursor: activeView === 'sheet' ? 'grab' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span style={{ fontWeight: activeView === 'sitePlan' ? 600 : 400, color: activeView === 'sitePlan' ? 'var(--cad-cyan)' : 'inherit' }}>
+                  Situação e Cobertura
+                </span>
+                <Map size={12} style={{ color: activeView === 'sitePlan' ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
+              </div>
+            </div>
+
             {/* Fachadas / Elevações */}
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
@@ -635,14 +777,26 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                 return (
                   <div
                     key={elItem.dir}
+                    draggable
+                    onDragStart={(e) => {
+                      const payload = JSON.stringify({
+                        type: 'elevation',
+                        targetId: elItem.dir,
+                        name: elItem.label,
+                      });
+                      e.dataTransfer.setData('application/x-fravit-view', payload);
+                      e.dataTransfer.setData('text/plain', payload);
+                      e.dataTransfer.effectAllowed = 'copy';
+                    }}
                     onClick={() => bimStore.openViewTab('elevation', elItem.dir)}
+                    title={activeView === 'sheet' ? 'Arraste para a folha ou clique para abrir' : 'Clique para abrir fachada'}
                     style={{
                       padding: '6px 10px',
                       borderRadius: 'var(--radius-sm)',
                       background: isCurrent ? 'rgba(56, 189, 248, 0.15)' : 'transparent',
                       border: `1px solid ${isCurrent ? 'var(--cad-cyan)' : 'transparent'}`,
                       fontSize: '12px',
-                      cursor: 'pointer',
+                      cursor: activeView === 'sheet' ? 'grab' : 'pointer',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
@@ -696,14 +850,26 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   return (
                     <div
                       key={sec.id}
+                      draggable
+                      onDragStart={(e) => {
+                        const payload = JSON.stringify({
+                          type: 'section',
+                          targetId: sec.id,
+                          name: `Corte ${sec.name || 'A-A'}`,
+                        });
+                        e.dataTransfer.setData('application/x-fravit-view', payload);
+                        e.dataTransfer.setData('text/plain', payload);
+                        e.dataTransfer.effectAllowed = 'copy';
+                      }}
                       onClick={() => bimStore.openViewTab('section', sec.id)}
+                      title={activeView === 'sheet' ? 'Arraste para a folha ou clique para abrir' : 'Clique para abrir corte'}
                       style={{
                         padding: '8px 10px',
                         borderRadius: 'var(--radius-sm)',
                         background: isCurrent ? 'rgba(56, 189, 248, 0.15)' : 'transparent',
                         border: `1px solid ${isCurrent ? 'var(--cad-cyan)' : 'transparent'}`,
                         fontSize: '12px',
-                        cursor: 'pointer',
+                        cursor: activeView === 'sheet' ? 'grab' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
@@ -736,16 +902,23 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                         size: 'A1',
                         orientation: 'landscape',
                         stamp: {
-                          projectTitle: project?.title || 'PROJETO ARQUITETÔNICO',
-                          clientName: 'CLIENTE',
-                          authorName: 'FRAVIT CAD/BIM',
+                          municipalityHeader: 'PREFEITURA',
+                          projectTitle: `PROJETO ARQUITETÔNICO - ${(project?.title || 'PROJETO').toUpperCase()}`,
+                          clientName: 'NOME DO PROPRIETÁRIO',
+                          clientCpf: '',
+                          authorName: 'NOME DO RESPONSÁVEL TÉCNICO',
+                          authorTitle: 'ENGENHEIRO CIVIL / ARQUITETO',
+                          authorRegistry: '',
+                          address: '',
+                          legalDeclaration:
+                            'Declaro sob as penas da lei que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.',
                           sheetNumber: `0${num}/0${num}`,
-                          sheetTitle: 'PLANTAS, CORTES E QUADROS',
-                          date: new Date().toLocaleDateString('pt-BR'),
+                          sheetTitle: 'Planta Baixa, Cortes, Fachada, Cobertura e Situação',
+                          date: new Date().toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' }).toUpperCase(),
                           scale: 'INDICADA',
                         },
                         viewports: [],
-                        showSchedules: true,
+                        showSchedules: false,
                       });
                     }}
                   title="Criar nova prancha"
@@ -785,7 +958,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   >
                     <FileText size={13} style={{ color: isCurrent ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
                     <span style={{ fontWeight: isCurrent ? 600 : 400, color: isCurrent ? 'var(--cad-cyan)' : 'inherit' }}>
-                      {s.name}
+                      {s.name || 'Prancha A101'}
                     </span>
                   </div>
                 );
@@ -797,6 +970,14 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
 
       {/* Barra de Status Inferior */}
       <CADStatusBar cursorPos={cursorPos} />
+
+      {/* Modal Centralizado: Informações do Projeto, Quadro de Áreas e Fossa/Filtro/Sumidouro */}
+      {projectInfoModalTab && (
+        <ProjectInfoModal
+          initialTab={projectInfoModalTab}
+          onClose={() => setProjectInfoModalTab(null)}
+        />
+      )}
     </div>
   );
 };

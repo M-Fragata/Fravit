@@ -1,0 +1,2545 @@
+{
+  "app": "Fravit",
+  "version": "1.0.0",
+  "exportedAt": "2026-12-07T18:44:57.929Z",
+  "project": {
+    "id": "demo-two-story-house",
+    "title": "Residência 2 Pavimentos - Modelo Prefeitura",
+    "description": "Projeto técnico completo de dois andares (1º Piso, 2º Piso, Cortes A e B, Fachada, Situação/Cobertura, Quadro de Áreas e Fossa/Sumidouro) pronto na Prancha A1.",
+    "bimData": {
+      "version": "1.0.0",
+      "meta": {
+        "projectName": "Residência 2 Pavimentos - Modelo Prefeitura",
+        "author": "MATHEUS FRAGATA DE MORAES",
+        "unit": "m",
+        "createdAt": "2026-12-07T18:44:57.928Z"
+      },
+      "activeLevelId": "lvl-1",
+      "activeSheetId": "sheet-1",
+      "levels": [
+        {
+          "id": "lvl-1",
+          "name": "1º Pavimento",
+          "elevation": 0,
+          "height": 2.8
+        },
+        {
+          "id": "lvl-2",
+          "name": "2º Pavimento",
+          "elevation": 2.8,
+          "height": 2.8
+        }
+      ],
+      "elements": {
+        "walls": [
+          {
+            "id": "w1-bot",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 5
+            },
+            "end": {
+              "x": 6,
+              "y": 5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-left",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 5
+            },
+            "end": {
+              "x": 2,
+              "y": 16.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-front",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 16.5
+            },
+            "end": {
+              "x": 10,
+              "y": 16.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-right-top",
+            "type": "wall",
+            "start": {
+              "x": 10,
+              "y": 16.5
+            },
+            "end": {
+              "x": 10,
+              "y": 8.2
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-sala-coz",
+            "type": "wall",
+            "start": {
+              "x": 6.2,
+              "y": 11.5
+            },
+            "end": {
+              "x": 6.2,
+              "y": 16.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-mid-left",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 11.5
+            },
+            "end": {
+              "x": 4.8,
+              "y": 11.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-mid-right",
+            "type": "wall",
+            "start": {
+              "x": 6.2,
+              "y": 11.5
+            },
+            "end": {
+              "x": 10,
+              "y": 11.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-bwc-left",
+            "type": "wall",
+            "start": {
+              "x": 5.2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 5.2,
+              "y": 10.4
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-bwc-top",
+            "type": "wall",
+            "start": {
+              "x": 5.2,
+              "y": 10.4
+            },
+            "end": {
+              "x": 7.2,
+              "y": 10.4
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-bwc-right",
+            "type": "wall",
+            "start": {
+              "x": 7.2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 7.2,
+              "y": 11.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-back-line",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 10,
+              "y": 8.2
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-q2-var",
+            "type": "wall",
+            "start": {
+              "x": 6,
+              "y": 5
+            },
+            "end": {
+              "x": 6,
+              "y": 8.2
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w1-muro-frente",
+            "type": "wall",
+            "start": {
+              "x": 0,
+              "y": 26
+            },
+            "end": {
+              "x": 12,
+              "y": 26
+            },
+            "thickness": 0.15,
+            "height": 2.1,
+            "baseOffset": -0.45,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "w2-back",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 10,
+              "y": 8.2
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "w2-left",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 2,
+              "y": 13.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "w2-right",
+            "type": "wall",
+            "start": {
+              "x": 10,
+              "y": 8.2
+            },
+            "end": {
+              "x": 10,
+              "y": 13.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "w2-front-suite",
+            "type": "wall",
+            "start": {
+              "x": 2,
+              "y": 13.5
+            },
+            "end": {
+              "x": 10,
+              "y": 13.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "w2-div-center",
+            "type": "wall",
+            "start": {
+              "x": 6.2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 6.2,
+              "y": 13.5
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "w2-div-bwc",
+            "type": "wall",
+            "start": {
+              "x": 6.2,
+              "y": 10.4
+            },
+            "end": {
+              "x": 10,
+              "y": 10.4
+            },
+            "thickness": 0.15,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          }
+        ],
+        "doors": [
+          {
+            "id": "d1-entrada",
+            "type": "door",
+            "wallId": "w1-front",
+            "offsetRatio": 0.24,
+            "width": 0.9,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "P1",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-coz-var",
+            "type": "door",
+            "wallId": "w1-front",
+            "offsetRatio": 0.76,
+            "width": 1.6,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Correr",
+            "tagCode": "P2",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-sala-coz",
+            "type": "door",
+            "wallId": "w1-sala-coz",
+            "offsetRatio": 0.5,
+            "width": 1.4,
+            "height": 2.1,
+            "flipFacing": false,
+            "flipHand": false,
+            "category": "VaoLivre",
+            "showTag": false,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-bwc1",
+            "type": "door",
+            "wallId": "w1-bwc-top",
+            "offsetRatio": 0.5,
+            "width": 0.7,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "P3",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-q1",
+            "type": "door",
+            "wallId": "w1-bwc-right",
+            "offsetRatio": 0.78,
+            "width": 0.8,
+            "height": 2.1,
+            "flipFacing": false,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "P4",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-q2",
+            "type": "door",
+            "wallId": "w1-back-line",
+            "offsetRatio": 0.36,
+            "width": 0.8,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": true,
+            "category": "Giro",
+            "tagCode": "P4",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-var-fundos",
+            "type": "door",
+            "wallId": "w1-q2-var",
+            "offsetRatio": 0.5,
+            "width": 1.2,
+            "height": 2.1,
+            "flipFacing": false,
+            "flipHand": false,
+            "category": "Correr",
+            "tagCode": "P5",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-portao-gar",
+            "type": "door",
+            "wallId": "w1-muro-frente",
+            "offsetRatio": 0.75,
+            "width": 3,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Dupla",
+            "tagCode": "PG",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d1-portao-soc",
+            "type": "door",
+            "wallId": "w1-muro-frente",
+            "offsetRatio": 0.45,
+            "width": 1,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "PS",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "d2-suite-terr",
+            "type": "door",
+            "wallId": "w2-front-suite",
+            "offsetRatio": 0.28,
+            "width": 1.6,
+            "height": 2.1,
+            "flipFacing": false,
+            "flipHand": false,
+            "category": "Correr",
+            "tagCode": "P2",
+            "showTag": true,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "d2-office-terr",
+            "type": "door",
+            "wallId": "w2-front-suite",
+            "offsetRatio": 0.76,
+            "width": 0.8,
+            "height": 2.1,
+            "flipFacing": true,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "P4",
+            "showTag": true,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "d2-bwc2",
+            "type": "door",
+            "wallId": "w2-div-center",
+            "offsetRatio": 0.22,
+            "width": 0.7,
+            "height": 2.1,
+            "flipFacing": false,
+            "flipHand": false,
+            "category": "Giro",
+            "tagCode": "P3",
+            "showTag": true,
+            "levelId": "lvl-2"
+          }
+        ],
+        "windows": [
+          {
+            "id": "win1-sala-lat",
+            "type": "window",
+            "wallId": "w1-left",
+            "offsetRatio": 0.78,
+            "width": 1.5,
+            "height": 1.1,
+            "sillHeight": 1,
+            "category": "Correr",
+            "tagCode": "J1",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win1-q2-lat",
+            "type": "window",
+            "wallId": "w1-left",
+            "offsetRatio": 0.16,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win1-q2-bot",
+            "type": "window",
+            "wallId": "w1-bot",
+            "offsetRatio": 0.5,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win1-coz-lat",
+            "type": "window",
+            "wallId": "w1-right-top",
+            "offsetRatio": 0.32,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win1-q1-lat",
+            "type": "window",
+            "wallId": "w1-right-top",
+            "offsetRatio": 0.82,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win1-bwc1",
+            "type": "window",
+            "wallId": "w1-back-line",
+            "offsetRatio": 0.52,
+            "width": 0.6,
+            "height": 0.6,
+            "sillHeight": 1.6,
+            "category": "Basculante",
+            "tagCode": "J3",
+            "showTag": true,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "win2-suite-lat",
+            "type": "window",
+            "wallId": "w2-left",
+            "offsetRatio": 0.55,
+            "width": 1.5,
+            "height": 1.1,
+            "sillHeight": 1,
+            "category": "Correr",
+            "tagCode": "J1",
+            "showTag": true,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "win2-office-lat",
+            "type": "window",
+            "wallId": "w2-right",
+            "offsetRatio": 0.72,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "win2-bwc2",
+            "type": "window",
+            "wallId": "w2-right",
+            "offsetRatio": 0.22,
+            "width": 0.6,
+            "height": 0.6,
+            "sillHeight": 1.6,
+            "category": "Basculante",
+            "tagCode": "J3",
+            "showTag": true,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "win2-suite-back",
+            "type": "window",
+            "wallId": "w2-back",
+            "offsetRatio": 0.25,
+            "width": 1.2,
+            "height": 1,
+            "sillHeight": 1.1,
+            "category": "Correr",
+            "tagCode": "J2",
+            "showTag": true,
+            "levelId": "lvl-2"
+          }
+        ],
+        "floors": [
+          {
+            "id": "fl1-casa",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "thickness": 0.15,
+            "elevationOffset": 0,
+            "hatchPattern": "none",
+            "surfaceKind": "indoor",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fl1-var-frente",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 19
+              },
+              {
+                "x": 2,
+                "y": 19
+              }
+            ],
+            "thickness": 0.12,
+            "elevationOffset": -0.05,
+            "hatchPattern": "ceramic90",
+            "hatchSpacing": 0.5,
+            "surfaceKind": "indoor",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fl1-garagem",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 6.4,
+                "y": 19.2
+              },
+              {
+                "x": 11.6,
+                "y": 19.2
+              },
+              {
+                "x": 11.6,
+                "y": 25.8
+              },
+              {
+                "x": 6.4,
+                "y": 25.8
+              }
+            ],
+            "thickness": 0.1,
+            "elevationOffset": -0.45,
+            "hatchPattern": "concrete",
+            "hatchSpacing": 0.65,
+            "surfaceKind": "paved",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fl1-jardim-frente",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 0.3,
+                "y": 19.2
+              },
+              {
+                "x": 6.2,
+                "y": 19.2
+              },
+              {
+                "x": 6.2,
+                "y": 25.8
+              },
+              {
+                "x": 0.3,
+                "y": 25.8
+              }
+            ],
+            "thickness": 0.1,
+            "elevationOffset": -0.5,
+            "hatchPattern": "grass",
+            "hatchSpacing": 0.8,
+            "surfaceKind": "permeable",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fl1-quintal-fundos",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 0.3,
+                "y": 0.3
+              },
+              {
+                "x": 11.7,
+                "y": 0.3
+              },
+              {
+                "x": 11.7,
+                "y": 4.8
+              },
+              {
+                "x": 0.3,
+                "y": 4.8
+              }
+            ],
+            "thickness": 0.1,
+            "elevationOffset": -0.6,
+            "hatchPattern": "grass",
+            "hatchSpacing": 0.85,
+            "surfaceKind": "permeable",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fl2-laje",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "thickness": 0.15,
+            "elevationOffset": 0,
+            "hatchPattern": "none",
+            "surfaceKind": "indoor",
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "fl2-forro",
+            "type": "floor",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "thickness": 0.12,
+            "elevationOffset": 2.8,
+            "hatchPattern": "none",
+            "surfaceKind": "indoor",
+            "levelId": "lvl-2"
+          }
+        ],
+        "roofs": [
+          {
+            "id": "rf2-principal",
+            "type": "roof",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "pitch": 38,
+            "overhang": 0.6,
+            "roofStyle": "gable",
+            "slopeDirectionDeg": 0,
+            "baseOffset": 2.8,
+            "thickness": 0.16,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "rf1-var-frente",
+            "type": "roof",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 19
+              },
+              {
+                "x": 2,
+                "y": 19
+              }
+            ],
+            "pitch": 22,
+            "overhang": 0.45,
+            "roofStyle": "shed",
+            "slopeDirectionDeg": 270,
+            "baseOffset": 2.75,
+            "thickness": 0.14,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rf1-fundos",
+            "type": "roof",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 2,
+                "y": 8.2
+              }
+            ],
+            "pitch": 25,
+            "overhang": 0.5,
+            "roofStyle": "shed",
+            "slopeDirectionDeg": 90,
+            "baseOffset": 2.75,
+            "thickness": 0.14,
+            "levelId": "lvl-1"
+          }
+        ],
+        "columns": [
+          {
+            "id": "col1-vf1",
+            "type": "column",
+            "position": {
+              "x": 2.1,
+              "y": 18.9
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "col1-vf2",
+            "type": "column",
+            "position": {
+              "x": 6,
+              "y": 18.9
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "col1-vf3",
+            "type": "column",
+            "position": {
+              "x": 9.9,
+              "y": 18.9
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "col1-vb1",
+            "type": "column",
+            "position": {
+              "x": 9.9,
+              "y": 5.1
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "col2-t1",
+            "type": "column",
+            "position": {
+              "x": 2.1,
+              "y": 16.4
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "col2-t2",
+            "type": "column",
+            "position": {
+              "x": 6,
+              "y": 16.4
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "col2-t3",
+            "type": "column",
+            "position": {
+              "x": 9.9,
+              "y": 16.4
+            },
+            "shape": "rectangular",
+            "width": 0.2,
+            "depth": 0.2,
+            "height": 2.8,
+            "levelId": "lvl-2"
+          }
+        ],
+        "blocks": [
+          {
+            "id": "blk-sofa",
+            "type": "block",
+            "blockType": "sofa",
+            "position": {
+              "x": 3.3,
+              "y": 14.2
+            },
+            "rotation": 90,
+            "width": 2.2,
+            "depth": 0.9,
+            "height": 0.85,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-mesa",
+            "type": "block",
+            "blockType": "dining_table",
+            "position": {
+              "x": 4.8,
+              "y": 12.6
+            },
+            "rotation": 0,
+            "width": 1.5,
+            "depth": 0.9,
+            "height": 0.76,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-pia-coz",
+            "type": "block",
+            "blockType": "kitchen_sink",
+            "position": {
+              "x": 9.5,
+              "y": 14.2
+            },
+            "rotation": 90,
+            "width": 1.4,
+            "depth": 0.6,
+            "height": 0.9,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-fogao",
+            "type": "block",
+            "blockType": "stove",
+            "position": {
+              "x": 9.5,
+              "y": 12.6
+            },
+            "rotation": 90,
+            "width": 0.7,
+            "depth": 0.6,
+            "height": 0.9,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-gelad",
+            "type": "block",
+            "blockType": "fridge",
+            "position": {
+              "x": 7,
+              "y": 12.1
+            },
+            "rotation": 0,
+            "width": 0.72,
+            "depth": 0.72,
+            "height": 1.85,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-vaso1",
+            "type": "block",
+            "blockType": "toilet",
+            "position": {
+              "x": 5.7,
+              "y": 8.7
+            },
+            "rotation": 0,
+            "width": 0.42,
+            "depth": 0.68,
+            "height": 0.78,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-pia1",
+            "type": "block",
+            "blockType": "sink",
+            "position": {
+              "x": 6.6,
+              "y": 8.6
+            },
+            "rotation": 0,
+            "width": 0.55,
+            "depth": 0.45,
+            "height": 0.85,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-box1",
+            "type": "block",
+            "blockType": "shower",
+            "position": {
+              "x": 6.6,
+              "y": 9.8
+            },
+            "rotation": 0,
+            "width": 0.9,
+            "depth": 0.9,
+            "height": 2.1,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-cama1",
+            "type": "block",
+            "blockType": "bed_double",
+            "position": {
+              "x": 8.6,
+              "y": 9.8
+            },
+            "rotation": 90,
+            "width": 1.58,
+            "depth": 1.98,
+            "height": 0.55,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-cama2",
+            "type": "block",
+            "blockType": "bed_double",
+            "position": {
+              "x": 3.9,
+              "y": 6.6
+            },
+            "rotation": 0,
+            "width": 1.58,
+            "depth": 1.98,
+            "height": 0.55,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-fs",
+            "type": "block",
+            "blockType": "septic_tank",
+            "position": {
+              "x": 2.2,
+              "y": 21.8
+            },
+            "rotation": 0,
+            "width": 1.2,
+            "depth": 1.2,
+            "height": 1.8,
+            "elevationOffset": -1.8,
+            "label": "F.S",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-fa",
+            "type": "block",
+            "blockType": "anaerobic_filter",
+            "position": {
+              "x": 2.2,
+              "y": 23.4
+            },
+            "rotation": 0,
+            "width": 1.1,
+            "depth": 1.1,
+            "height": 1.5,
+            "elevationOffset": -1.5,
+            "label": "F.A",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-sum",
+            "type": "block",
+            "blockType": "soakaway",
+            "position": {
+              "x": 4,
+              "y": 24.4
+            },
+            "rotation": 0,
+            "width": 1.2,
+            "depth": 1.2,
+            "height": 2,
+            "elevationOffset": -2,
+            "label": "SUM.",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "blk-cama-suite",
+            "type": "block",
+            "blockType": "bed_double",
+            "position": {
+              "x": 4,
+              "y": 10.6
+            },
+            "rotation": 0,
+            "width": 1.68,
+            "depth": 2.05,
+            "height": 0.55,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "blk-vaso2",
+            "type": "block",
+            "blockType": "toilet",
+            "position": {
+              "x": 7,
+              "y": 8.7
+            },
+            "rotation": 0,
+            "width": 0.42,
+            "depth": 0.68,
+            "height": 0.78,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "blk-pia2",
+            "type": "block",
+            "blockType": "sink",
+            "position": {
+              "x": 8,
+              "y": 8.6
+            },
+            "rotation": 0,
+            "width": 0.58,
+            "depth": 0.46,
+            "height": 0.85,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "blk-box2",
+            "type": "block",
+            "blockType": "shower",
+            "position": {
+              "x": 9.3,
+              "y": 9.3
+            },
+            "rotation": 0,
+            "width": 1,
+            "depth": 1,
+            "height": 2.1,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "blk-cx1",
+            "type": "block",
+            "blockType": "water_tank",
+            "position": {
+              "x": 5.2,
+              "y": 12.2
+            },
+            "rotation": 0,
+            "width": 1.25,
+            "depth": 1.25,
+            "height": 0.95,
+            "elevationOffset": 2.86,
+            "label": "CX.1000L",
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "blk-cx2",
+            "type": "block",
+            "blockType": "water_tank",
+            "position": {
+              "x": 6.7,
+              "y": 12.2
+            },
+            "rotation": 0,
+            "width": 1.25,
+            "depth": 1.25,
+            "height": 0.95,
+            "elevationOffset": 2.86,
+            "label": "CX.1000L",
+            "levelId": "lvl-2"
+          }
+        ],
+        "stairs": [
+          {
+            "id": "st-1",
+            "type": "stair",
+            "start": {
+              "x": 2.5,
+              "y": 8.8
+            },
+            "end": {
+              "x": 4.9,
+              "y": 11.1
+            },
+            "width": 1,
+            "riserHeight": 0.175,
+            "treadDepth": 0.28,
+            "stepsCount": 16,
+            "layout": "l-shaped",
+            "turnDirection": "right",
+            "totalRise": 2.8,
+            "topLevelId": "lvl-2",
+            "hasRailing": true,
+            "levelId": "lvl-1"
+          }
+        ],
+        "railings": [
+          {
+            "id": "rl2-terraco",
+            "type": "railing",
+            "points": [
+              {
+                "x": 2.1,
+                "y": 13.5
+              },
+              {
+                "x": 2.1,
+                "y": 16.4
+              },
+              {
+                "x": 9.9,
+                "y": 16.4
+              },
+              {
+                "x": 9.9,
+                "y": 13.5
+              }
+            ],
+            "height": 1.05,
+            "style": "glass",
+            "postSpacing": 1.2,
+            "thickness": 0.06,
+            "levelId": "lvl-2"
+          }
+        ],
+        "rooms": [
+          {
+            "id": "rm1-sala",
+            "type": "room",
+            "name": "Sala de Estar",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 11.5
+              },
+              {
+                "x": 6.2,
+                "y": 11.5
+              },
+              {
+                "x": 6.2,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "areaM2": 21,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-coz",
+            "type": "room",
+            "name": "Cozinha",
+            "polygon": [
+              {
+                "x": 6.2,
+                "y": 11.5
+              },
+              {
+                "x": 10,
+                "y": 11.5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 6.2,
+                "y": 16.5
+              }
+            ],
+            "areaM2": 19,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-vf",
+            "type": "room",
+            "name": "Varanda",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 10,
+                "y": 19
+              },
+              {
+                "x": 2,
+                "y": 19
+              }
+            ],
+            "areaM2": 20,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-bwc1",
+            "type": "room",
+            "name": "Banheiro 1",
+            "polygon": [
+              {
+                "x": 5.2,
+                "y": 8.2
+              },
+              {
+                "x": 7.2,
+                "y": 8.2
+              },
+              {
+                "x": 7.2,
+                "y": 10.4
+              },
+              {
+                "x": 5.2,
+                "y": 10.4
+              }
+            ],
+            "areaM2": 4.4,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-q1",
+            "type": "room",
+            "name": "Quarto 1",
+            "polygon": [
+              {
+                "x": 7.2,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 11.5
+              },
+              {
+                "x": 7.2,
+                "y": 11.5
+              }
+            ],
+            "areaM2": 9.24,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-q2",
+            "type": "room",
+            "name": "Quarto 2",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 5
+              },
+              {
+                "x": 6,
+                "y": 5
+              },
+              {
+                "x": 6,
+                "y": 8.2
+              },
+              {
+                "x": 2,
+                "y": 8.2
+              }
+            ],
+            "areaM2": 12.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-vb",
+            "type": "room",
+            "name": "Varanda Fundos",
+            "polygon": [
+              {
+                "x": 6,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 5
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 6,
+                "y": 8.2
+              }
+            ],
+            "areaM2": 12.8,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm1-circ",
+            "type": "room",
+            "name": "Circ. / Escada",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 8.2
+              },
+              {
+                "x": 5.2,
+                "y": 8.2
+              },
+              {
+                "x": 5.2,
+                "y": 11.5
+              },
+              {
+                "x": 2,
+                "y": 11.5
+              }
+            ],
+            "areaM2": 10.56,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "rm2-terr",
+            "type": "room",
+            "name": "Terraço Coberto",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 13.5
+              },
+              {
+                "x": 10,
+                "y": 13.5
+              },
+              {
+                "x": 10,
+                "y": 16.5
+              },
+              {
+                "x": 2,
+                "y": 16.5
+              }
+            ],
+            "areaM2": 24,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "rm2-suite",
+            "type": "room",
+            "name": "Suíte Master",
+            "polygon": [
+              {
+                "x": 2,
+                "y": 8.2
+              },
+              {
+                "x": 6.2,
+                "y": 8.2
+              },
+              {
+                "x": 6.2,
+                "y": 13.5
+              },
+              {
+                "x": 2,
+                "y": 13.5
+              }
+            ],
+            "areaM2": 22.26,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "rm2-bwc2",
+            "type": "room",
+            "name": "Banheiro 2",
+            "polygon": [
+              {
+                "x": 6.2,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 8.2
+              },
+              {
+                "x": 10,
+                "y": 10.4
+              },
+              {
+                "x": 6.2,
+                "y": 10.4
+              }
+            ],
+            "areaM2": 8.36,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "rm2-office",
+            "type": "room",
+            "name": "Quarto 3",
+            "polygon": [
+              {
+                "x": 6.2,
+                "y": 10.4
+              },
+              {
+                "x": 10,
+                "y": 10.4
+              },
+              {
+                "x": 10,
+                "y": 13.5
+              },
+              {
+                "x": 6.2,
+                "y": 13.5
+              }
+            ],
+            "areaM2": 11.78,
+            "levelId": "lvl-2"
+          }
+        ],
+        "roomSeparators": [],
+        "dimensions": [
+          {
+            "id": "dim1-top-1",
+            "type": "dimension",
+            "start": {
+              "x": 1.925,
+              "y": 19
+            },
+            "end": {
+              "x": 2.075,
+              "y": 19
+            },
+            "offset": 0.7,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-top-2",
+            "type": "dimension",
+            "start": {
+              "x": 2.075,
+              "y": 19
+            },
+            "end": {
+              "x": 6.125,
+              "y": 19
+            },
+            "offset": 0.7,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-top-3",
+            "type": "dimension",
+            "start": {
+              "x": 6.125,
+              "y": 19
+            },
+            "end": {
+              "x": 6.275,
+              "y": 19
+            },
+            "offset": 0.7,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-top-4",
+            "type": "dimension",
+            "start": {
+              "x": 6.275,
+              "y": 19
+            },
+            "end": {
+              "x": 9.925,
+              "y": 19
+            },
+            "offset": 0.7,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-top-5",
+            "type": "dimension",
+            "start": {
+              "x": 9.925,
+              "y": 19
+            },
+            "end": {
+              "x": 10.075,
+              "y": 19
+            },
+            "offset": 0.7,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-top-tot",
+            "type": "dimension",
+            "start": {
+              "x": 1.925,
+              "y": 19
+            },
+            "end": {
+              "x": 10.075,
+              "y": 19
+            },
+            "offset": 1.55,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-left-1",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 5
+            },
+            "end": {
+              "x": 2,
+              "y": 8.2
+            },
+            "offset": 0.85,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-left-2",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 2,
+              "y": 11.5
+            },
+            "offset": 0.85,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-left-3",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 11.5
+            },
+            "end": {
+              "x": 2,
+              "y": 16.5
+            },
+            "offset": 0.85,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-left-4",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 16.5
+            },
+            "end": {
+              "x": 2,
+              "y": 19
+            },
+            "offset": 0.85,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim1-left-tot",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 5
+            },
+            "end": {
+              "x": 2,
+              "y": 19
+            },
+            "offset": 1.65,
+            "levelId": "lvl-1",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-top-1",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 16.5
+            },
+            "end": {
+              "x": 6.2,
+              "y": 16.5
+            },
+            "offset": 0.75,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-top-2",
+            "type": "dimension",
+            "start": {
+              "x": 6.2,
+              "y": 16.5
+            },
+            "end": {
+              "x": 10,
+              "y": 16.5
+            },
+            "offset": 0.75,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-top-tot",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 16.5
+            },
+            "end": {
+              "x": 10,
+              "y": 16.5
+            },
+            "offset": 1.5,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-left-1",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 2,
+              "y": 13.5
+            },
+            "offset": 0.8,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-left-2",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 13.5
+            },
+            "end": {
+              "x": 2,
+              "y": 16.5
+            },
+            "offset": 0.8,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim2-left-tot",
+            "type": "dimension",
+            "start": {
+              "x": 2,
+              "y": 8.2
+            },
+            "end": {
+              "x": 2,
+              "y": 16.5
+            },
+            "offset": 1.55,
+            "levelId": "lvl-2",
+            "view": "plan"
+          },
+          {
+            "id": "dim-seca-pd1",
+            "type": "dimension",
+            "start": {
+              "x": 4.5,
+              "y": 0
+            },
+            "end": {
+              "x": 4.5,
+              "y": 2.8
+            },
+            "offset": -0.9,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "dim-seca-pd2",
+            "type": "dimension",
+            "start": {
+              "x": 4.5,
+              "y": 2.8
+            },
+            "end": {
+              "x": 4.5,
+              "y": 5.6
+            },
+            "offset": -0.9,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "dim-seca-cum",
+            "type": "dimension",
+            "start": {
+              "x": 4.5,
+              "y": 5.6
+            },
+            "end": {
+              "x": 4.5,
+              "y": 7.35
+            },
+            "offset": -0.9,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "dim-seca-tot",
+            "type": "dimension",
+            "start": {
+              "x": 4.5,
+              "y": 0
+            },
+            "end": {
+              "x": 4.5,
+              "y": 7.35
+            },
+            "offset": -1.75,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "dim-secb-pd1",
+            "type": "dimension",
+            "start": {
+              "x": 7.4,
+              "y": 0
+            },
+            "end": {
+              "x": 7.4,
+              "y": 2.8
+            },
+            "offset": -0.9,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-B"
+          },
+          {
+            "id": "dim-secb-pd2",
+            "type": "dimension",
+            "start": {
+              "x": 7.4,
+              "y": 2.8
+            },
+            "end": {
+              "x": 7.4,
+              "y": 5.6
+            },
+            "offset": -0.9,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-B"
+          }
+        ],
+        "spotElevations": [
+          {
+            "id": "sp1-sala",
+            "type": "spotElevation",
+            "position": {
+              "x": 4.1,
+              "y": 15.2
+            },
+            "elevation": 0,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-coz",
+            "type": "spotElevation",
+            "position": {
+              "x": 8,
+              "y": 15.2
+            },
+            "elevation": 0,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-vf",
+            "type": "spotElevation",
+            "position": {
+              "x": 5.5,
+              "y": 17.8
+            },
+            "elevation": -0.05,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-vb",
+            "type": "spotElevation",
+            "position": {
+              "x": 8,
+              "y": 6.6
+            },
+            "elevation": -0.05,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-gar",
+            "type": "spotElevation",
+            "position": {
+              "x": 9,
+              "y": 22.5
+            },
+            "elevation": -0.45,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-jard",
+            "type": "spotElevation",
+            "position": {
+              "x": 3.5,
+              "y": 20.5
+            },
+            "elevation": -0.5,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp1-quintal",
+            "type": "spotElevation",
+            "position": {
+              "x": 6,
+              "y": 2.5
+            },
+            "elevation": -0.6,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sp2-suite",
+            "type": "spotElevation",
+            "position": {
+              "x": 4.1,
+              "y": 12.2
+            },
+            "elevation": 2.8,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "sp2-terr",
+            "type": "spotElevation",
+            "position": {
+              "x": 6,
+              "y": 15
+            },
+            "elevation": 2.75,
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "sp-seca-0",
+            "type": "spotElevation",
+            "position": {
+              "x": -2.5,
+              "y": 0
+            },
+            "elevation": 0,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "sp-seca-28",
+            "type": "spotElevation",
+            "position": {
+              "x": -2.5,
+              "y": 2.8
+            },
+            "elevation": 2.8,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "sp-seca-56",
+            "type": "spotElevation",
+            "position": {
+              "x": -2.5,
+              "y": 5.6
+            },
+            "elevation": 5.6,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-A"
+          },
+          {
+            "id": "sp-secb-0",
+            "type": "spotElevation",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "elevation": 0,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-B"
+          },
+          {
+            "id": "sp-secb-vf",
+            "type": "spotElevation",
+            "position": {
+              "x": -5.5,
+              "y": -0.05
+            },
+            "elevation": -0.05,
+            "levelId": "lvl-1",
+            "view": "section",
+            "sectionId": "sec-B"
+          },
+          {
+            "id": "sp-secb-28",
+            "type": "spotElevation",
+            "position": {
+              "x": -1.5,
+              "y": 2.8
+            },
+            "elevation": 2.8,
+            "levelId": "lvl-2",
+            "view": "section",
+            "sectionId": "sec-B"
+          }
+        ],
+        "textNotes": [
+          {
+            "id": "txt-gar",
+            "type": "textNote",
+            "position": {
+              "x": 7.8,
+              "y": 24.2
+            },
+            "text": "Área Pavimentada",
+            "fontSize": 10,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "txt-jard",
+            "type": "textNote",
+            "position": {
+              "x": 1.5,
+              "y": 20.1
+            },
+            "text": "Área Permeável",
+            "fontSize": 10,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "txt-quin",
+            "type": "textNote",
+            "position": {
+              "x": 4.5,
+              "y": 1.5
+            },
+            "text": "Área Permeável",
+            "fontSize": 10,
+            "levelId": "lvl-1"
+          }
+        ],
+        "detailLines": [],
+        "filledRegions": [
+          {
+            "id": "fr-coz",
+            "type": "filledRegion",
+            "polygon": [
+              {
+                "x": 6.28,
+                "y": 11.58
+              },
+              {
+                "x": 9.92,
+                "y": 11.58
+              },
+              {
+                "x": 9.92,
+                "y": 16.42
+              },
+              {
+                "x": 6.28,
+                "y": 16.42
+              }
+            ],
+            "pattern": "ceramic45",
+            "spacing": 0.5,
+            "color": "#64748b",
+            "opacity": 0.4,
+            "surfaceKind": "indoor",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fr-bwc1",
+            "type": "filledRegion",
+            "polygon": [
+              {
+                "x": 5.28,
+                "y": 8.28
+              },
+              {
+                "x": 7.12,
+                "y": 8.28
+              },
+              {
+                "x": 7.12,
+                "y": 10.32
+              },
+              {
+                "x": 5.28,
+                "y": 10.32
+              }
+            ],
+            "pattern": "ceramic45",
+            "spacing": 0.4,
+            "color": "#64748b",
+            "opacity": 0.4,
+            "surfaceKind": "indoor",
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "fr-bwc2",
+            "type": "filledRegion",
+            "polygon": [
+              {
+                "x": 6.28,
+                "y": 8.28
+              },
+              {
+                "x": 9.92,
+                "y": 8.28
+              },
+              {
+                "x": 9.92,
+                "y": 10.32
+              },
+              {
+                "x": 6.28,
+                "y": 10.32
+              }
+            ],
+            "pattern": "ceramic45",
+            "spacing": 0.4,
+            "color": "#64748b",
+            "opacity": 0.4,
+            "surfaceKind": "indoor",
+            "levelId": "lvl-2"
+          },
+          {
+            "id": "fr-terraco2",
+            "type": "filledRegion",
+            "polygon": [
+              {
+                "x": 2.1,
+                "y": 13.58
+              },
+              {
+                "x": 9.9,
+                "y": 13.58
+              },
+              {
+                "x": 9.9,
+                "y": 16.42
+              },
+              {
+                "x": 2.1,
+                "y": 16.42
+              }
+            ],
+            "pattern": "ceramic90",
+            "spacing": 0.55,
+            "color": "#64748b",
+            "opacity": 0.35,
+            "surfaceKind": "indoor",
+            "levelId": "lvl-2"
+          }
+        ],
+        "northArrows": [
+          {
+            "id": "na-1",
+            "type": "northArrow",
+            "position": {
+              "x": 11.2,
+              "y": 24.5
+            },
+            "rotation": 0,
+            "scale": 1,
+            "levelId": "lvl-1"
+          }
+        ],
+        "siteBoundaries": [
+          {
+            "id": "site-1",
+            "type": "siteBoundary",
+            "polygon": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 12,
+                "y": 0
+              },
+              {
+                "x": 12,
+                "y": 26
+              },
+              {
+                "x": 0,
+                "y": 26
+              }
+            ],
+            "streetName": "RUA GOVERNADOR LEONEL BRIZOLA",
+            "streetSide": "top",
+            "leftNeighbor": "LOTE 3",
+            "rightNeighbor": "LOTE 5",
+            "lotNumber": "LOTE 4",
+            "blockNumber": "QUADRA 530",
+            "levelId": "lvl-1"
+          }
+        ],
+        "sections": [
+          {
+            "id": "sec-A",
+            "type": "section",
+            "start": {
+              "x": 0.8,
+              "y": 12.5
+            },
+            "end": {
+              "x": 11.2,
+              "y": 12.5
+            },
+            "name": "A-A",
+            "farClipDepth": 12,
+            "direction": -1,
+            "levelId": "lvl-1"
+          },
+          {
+            "id": "sec-B",
+            "type": "section",
+            "start": {
+              "x": 4.5,
+              "y": 3.8
+            },
+            "end": {
+              "x": 4.5,
+              "y": 20.2
+            },
+            "name": "B-B",
+            "farClipDepth": 10,
+            "direction": -1,
+            "levelId": "lvl-1"
+          }
+        ]
+      },
+      "sheets": [
+        {
+          "id": "sheet-1",
+          "name": "A101 - Folha Principal",
+          "size": "A1",
+          "orientation": "landscape",
+          "stamp": {
+            "municipalityHeader": "PMM",
+            "projectTitle": "PROJETO ARQUITETÔNICO DE RESIDÊNCIA UNIFAMILIAR DE DOIS PAVIMENTOS SITUADA NO LOTEAMENTO JARDIM ATLÂNTICO LESTE, QUADRA Nº 530 - LOTE Nº 4, NA RUA GOVERNADOR LEONEL BRIZOLA - MARICÁ/RJ.",
+            "clientName": "CLIENTE MODELO FRAVIT",
+            "clientCpf": "000.000.000-00",
+            "authorName": "MATHEUS FRAGATA DE MORAES",
+            "authorTitle": "ENGENHEIRO CIVIL",
+            "authorRegistry": "2024105395",
+            "address": "Jardim Atlântico Leste, Quadra Nº 535, Lote Nº 13 - Maricá/RJ",
+            "legalDeclaration": "Declaro sob pena de demolição da obra que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.",
+            "sheetNumber": "ÚNICA",
+            "sheetTitle": "Baixa 1º e 2º Pavimento, Corte A, Corte B, Fachada, Cobertura e Situação",
+            "date": "DEZEMBRO / 2026",
+            "scale": "INDICADA"
+          },
+          "viewports": [
+            {
+              "id": "vp-1-plan1",
+              "type": "plan",
+              "targetId": "lvl-1",
+              "name": "Planta Baixa 1º Piso",
+              "scale": "1:100",
+              "x": 10,
+              "y": 10,
+              "width": 212,
+              "height": 302
+            },
+            {
+              "id": "vp-2-plan2",
+              "type": "plan",
+              "targetId": "lvl-2",
+              "name": "Planta Baixa 2º Piso",
+              "scale": "1:100",
+              "x": 234,
+              "y": 10,
+              "width": 178,
+              "height": 192
+            },
+            {
+              "id": "vp-3-site",
+              "type": "sitePlan",
+              "targetId": "sitePlan",
+              "name": "Situação e Cobertura",
+              "scale": "1:200",
+              "x": 424,
+              "y": 10,
+              "width": 182,
+              "height": 192
+            },
+            {
+              "id": "vp-4-seca",
+              "type": "section",
+              "targetId": "sec-A",
+              "name": "Corte A",
+              "scale": "1:100",
+              "x": 348,
+              "y": 392,
+              "width": 258,
+              "height": 145
+            },
+            {
+              "id": "vp-5-secb",
+              "type": "section",
+              "targetId": "sec-B",
+              "name": "Corte B",
+              "scale": "1:100",
+              "x": 10,
+              "y": 392,
+              "width": 325,
+              "height": 145
+            },
+            {
+              "id": "vp-6-fachada",
+              "type": "elevation",
+              "targetId": "south",
+              "name": "Fachada Frontal",
+              "scale": "1:100",
+              "x": 424,
+              "y": 228,
+              "width": 182,
+              "height": 136
+            }
+          ],
+          "showSchedules": false,
+          "showAreaSchedule": true,
+          "showSanitationSchedule": true,
+          "schedulePosition": {
+            "x": 460,
+            "y": 45
+          }
+        }
+      ],
+      "projectInfo": {
+        "municipalityHeader": "PMM",
+        "projectDescription": "PROJETO ARQUITETÔNICO DE RESIDÊNCIA UNIFAMILIAR DE DOIS PAVIMENTOS SITUADA NO LOTEAMENTO JARDIM ATLÂNTICO LESTE, QUADRA Nº 530 - LOTE Nº 4, NA RUA GOVERNADOR LEONEL BRIZOLA - MARICÁ/RJ.",
+        "clientName": "CLIENTE MODELO FRAVIT",
+        "clientCpf": "000.000.000-00",
+        "authorName": "MATHEUS FRAGATA DE MORAES",
+        "authorTitle": "ENGENHEIRO CIVIL",
+        "authorRegistry": "2024105395",
+        "address": "Jardim Atlântico Leste, Quadra Nº 535, Lote Nº 13 - Maricá/RJ",
+        "legalDeclaration": "Declaro sob pena de demolição da obra que este projeto será fielmente executado conforme normas técnicas vigentes, sem prejuízo das demais cominações legais cíveis, administrativas e criminais quanto à regularidade das declarações prestadas.",
+        "defaultDate": "DEZEMBRO / 2026",
+        "sanitation": {
+          "septic": {
+            "capacity": "5 PESSOAS",
+            "length": "-",
+            "diameter": "1,00",
+            "height": "1,80",
+            "volume": "1.413L"
+          },
+          "filter": {
+            "capacity": "5 PESSOAS",
+            "length": "-",
+            "diameter": "1,00",
+            "height": "1,50",
+            "volume": "1.170L"
+          },
+          "soakaway": {
+            "capacity": "5 PESSOAS",
+            "length": "1,50",
+            "diameter": "1,00",
+            "height": "2,00",
+            "volume": "1.570L"
+          }
+        }
+      },
+      "viewSettings": {
+        "plan:lvl-1": {
+          "scale": "1:100",
+          "visualStyle": "hiddenLine"
+        },
+        "plan:lvl-2": {
+          "scale": "1:100",
+          "visualStyle": "hiddenLine"
+        },
+        "section:sec-A": {
+          "scale": "1:100",
+          "visualStyle": "hiddenLine"
+        },
+        "section:sec-B": {
+          "scale": "1:100",
+          "visualStyle": "hiddenLine"
+        },
+        "elevation:south": {
+          "scale": "1:100",
+          "visualStyle": "hiddenLine"
+        },
+        "sitePlan:default": {
+          "scale": "1:200",
+          "visualStyle": "hiddenLine"
+        },
+        "3d:default": {
+          "scale": "1:50",
+          "visualStyle": "realistic"
+        }
+      }
+    }
+  }
+}

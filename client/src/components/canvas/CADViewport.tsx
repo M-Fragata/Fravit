@@ -1,7 +1,13 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import * as THREE from 'three';
-import { useBIM } from '../../cad-core/engine/bimStore';
-import type { Point2D } from '../../cad-core/types';
+import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
+import type { Point2D, ViewportScale, ViewportType, VisualStyle } from '../../cad-core/types';
+import {
+  resolveViewSettings,
+  VISUAL_STYLE_OPTIONS,
+  VIEW_SCALE_OPTIONS,
+  getVisualStyleMeta,
+} from '../../cad-core/geometry/viewDisplay';
 import {
   getWallOpenings,
   getSolidWallSegments,
@@ -29,7 +35,7 @@ import { buildBlockGroup3D } from '../../cad-core/geometry/blockLibrary';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
 import { ElevationOverlay } from './ElevationOverlay';
-import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation } from 'lucide-react';
+import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation, Box as CubeIcon, ChevronUp } from 'lucide-react';
 
 interface CADViewportProps {
   onCursorMove?: (worldPos: Point2D) => void;
@@ -39,7 +45,34 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const threeMountRef = useRef<HTMLDivElement>(null);
   const state = useBIM();
-  const { activeView, elements, levels, activeLevelId, underlayLevelId, activeSectionId, activeElevationDir } = state;
+  const {
+    activeView,
+    elements,
+    levels,
+    activeLevelId,
+    underlayLevelId,
+    activeSectionId,
+    activeElevationDir,
+    selectedElementIds,
+    viewSettings,
+  } = state;
+
+  const currentViewTargetId =
+    activeView === 'plan'
+      ? activeLevelId
+      : activeView === 'section'
+        ? activeSectionId || elements.sections[0]?.id
+        : activeView === 'elevation'
+          ? activeElevationDir
+          : undefined;
+  const currentViewType: ViewportType =
+    activeView === 'plan' || activeView === 'section' || activeView === 'elevation' || activeView === '3d'
+      ? activeView
+      : 'plan';
+  const currentViewConfig = resolveViewSettings(viewSettings, currentViewType, currentViewTargetId);
+  const currentVisualStyle: VisualStyle = currentViewConfig.visualStyle;
+  const currentViewScale: ViewportScale = currentViewConfig.scale;
+  const [showStyleMenu, setShowStyleMenu] = useState(false);
   const activeElevationDirRef = useRef(activeElevationDir);
   useEffect(() => {
     activeElevationDirRef.current = activeElevationDir;
@@ -70,10 +103,13 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     lastMouse: { x: 0, y: 0 },
   });
 
-  // Estados de navegação no Corte (Section Pan & Drag)
+  // Estados de navegação no Corte / Fachada (Section Pan & Drag) + Raycast & Destaque 3D
   const sectionPanRef = useRef({ u: 0, z: 1.4 });
   const isDraggingSectionRef = useRef(false);
   const lastSectionMouseRef = useRef({ x: 0, y: 0 });
+  const sectionClipPlaneRef = useRef<THREE.Plane | null>(null);
+  const selectionMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const selectionEdgeMatRef = useRef<THREE.LineBasicMaterial | null>(null);
 
   // Calcula as meias dimensões da área de trabalho proporcionais à tela
   // (assim no zoom out máximo tanto X quanto Y travam exatamente sem sobra para arrastar!)
@@ -420,14 +456,18 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           orthoCam.top = fSize / 2;
           orthoCam.bottom = -fSize / 2;
 
-          const camTargetX = sMidX + uX * sectionPanRef.current.u;
-          const camTargetY = sMidY + uY * sectionPanRef.current.u;
+          // Vetor real de "direita da câmera" = look × up(0,0,1) = (lookNy, -lookNx)
+          // Garante que o Pan horizontal acompanhe sempre o cursor, tanto com dir = +1 quanto dir = -1
+          const rightX = lookNy;
+          const rightY = -lookNx;
+          const camTargetX = sMidX + rightX * sectionPanRef.current.u;
+          const camTargetY = sMidY + rightY * sectionPanRef.current.u;
           const camTargetZ = sectionPanRef.current.z;
 
           // Câmera posicionada antes do corte olhando para frente na direção do corte
+          orthoCam.up.set(0, 0, 1);
           orthoCam.position.set(camTargetX - lookNx * 50, camTargetY - lookNy * 50, camTargetZ);
           orthoCam.lookAt(camTargetX, camTargetY, camTargetZ);
-          orthoCam.up.set(0, 0, 1);
           orthoCam.updateProjectionMatrix();
 
           renderer.render(scene, orthoCam);
@@ -456,6 +496,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         const panU = sectionPanRef.current.u;
         const panZ = sectionPanRef.current.z;
         const dist = 80;
+        orthoCam.up.set(0, 0, 1);
         if (dir === 'south') {
           orthoCam.position.set(panU, -dist, panZ);
           orthoCam.lookAt(panU, 0, panZ);
@@ -469,7 +510,6 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           orthoCam.position.set(-dist, -panU, panZ);
           orthoCam.lookAt(0, -panU, panZ);
         }
-        orthoCam.up.set(0, 0, 1);
         orthoCam.updateProjectionMatrix();
         renderer.render(scene, orthoCam);
       } else {
@@ -551,16 +591,27 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     if (!wallGroupRef.current) return;
     const group = wallGroupRef.current;
 
-    // Limpeza profunda de malhas anteriores
+    // Limpeza profunda de malhas anteriores (preservando materiais compartilhados de seleção)
     while (group.children.length > 0) {
       const child = group.children[0] as THREE.Object3D;
       group.remove(child);
       if ((child as any).geometry) (child as any).geometry.dispose();
-      if ((child as any).material) {
-        if (Array.isArray((child as any).material)) {
-          (child as any).material.forEach((m: any) => m.dispose());
+      const mat = (child as any).material;
+      if (mat) {
+        if (Array.isArray(mat)) {
+          mat.forEach((m: any) => {
+            if (m && m !== selectionMatRef.current && m !== selectionEdgeMatRef.current) m.dispose();
+          });
+        } else if (mat !== selectionMatRef.current && mat !== selectionEdgeMatRef.current) {
+          mat.dispose();
+        }
+      }
+      const origMat = child.userData?.origMaterial;
+      if (origMat && origMat !== mat) {
+        if (Array.isArray(origMat)) {
+          origMat.forEach((m: any) => m?.dispose?.());
         } else {
-          (child as any).material.dispose();
+          origMat.dispose?.();
         }
       }
     }
@@ -587,6 +638,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         new THREE.Vector3(sMidX, sMidY, 0)
       );
       rendererRef.current.clippingPlanes = [clipPlane];
+      sectionClipPlaneRef.current = clipPlane;
 
       // Linhas de Nível no Corte com Traço e Altura em Metros
       levels.forEach((lvl) => {
@@ -610,79 +662,82 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       });
     } else if (rendererRef.current) {
       rendererRef.current.clippingPlanes = [];
+      sectionClipPlaneRef.current = null;
     }
 
-    // Materiais Técnicos
-    const wall3DMaterial = new THREE.MeshStandardMaterial({
-      color: 0xededed,
-      roughness: 0.55,
-      metalness: 0.05,
-    });
-    const wall2DMaterial = new THREE.MeshBasicMaterial({
-      color: 0x223046,
-    });
+    // Materiais Técnicos adaptados dinamicamente aos 5 Estilos Visuais do Revit
+    const isWire = currentVisualStyle === 'wireframe';
+    const isHidden = currentVisualStyle === 'hiddenLine';
+    const isConsistent = currentVisualStyle === 'consistentColors';
+    const isRealistic = currentVisualStyle === 'realistic';
+    const enableShadows = is3D && isRealistic;
+
+    const makeStyleMat = (
+      hex: number,
+      opts?: { roughness?: number; metalness?: number; opacity?: number; hiddenHex?: number }
+    ): THREE.Material => {
+      if (isWire) {
+        return new THREE.MeshBasicMaterial({
+          color: hex,
+          transparent: true,
+          opacity: 0.03,
+          depthWrite: false,
+        });
+      }
+      if (isHidden) {
+        return new THREE.MeshBasicMaterial({
+          color: opts?.hiddenHex ?? 0xf8fafc,
+          transparent: opts?.opacity !== undefined && opts.opacity < 1,
+          opacity: opts?.opacity !== undefined && opts.opacity < 1 ? 0.6 : 1,
+        });
+      }
+      if (isConsistent) {
+        return new THREE.MeshBasicMaterial({
+          color: hex,
+          transparent: opts?.opacity !== undefined && opts.opacity < 1,
+          opacity: opts?.opacity ?? 1,
+        });
+      }
+      return new THREE.MeshStandardMaterial({
+        color: hex,
+        roughness: isRealistic ? (opts?.roughness ?? 0.55) : Math.min(0.85, (opts?.roughness ?? 0.55) + 0.15),
+        metalness: isRealistic ? (opts?.metalness ?? 0.06) : 0.02,
+        transparent: opts?.opacity !== undefined && opts.opacity < 1,
+        opacity: opts?.opacity ?? 1,
+      });
+    };
+
+    const wall3DMaterial = makeStyleMat(0xededed, { roughness: 0.55, metalness: 0.05, hiddenHex: 0xf8fafc });
+    const wall2DMaterial = isWire
+      ? new THREE.MeshBasicMaterial({ color: 0x223046, transparent: true, opacity: 0.02, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0x18181b : 0x223046 });
     const edgeMaterial3D = new THREE.LineBasicMaterial({
-      color: 0x1e293b,
+      color: isWire ? 0x38bdf8 : isHidden ? 0x0f172a : 0x1e293b,
       linewidth: 1.5,
     });
     const edgeMaterial2D = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
+      color: isHidden ? 0xf8fafc : isWire ? 0x7dd3fc : 0x38bdf8,
       linewidth: 2,
     });
-    const sillMaterial = new THREE.MeshStandardMaterial({
-      color: 0xd4d4d8,
-      roughness: 0.7,
+    const sillMaterial = makeStyleMat(0xd4d4d8, { roughness: 0.7, hiddenHex: 0xf1f5f9 });
+    const glassMaterial = makeStyleMat(0x7dd3fc, {
+      roughness: 0.08,
+      metalness: 0.12,
+      opacity: is3D ? (isRealistic ? 0.42 : 0.52) : 0.8,
+      hiddenHex: 0xe2e8f0,
     });
-    const glassMaterial = new THREE.MeshStandardMaterial({
-      color: 0x7dd3fc,
-      roughness: 0.1,
-      metalness: 0.1,
-      transparent: true,
-      opacity: is3D ? 0.45 : 0.8,
-    });
-    const frameMaterial = new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.4,
-    });
-    const doorLeafMaterial = new THREE.MeshStandardMaterial({
-      color: 0xc27803, // Tom de madeira carvalho para portas
-      roughness: 0.6,
-    });
-    const floorMaterial = new THREE.MeshStandardMaterial({
-      color: 0x334155,
-      roughness: 0.9,
-    });
-    const roofTileMaterial = new THREE.MeshStandardMaterial({
-      color: 0x9c4a32, // Telha cerâmica colonial quente
-      roughness: 0.65,
-      metalness: 0.05,
-    });
-    const roofMetalMaterial = new THREE.MeshStandardMaterial({
-      color: 0x52657a, // Telha metálica / fibrocimento / laje
-      roughness: 0.55,
-      metalness: 0.15,
-    });
-    const column3DMaterial = new THREE.MeshStandardMaterial({
-      color: 0xcbd5e1,
-      roughness: 0.5,
-      metalness: 0.08,
-    });
-    const column2DMaterial = new THREE.MeshBasicMaterial({
-      color: 0x1e293b,
-    });
-    const stairMaterial = new THREE.MeshStandardMaterial({
-      color: 0x64748b,
-      roughness: 0.5,
-    });
-    const handrailMaterial = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      roughness: 0.3,
-      metalness: 0.65,
-    });
-    const parapetMaterial = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      roughness: 0.65,
-    });
+    const frameMaterial = makeStyleMat(0x0f172a, { roughness: 0.4, hiddenHex: 0x334155 });
+    const doorLeafMaterial = makeStyleMat(0xc27803, { roughness: 0.58, hiddenHex: 0xf1f5f9 });
+    const floorMaterial = makeStyleMat(0x334155, { roughness: 0.88, hiddenHex: 0xe2e8f0 });
+    const roofTileMaterial = makeStyleMat(0x9c4a32, { roughness: 0.65, metalness: 0.05, hiddenHex: 0xf8fafc });
+    const roofMetalMaterial = makeStyleMat(0x52657a, { roughness: 0.55, metalness: 0.15, hiddenHex: 0xf1f5f9 });
+    const column3DMaterial = makeStyleMat(0xcbd5e1, { roughness: 0.5, metalness: 0.08, hiddenHex: 0xf1f5f9 });
+    const column2DMaterial = isWire
+      ? new THREE.MeshBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.02, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0x0f172a : 0x1e293b });
+    const stairMaterial = makeStyleMat(0x64748b, { roughness: 0.5, hiddenHex: 0xf1f5f9 });
+    const handrailMaterial = makeStyleMat(0x94a3b8, { roughness: 0.3, metalness: 0.65, hiddenHex: 0x64748b });
+    const parapetMaterial = makeStyleMat(0xe2e8f0, { roughness: 0.65, hiddenHex: 0xf8fafc });
     const underlayFillMaterial = new THREE.MeshBasicMaterial({
       color: 0x334155,
       transparent: true,
@@ -695,6 +750,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       opacity: 0.45,
     });
 
+    const tagElementObj = (obj: THREE.Object3D, elementId?: string) => {
+      if (!elementId) return;
+      obj.userData.elementId = elementId;
+      obj.traverse((child) => {
+        child.userData.elementId = elementId;
+      });
+    };
+
     const addMeshWithEdges = (
       geom: THREE.BufferGeometry,
       mat: THREE.Material,
@@ -702,17 +765,19 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       y: number,
       z: number,
       rotZ: number = 0,
-      edgeAngle: number = 15
+      edgeAngle: number = 15,
+      elementId?: string
     ) => {
       const mesh = new THREE.Mesh(geom, mat);
       mesh.position.set(x, y, z);
       mesh.rotation.z = rotZ;
-      mesh.castShadow = is3D;
-      mesh.receiveShadow = is3D;
+      mesh.castShadow = enableShadows;
+      mesh.receiveShadow = enableShadows;
 
       const edges = new THREE.EdgesGeometry(geom, edgeAngle);
       const edgeLine = new THREE.LineSegments(edges, is3D ? edgeMaterial3D : edgeMaterial2D);
       mesh.add(edgeLine);
+      tagElementObj(mesh, elementId);
       group.add(mesh);
       return mesh;
     };
@@ -721,7 +786,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       p1: { x: number; y: number; z: number },
       p2: { x: number; y: number; z: number },
       radius: number,
-      mat: THREE.Material
+      mat: THREE.Material,
+      elementId?: string
     ) => {
       const v1 = new THREE.Vector3(p1.x, p1.y, p1.z);
       const v2 = new THREE.Vector3(p2.x, p2.y, p2.z);
@@ -733,6 +799,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       mesh.position.copy(v1).addScaledVector(dir, 0.5);
       mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
       mesh.castShadow = is3D;
+      tagElementObj(mesh, elementId);
       group.add(mesh);
     };
 
@@ -796,6 +863,32 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         });
     }
 
+    // A0. TERRENO / LOTE 3D (Base gramada sutil no nível do solo com contorno da divisa)
+    if (is3D && (elements.siteBoundaries || []).length > 0) {
+      const lotMat = new THREE.MeshStandardMaterial({
+        color: 0x3b5249,
+        roughness: 0.95,
+        metalness: 0.0,
+      });
+      const lotEdgeMat = new THREE.LineBasicMaterial({ color: 0x10b981, linewidth: 2 });
+      (elements.siteBoundaries || []).forEach((sb) => {
+        if (sb.polygon.length < 3) return;
+        const shape = new THREE.Shape();
+        shape.moveTo(sb.polygon[0].x, sb.polygon[0].y);
+        for (let i = 1; i < sb.polygon.length; i++) {
+          shape.lineTo(sb.polygon[i].x, sb.polygon[i].y);
+        }
+        shape.closePath();
+        const geom = new THREE.ExtrudeGeometry(shape, { depth: 0.06, bevelEnabled: false });
+        const mesh = new THREE.Mesh(geom, lotMat);
+        mesh.position.set(0, 0, -0.08);
+        mesh.receiveShadow = true;
+        mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom), lotEdgeMat));
+        tagElementObj(mesh, sb.id);
+        group.add(mesh);
+      });
+    }
+
     // A. PISOS / LAJES (Floors) com Elevação por Nível
     visibleFloors.forEach((fl) => {
       if (fl.polygon.length < 3) return;
@@ -819,6 +912,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const edges = new THREE.EdgesGeometry(geom);
       const line = new THREE.LineSegments(edges, is3D ? edgeMaterial3D : edgeMaterial2D);
       mesh.add(line);
+      tagElementObj(mesh, fl.id);
       group.add(mesh);
     });
 
@@ -837,6 +931,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.receiveShadow = true;
         const edges = new THREE.EdgesGeometry(geom, 18);
         mesh.add(new THREE.LineSegments(edges, edgeMaterial3D));
+        tagElementObj(mesh, rf.id);
         group.add(mesh);
       });
     }
@@ -856,6 +951,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.castShadow = is3D;
         mesh.receiveShadow = is3D;
         mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom, 24), is3D ? edgeMaterial3D : edgeMaterial2D));
+        tagElementObj(mesh, col.id);
         group.add(mesh);
       } else {
         const pad = is3D ? 0.004 : 0;
@@ -866,7 +962,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           col.position.x,
           col.position.y,
           zCenter,
-          ((col.rotation || 0) * Math.PI) / 180
+          ((col.rotation || 0) * Math.PI) / 180,
+          15,
+          col.id
         );
       }
     });
@@ -876,6 +974,20 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       elements.blocks.forEach((blk) => {
         const blkBase = getLevelElevation(blk.levelId);
         const blkGroup = buildBlockGroup3D(blk, blkBase);
+        if (isWire || isHidden || isConsistent) {
+          blkGroup.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) {
+              const m = child as THREE.Mesh;
+              const origColor = (m.material as any)?.color?.getHex?.() ?? 0xcbd5e1;
+              m.material = makeStyleMat(origColor, { hiddenHex: 0xf8fafc });
+              if (isWire || isHidden) {
+                const eg = new THREE.EdgesGeometry(m.geometry, 25);
+                m.add(new THREE.LineSegments(eg, edgeMaterial3D));
+              }
+            }
+          });
+        }
+        tagElementObj(blkGroup, blk.id);
         group.add(blkGroup);
       });
     }
@@ -889,7 +1001,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         const bh = is3D ? Math.max(0.06, b.topZ - b.bottomZ) : 0.04;
         const bz = is3D ? baseElev + (b.bottomZ + b.topZ) / 2 : 0.02;
         const stepGeom = new THREE.BoxGeometry(b.length, b.width, bh);
-        addMeshWithEdges(stepGeom, stairMaterial, b.cx, b.cy, bz, b.angle);
+        addMeshWithEdges(stepGeom, stairMaterial, b.cx, b.cy, bz, b.angle, 15, st.id);
       });
 
       if (is3D && computed.railPaths3D.length > 0) {
@@ -897,12 +1009,12 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           for (let i = 0; i < path.length - 1; i++) {
             const pA = { x: path[i].x, y: path[i].y, z: baseElev + path[i].z };
             const pB = { x: path[i + 1].x, y: path[i + 1].y, z: baseElev + path[i + 1].z };
-            addCylinderSegment3D(pA, pB, 0.022, handrailMaterial);
+            addCylinderSegment3D(pA, pB, 0.022, handrailMaterial, st.id);
 
             // Montantes verticais no início e fim do trecho
-            addCylinderSegment3D({ x: pA.x, y: pA.y, z: pA.z - 0.92 }, pA, 0.016, handrailMaterial);
+            addCylinderSegment3D({ x: pA.x, y: pA.y, z: pA.z - 0.92 }, pA, 0.016, handrailMaterial, st.id);
             if (i === path.length - 2) {
-              addCylinderSegment3D({ x: pB.x, y: pB.y, z: pB.z - 0.92 }, pB, 0.016, handrailMaterial);
+              addCylinderSegment3D({ x: pB.x, y: pB.y, z: pB.z - 0.92 }, pB, 0.016, handrailMaterial, st.id);
             }
           }
         });
@@ -930,23 +1042,23 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
         if (!is3D) {
           const geom2D = new THREE.BoxGeometry(segLen, Math.max(0.05, thick), 0.03);
-          addMeshWithEdges(geom2D, wall2DMaterial, mx, my, 0.022, ang);
+          addMeshWithEdges(geom2D, wall2DMaterial, mx, my, 0.022, ang, 15, rl.id);
           continue;
         }
 
         if (rl.style === 'parapet') {
           // Mureta / Parapeito de alvenaria + rufo superior
           const bodyGeom = new THREE.BoxGeometry(segLen, thick, h);
-          addMeshWithEdges(bodyGeom, parapetMaterial, mx, my, baseElev + h / 2, ang);
+          addMeshWithEdges(bodyGeom, parapetMaterial, mx, my, baseElev + h / 2, ang, 15, rl.id);
           const capGeom = new THREE.BoxGeometry(segLen + 0.02, thick + 0.03, 0.035);
-          addMeshWithEdges(capGeom, sillMaterial, mx, my, baseElev + h + 0.018, ang);
+          addMeshWithEdges(capGeom, sillMaterial, mx, my, baseElev + h + 0.018, ang, 15, rl.id);
         } else {
           // Corrimão superior + base + montantes
           const topRailGeom = new THREE.BoxGeometry(segLen, 0.045, 0.04);
-          addMeshWithEdges(topRailGeom, handrailMaterial, mx, my, baseElev + h - 0.02, ang);
+          addMeshWithEdges(topRailGeom, handrailMaterial, mx, my, baseElev + h - 0.02, ang, 15, rl.id);
 
           const botRailGeom = new THREE.BoxGeometry(segLen, 0.035, 0.03);
-          addMeshWithEdges(botRailGeom, handrailMaterial, mx, my, baseElev + 0.06, ang);
+          addMeshWithEdges(botRailGeom, handrailMaterial, mx, my, baseElev + 0.06, ang, 15, rl.id);
 
           const posts = Math.max(1, Math.ceil(segLen / postSpacing));
           for (let k = 0; k <= posts; k++) {
@@ -954,12 +1066,12 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             const px = p0.x + dx * t;
             const py = p0.y + dy * t;
             const postGeom = new THREE.BoxGeometry(0.04, 0.04, h);
-            addMeshWithEdges(postGeom, handrailMaterial, px, py, baseElev + h / 2, ang);
+            addMeshWithEdges(postGeom, handrailMaterial, px, py, baseElev + h / 2, ang, 15, rl.id);
           }
 
           if (rl.style === 'glass') {
             const panelGeom = new THREE.BoxGeometry(Math.max(0.05, segLen - 0.04), 0.015, Math.max(0.2, h - 0.14));
-            addMeshWithEdges(panelGeom, glassMaterial, mx, my, baseElev + 0.08 + (h - 0.14) / 2, ang);
+            addMeshWithEdges(panelGeom, glassMaterial, mx, my, baseElev + 0.08 + (h - 0.14) / 2, ang, 15, rl.id);
           } else {
             // Gradil de barras verticais
             const bars = Math.max(2, Math.floor(segLen / 0.15));
@@ -971,6 +1083,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
               const barMesh = new THREE.Mesh(barGeom, handrailMaterial);
               barMesh.position.set(bx, by, baseElev + 0.06 + (h - 0.12) / 2);
               barMesh.rotation.z = ang;
+              tagElementObj(barMesh, rl.id);
               group.add(barMesh);
             }
           }
@@ -1062,6 +1175,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         mesh.rotation.z = angle;
         mesh.castShadow = is3D;
         mesh.receiveShadow = is3D;
+        tagElementObj(mesh, wall.id);
         group.add(mesh);
 
         // Arestas Técnicas Abertas (recorta tanto por outras paredes quanto por pilares do mesmo nível)
@@ -1130,6 +1244,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         if (edgePoints.length > 0) {
           const edgeGeom = new THREE.BufferGeometry().setFromPoints(edgePoints);
           const edgeLine = new THREE.LineSegments(edgeGeom, is3D ? edgeMaterial3D : edgeMaterial2D);
+          tagElementObj(edgeLine, wall.id);
           group.add(edgeLine);
         }
       });
@@ -1155,7 +1270,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             // Peitoril da Janela (incluindo embasamento se baseOffset < 0)
             if (totalSillH > 0.02) {
               const sillGeom = new THREE.BoxGeometry(op.width, wallThickness, totalSillH);
-              addMeshWithEdges(sillGeom, sillMaterial, opCenterX, opCenterY, baseElev + totalSillH / 2, angle);
+              addMeshWithEdges(sillGeom, sillMaterial, opCenterX, opCenterY, baseElev + totalSillH / 2, angle, 15, wall.id);
             }
 
             // Dintel (Viga acima da janela)
@@ -1167,13 +1282,15 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 opCenterX,
                 opCenterY,
                 openingBaseElev + sillH + winH + dintelH / 2,
-                angle
+                angle,
+                15,
+                wall.id
               );
             }
 
             // Esquadria da Janela (Frame)
             const frameGeom = new THREE.BoxGeometry(op.width, wallThickness * 0.5, winH);
-            addMeshWithEdges(frameGeom, frameMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle);
+            addMeshWithEdges(frameGeom, frameMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle, 15, win.id);
 
             // Vidro Translúcido
             const glassGeom = new THREE.BoxGeometry(
@@ -1181,14 +1298,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
               0.02,
               Math.max(0.1, winH - 0.08)
             );
-            addMeshWithEdges(glassGeom, glassMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle);
+            addMeshWithEdges(glassGeom, glassMaterial, opCenterX, opCenterY, openingBaseElev + sillH + winH / 2, angle, 15, win.id);
           } else {
             // Representação 2D da Janela (peitoril + linhas de vidro centrais)
             const sillGeom2D = new THREE.BoxGeometry(op.width, wallThickness, 0.02);
-            addMeshWithEdges(sillGeom2D, wall2DMaterial, opCenterX, opCenterY, 0.01, angle);
+            addMeshWithEdges(sillGeom2D, wall2DMaterial, opCenterX, opCenterY, 0.01, angle, 15, win.id);
 
             const glassLineGeom = new THREE.BoxGeometry(op.width, 0.02, 0.05);
-            addMeshWithEdges(glassLineGeom, glassMaterial, opCenterX, opCenterY, 0.02, angle);
+            addMeshWithEdges(glassLineGeom, glassMaterial, opCenterX, opCenterY, 0.02, angle, 15, win.id);
           }
         } else if (op.type === 'door') {
           const door = op.element as any;
@@ -1199,7 +1316,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             // Embasamento sob a porta se a parede tiver baseOffset negativo
             if (belowDoorH > 0.02) {
               const subGeom = new THREE.BoxGeometry(op.width, wallThickness, belowDoorH);
-              addMeshWithEdges(subGeom, wall3DMaterial, opCenterX, opCenterY, baseElev + belowDoorH / 2, angle);
+              addMeshWithEdges(subGeom, wall3DMaterial, opCenterX, opCenterY, baseElev + belowDoorH / 2, angle, 15, wall.id);
             }
 
             // Dintel acima da Porta
@@ -1211,7 +1328,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 opCenterX,
                 opCenterY,
                 openingBaseElev + doorH + dintelH / 2,
-                angle
+                angle,
+                15,
+                wall.id
               );
             }
 
@@ -1225,8 +1344,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             const ly = wall.start.y + (dy / wallLen) * leftDist;
             const rx = wall.start.x + (dx / wallLen) * rightDist;
             const ry = wall.start.y + (dy / wallLen) * rightDist;
-            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, lx, ly, openingBaseElev + doorH / 2, angle);
-            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, rx, ry, openingBaseElev + doorH / 2, angle);
+            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, lx, ly, openingBaseElev + doorH / 2, angle, 15, door.id);
+            addMeshWithEdges(postGeom, doorCat === 'VaoLivre' ? sillMaterial : frameMaterial, rx, ry, openingBaseElev + doorH / 2, angle, 15, door.id);
 
             if (doorCat === 'VaoLivre') {
               // Vão Livre: sem folha de porta (apenas passagem aberta com requadro)
@@ -1243,7 +1362,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 opCenterX - ux * shift + nxDoor * 0.02,
                 opCenterY - uy * shift + nyDoor * 0.02,
                 openingBaseElev + doorH / 2,
-                angle
+                angle,
+                15,
+                door.id
               );
               addMeshWithEdges(
                 panelGeom,
@@ -1251,7 +1372,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 opCenterX + ux * shift - nxDoor * 0.02,
                 opCenterY + uy * shift - nyDoor * 0.02,
                 openingBaseElev + doorH / 2,
-                angle
+                angle,
+                15,
+                door.id
               );
             } else if (doorCat === 'Dupla') {
               // Porta / Portão Folha Dupla (2 folhas opostas)
@@ -1264,7 +1387,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 lx + Math.cos(angle + swingSign * 0.9) * (halfLeafW / 2),
                 ly + Math.sin(angle + swingSign * 0.9) * (halfLeafW / 2),
                 openingBaseElev + doorH / 2,
-                angle + swingSign * 0.9
+                angle + swingSign * 0.9,
+                15,
+                door.id
               );
               addMeshWithEdges(
                 leafGeom,
@@ -1272,7 +1397,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 rx - Math.cos(angle - swingSign * 0.9) * (halfLeafW / 2),
                 ry - Math.sin(angle - swingSign * 0.9) * (halfLeafW / 2),
                 openingBaseElev + doorH / 2,
-                angle - swingSign * 0.9
+                angle - swingSign * 0.9,
+                15,
+                door.id
               );
             } else {
               // Folha simples (Giro / Pivotante)
@@ -1290,7 +1417,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 hingeX,
                 hingeY,
                 openingBaseElev + doorH / 2,
-                angle + swingAngle
+                angle + swingAngle,
+                15,
+                door.id
               );
             }
           } else {
@@ -1309,13 +1438,139 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     elements.blocks,
     elements.stairs,
     elements.railings,
+    elements.siteBoundaries,
     elements.sections,
     levels,
     activeLevelId,
     underlayLevelId,
     activeView,
     activeSectionId,
+    currentVisualStyle,
   ]);
+
+  // 2B. Destaque Visual Instantâneo de Seleção em 3D / Corte / Fachada (sem reconstruir geometria)
+  useEffect(() => {
+    const group = wallGroupRef.current;
+    if (!group) return;
+    if (activeView !== '3d' && activeView !== 'section' && activeView !== 'elevation') return;
+
+    if (!selectionMatRef.current) {
+      selectionMatRef.current = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0369a1,
+        emissiveIntensity: 0.45,
+        roughness: 0.35,
+        metalness: 0.1,
+      });
+    }
+    if (!selectionEdgeMatRef.current) {
+      selectionEdgeMatRef.current = new THREE.LineBasicMaterial({
+        color: 0x7dd3fc,
+        linewidth: 2,
+      });
+    }
+
+    const selSet = new Set(selectedElementIds);
+    group.traverse((obj) => {
+      const elemId = obj.userData?.elementId;
+      if (!elemId) return;
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.userData.origMaterial === undefined) {
+          mesh.userData.origMaterial = mesh.material;
+        }
+        mesh.material = selSet.has(elemId) ? selectionMatRef.current! : mesh.userData.origMaterial;
+      } else if ((obj as THREE.LineSegments).isLineSegments) {
+        const line = obj as THREE.LineSegments;
+        if (line.userData.origMaterial === undefined) {
+          line.userData.origMaterial = line.material;
+        }
+        line.material = selSet.has(elemId) ? selectionEdgeMatRef.current! : line.userData.origMaterial;
+      }
+    });
+  }, [
+    selectedElementIds,
+    activeView,
+    elements.walls,
+    elements.doors,
+    elements.windows,
+    elements.floors,
+    elements.roofs,
+    elements.columns,
+    elements.blocks,
+    elements.stairs,
+    elements.railings,
+    activeSectionId,
+  ]);
+
+  // 2C. Raycasting 3D para seleção por clique no Corte e na Fachada (respeitando o plano de corte)
+  const pickElementAtScreenPos = useCallback(
+    (clientX: number, clientY: number): string | null => {
+      const container = containerRef.current;
+      const group = wallGroupRef.current;
+      const cam = activeView === '3d' ? perspCameraRef.current : orthoCameraRef.current;
+      if (!container || !group || !cam) return null;
+
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+
+      const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+      const raycaster = new THREE.Raycaster();
+      raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), cam);
+      const hits = raycaster.intersectObjects(group.children, true);
+      const clipPlane = activeView === 'section' ? sectionClipPlaneRef.current : null;
+
+      for (const hit of hits) {
+        if (!(hit.object as THREE.Mesh).isMesh) continue;
+        if (clipPlane && clipPlane.distanceToPoint(hit.point) < -0.02) continue;
+
+        let cur: THREE.Object3D | null = hit.object;
+        while (cur) {
+          if (cur.userData && typeof cur.userData.elementId === 'string') {
+            return cur.userData.elementId;
+          }
+          cur = cur.parent;
+        }
+      }
+      return null;
+    },
+    [activeView]
+  );
+
+  // 2D. Proteção global anti-travamento de Pan/Órbita + Delete no Corte/Fachada/3D
+  useEffect(() => {
+    const releaseDrags = () => {
+      isDraggingSectionRef.current = false;
+      orbitRef.current.isDragging = false;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeView !== 'section' && activeView !== 'elevation' && activeView !== '3d') return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const sel = bimStore.getState().selectedElementIds;
+        if (sel.length > 0) {
+          e.preventDefault();
+          bimStore.removeElements(sel);
+        }
+      } else if (e.key === 'Escape') {
+        bimStore.clearSelection();
+        bimStore.setActiveTool('select');
+      }
+    };
+    window.addEventListener('pointerup', releaseDrags);
+    window.addEventListener('blur', releaseDrags);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerup', releaseDrags);
+      window.removeEventListener('blur', releaseDrags);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [activeView]);
 
   // 3. Listener nativo de Wheel (sem aviso de passive event listener)
   useEffect(() => {
@@ -1447,19 +1702,50 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         e.preventDefault();
       }
     } else if (activeView === 'section' || activeView === 'elevation') {
-      // Arraste para Pan da Vista de Corte ou Fachada
-      isDraggingSectionRef.current = true;
-      lastSectionMouseRef.current = { x: e.clientX, y: e.clientY };
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {}
-      e.preventDefault();
+      if (e.button === 1) {
+        // Somente botão do meio (Scroll) faz Pan em Corte / Fachada
+        isDraggingSectionRef.current = true;
+        lastSectionMouseRef.current = { x: e.clientX, y: e.clientY };
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
+        e.preventDefault();
+      } else if (e.button === 2) {
+        // Botão direito NÃO arrasta: apenas cancela ferramenta / limpa seleção
+        isDraggingSectionRef.current = false;
+        e.preventDefault();
+        if (bimStore.getState().activeTool !== 'select') {
+          bimStore.setActiveTool('select');
+        } else {
+          bimStore.clearSelection();
+        }
+      } else if (e.button === 0 && activeView === 'elevation') {
+        // Botão esquerdo na Fachada seleciona elementos 3D via Raycaster
+        const hitId = pickElementAtScreenPos(e.clientX, e.clientY);
+        if (hitId) {
+          if (e.shiftKey) {
+            const curSel = bimStore.getState().selectedElementIds;
+            const nextSel = curSel.includes(hitId)
+              ? curSel.filter((id) => id !== hitId)
+              : [...curSel, hitId];
+            bimStore.setSelectedElementIds(nextSel);
+          } else {
+            bimStore.setSelectedElementIds([hitId]);
+          }
+        } else if (!e.shiftKey) {
+          bimStore.clearSelection();
+        }
+      }
     }
   };
 
   const handlePointerMoveContainer = (e: React.PointerEvent) => {
     if (activeView === '3d') {
       if (!orbitRef.current.isDragging) return;
+      if (e.buttons === 0) {
+        orbitRef.current.isDragging = false;
+        return;
+      }
 
       const dx = e.clientX - orbitRef.current.lastMouse.x;
       const dy = e.clientY - orbitRef.current.lastMouse.y;
@@ -1490,6 +1776,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         }
       }
     } else if ((activeView === 'section' || activeView === 'elevation') && isDraggingSectionRef.current) {
+      // Trava de segurança: se o botão do meio (bit 4) já foi solto, encerra o pan imediatamente
+      if ((e.buttons & 4) === 0) {
+        isDraggingSectionRef.current = false;
+        return;
+      }
       const dx = e.clientX - lastSectionMouseRef.current.x;
       const dy = e.clientY - lastSectionMouseRef.current.y;
       lastSectionMouseRef.current = { x: e.clientX, y: e.clientY };
@@ -1502,17 +1793,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   };
 
   const handlePointerUpContainer = (e: React.PointerEvent) => {
-    if (activeView === '3d') {
-      orbitRef.current.isDragging = false;
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {}
-    } else if (activeView === 'section' || activeView === 'elevation') {
-      isDraggingSectionRef.current = false;
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {}
-    }
+    orbitRef.current.isDragging = false;
+    isDraggingSectionRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
   };
 
   return (
@@ -1530,6 +1815,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       onPointerDown={handlePointerDownContainer}
       onPointerMove={handlePointerMoveContainer}
       onPointerUp={handlePointerUpContainer}
+      onPointerCancel={handlePointerUpContainer}
+      onLostPointerCapture={handlePointerUpContainer}
     >
       {/* Subcontainer isolado para o WebGL do Three.js */}
       <div
@@ -1555,13 +1842,15 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         />
       )}
 
-      {/* Overlay 2D Interativo para Vistas de Corte (Cotas Técnicas no Corte, Níveis e Snaps de Altura) */}
+      {/* Overlay 2D Interativo para Vistas de Corte (Cotas Técnicas no Corte, Níveis, Seleção e Snaps de Altura) */}
       {activeView === 'section' && (
         <SectionOverlay
           sectionPanRef={sectionPanRef}
           zoomRef={zoomRef}
           triggerRender={triggerRender}
           onCursorMove={onCursorMove}
+          onPickModelElement={pickElementAtScreenPos}
+          onZoomToFit={zoomToFitProject}
         />
       )}
 
@@ -1736,6 +2025,133 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         >
           <Crosshair size={14} />
         </button>
+
+        {/* Seletor de Escala da Vista (1:25, 1:50, 1:100, 1:200 — estilo Barra de Controle de Vista Revit) */}
+        {(activeView === 'plan' || activeView === 'section' || activeView === 'elevation') && (
+          <>
+            <div style={{ width: 1, height: 16, background: 'var(--border-color)', margin: '0 2px' }} />
+            <select
+              value={currentViewScale}
+              onChange={(e) =>
+                bimStore.setViewScale(currentViewType, currentViewTargetId, e.target.value as ViewportScale)
+              }
+              title="Escala da Vista (reflete nas cotas, anotações e automaticamente na Prancha)"
+              style={{
+                background: 'rgba(15, 23, 42, 0.9)',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+                color: '#e0f2fe',
+                borderRadius: '5px',
+                padding: '3px 6px',
+                fontSize: '11px',
+                fontWeight: 700,
+                fontFamily: 'var(--font-mono)',
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              {VIEW_SCALE_OPTIONS.map((sc) => (
+                <option key={sc} value={sc} style={{ background: '#0f172a', color: '#f8fafc' }}>
+                  {sc}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+
+        {/* Seletor de Estilo Visual do Revit (5 estilos oficiais: Arame, Linha Oculta, Sombreado, Cores Consistentes, Realista) */}
+        <div style={{ width: 1, height: 16, background: 'var(--border-color)', margin: '0 2px' }} />
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            onClick={() => setShowStyleMenu((prev) => !prev)}
+            title={`Estilo Visual: ${getVisualStyleMeta(currentVisualStyle).label}`}
+            style={{
+              background: showStyleMenu ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)',
+              border: `1px solid ${showStyleMenu ? 'var(--cad-cyan)' : 'var(--border-color)'}`,
+              color: '#e2e8f0',
+              cursor: 'pointer',
+              padding: '4px 8px',
+              borderRadius: '5px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: '11px',
+              fontWeight: 600,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <CubeIcon size={12} color="var(--cad-cyan)" />
+            <span>{getVisualStyleMeta(currentVisualStyle).shortLabel}</span>
+            <ChevronUp size={11} color="var(--text-dim)" />
+          </button>
+
+          {showStyleMenu && (
+            <div
+              style={{
+                position: 'absolute',
+                bottom: 'calc(100% + 8px)',
+                left: 0,
+                width: 245,
+                background: 'rgba(15, 23, 42, 0.97)',
+                border: '1px solid var(--border-color)',
+                borderRadius: 8,
+                padding: 5,
+                boxShadow: '0 10px 28px rgba(0,0,0,0.6)',
+                zIndex: 60,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
+            >
+              <div
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 700,
+                  color: 'var(--text-muted)',
+                  padding: '4px 8px 6px',
+                  borderBottom: '1px solid rgba(51, 65, 85, 0.6)',
+                  marginBottom: 2,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.04em',
+                }}
+              >
+                Estilo Visual (Revit)
+              </div>
+              {VISUAL_STYLE_OPTIONS.map((opt) => {
+                const isAct = currentVisualStyle === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      bimStore.setViewVisualStyle(currentViewType, currentViewTargetId, opt.id);
+                      setShowStyleMenu(false);
+                    }}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '6px 8px',
+                      borderRadius: 5,
+                      border: `1px solid ${isAct ? 'rgba(56, 189, 248, 0.5)' : 'transparent'}`,
+                      background: isAct ? 'rgba(56, 189, 248, 0.14)' : 'transparent',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 1,
+                    }}
+                  >
+                    <span style={{ fontSize: '11.5px', fontWeight: isAct ? 700 : 600, color: isAct ? '#38bdf8' : '#f1f5f9' }}>
+                      {opt.label}
+                    </span>
+                    <span style={{ fontSize: '9.5px', color: '#94a3b8', lineHeight: 1.25 }}>
+                      {opt.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
     </div>
