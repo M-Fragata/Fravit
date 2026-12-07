@@ -1,7 +1,7 @@
 {
   "app": "Fravit",
   "version": "1.0.0",
-  "exportedAt": "2026-12-07T18:44:57.929Z",
+  "exportedAt": "2026-12-07T20:08:19.962Z",
   "project": {
     "id": "demo-two-story-house",
     "title": "Residência 2 Pavimentos - Modelo Prefeitura",
@@ -839,7 +839,7 @@
             ],
             "pitch": 38,
             "overhang": 0.6,
-            "roofStyle": "gable",
+            "roofStyle": "hip",
             "slopeDirectionDeg": 0,
             "baseOffset": 2.8,
             "thickness": 0.16,

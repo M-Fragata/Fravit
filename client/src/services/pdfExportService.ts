@@ -27,6 +27,9 @@ import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
 import {
   formatElevationNBR,
   formatOpeningFractionTag,
+  computeDoorTagWorldPos,
+  computeWindowTagWorldPos,
+  computeRoofSlopeSymbolPaper,
   resolveSectionSheetReference,
 } from '../cad-core/geometry/annotations2D';
 import { computeDimensionLabelLayout } from '../cad-core/geometry/revitDimension';
@@ -618,9 +621,13 @@ export const pdfExportService = {
           }
 
           if (showOpeningTags && door.showTag !== false) {
-            const frac = formatOpeningFractionTag(door.width, door.height, undefined, door.tagCode);
-            const tagX = centerX + (doorCx - nx * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
-            const tagY = centerY - (doorCy - ny * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
+            const frac = formatOpeningFractionTag(door.width, door.height, undefined, undefined);
+            const tagWorld = computeDoorTagWorldPos(door, host) ?? {
+              x: doorCx + nx * facing * (door.width * 0.44),
+              y: doorCy + ny * facing * (door.width * 0.44),
+            };
+            const tagX = centerX + tagWorld.x * mmPerMeter;
+            const tagY = centerY - tagWorld.y * mmPerMeter;
             doc.setFont('helvetica', 'bold');
             doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
             if (isColored) {
@@ -679,9 +686,13 @@ export const pdfExportService = {
           doc.setLineDashPattern([], 0);
 
           if (showOpeningTags && win.showTag !== false) {
-            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, win.tagCode);
-            const tagX = centerX + (winCx + nx * (host.thickness / 2 + 0.36)) * mmPerMeter;
-            const tagY = centerY - (winCy + ny * (host.thickness / 2 + 0.36)) * mmPerMeter;
+            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+            const tagWorld = computeWindowTagWorldPos(win, host) ?? {
+              x: winCx + nx * (host.thickness / 2 + 0.36),
+              y: winCy + ny * (host.thickness / 2 + 0.36),
+            };
+            const tagX = centerX + tagWorld.x * mmPerMeter;
+            const tagY = centerY - tagWorld.y * mmPerMeter;
             doc.setFont('helvetica', 'bold');
             doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.openingFont));
             if (isColored) {
@@ -1172,18 +1183,25 @@ export const pdfExportService = {
             );
           });
           overlay.slopeArrows.forEach((arr) => {
-            const ax = sOriginX + arr.start.x * mmPerMeter;
-            const ay = sOriginY - arr.start.y * mmPerMeter;
-            const bx = sOriginX + arr.end.x * mmPerMeter;
-            const by = sOriginY - arr.end.y * mmPerMeter;
-            doc.setLineWidth(0.25);
-            doc.line(ax, ay, bx, by);
+            const sym = computeRoofSlopeSymbolPaper(
+              sOriginX + arr.start.x * mmPerMeter,
+              sOriginY - arr.start.y * mmPerMeter,
+              sOriginX + arr.end.x * mmPerMeter,
+              sOriginY - arr.end.y * mmPerMeter,
+              arr.label
+            );
+            if (!sym) return;
+            const [tip, b1, b2] = sym.triangle;
             doc.setFillColor(15, 23, 42);
-            doc.circle(bx, by, 0.55, 'F');
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(5);
+            doc.triangle(tip.x, tip.y, b1.x, b1.y, b2.x, b2.y, 'F');
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(paperMmToPdfPt(sym.fontSizeMm));
             doc.setTextColor(15, 23, 42);
-            doc.text(arr.label, (ax + bx) / 2, (ay + by) / 2 - 1, { align: 'center' });
+            doc.text(sym.label, sym.textPos.x, sym.textPos.y, {
+              align: 'center',
+              baseline: 'middle',
+              angle: sym.pdfAngleDeg,
+            });
           });
         });
 

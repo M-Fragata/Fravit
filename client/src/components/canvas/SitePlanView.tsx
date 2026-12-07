@@ -4,6 +4,7 @@ import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
 import { computeSitePlanData } from '../../cad-core/geometry/sheetProjection';
 import { computeUrbanMetrics } from '../../cad-core/geometry/urbanMetrics';
 import { getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
+import { computeRoofSlopeSymbolPaper } from '../../cad-core/geometry/annotations2D';
 
 /**
  * Vista dedicada de Situação e Cobertura (Planta de Implantação no Lote + Telhados com Setas % + Recuos + Norte).
@@ -344,14 +345,24 @@ export const SitePlanView: React.FC = () => {
             {overlay.slopeArrows.map((arr, ai) => {
               const a = toScreen(arr.start.x, arr.start.y);
               const b = toScreen(arr.end.x, arr.end.y);
-              const mx = (a.sx + b.sx) / 2;
-              const my = (a.sy + b.sy) / 2;
+              const sym = computeRoofSlopeSymbolPaper(a.sx, a.sy, b.sx, b.sy, arr.label, zoom / 5);
+              if (!sym) return null;
+              const [tip, b1, b2] = sym.triangle;
               return (
                 <g key={ai}>
-                  <line x1={a.sx} y1={a.sy} x2={b.sx} y2={b.sy} stroke="#f59e0b" strokeWidth={1.6} />
-                  <circle cx={b.sx} cy={b.sy} r={3} fill="#f59e0b" />
-                  <text x={mx} y={my - 5} textAnchor="middle" fontSize={10.5} fontWeight="bold" fill="#fbbf24">
-                    {arr.label}
+                  <polygon
+                    points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`}
+                    fill="#f59e0b"
+                  />
+                  <text
+                    transform={`translate(${sym.textPos.x}, ${sym.textPos.y}) rotate(${sym.svgRotateDeg})`}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={sym.fontSizeMm}
+                    fontWeight="700"
+                    fill="#fbbf24"
+                  >
+                    {sym.label}
                   </text>
                 </g>
               );

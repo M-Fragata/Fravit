@@ -30,6 +30,9 @@ import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import {
   formatElevationNBR,
   formatOpeningFractionTag,
+  computeDoorTagWorldPos,
+  computeWindowTagWorldPos,
+  computeRoofSlopeSymbolPaper,
   resolveSectionSheetReference,
 } from '../../cad-core/geometry/annotations2D';
 import { computeDimensionLabelLayout } from '../../cad-core/geometry/revitDimension';
@@ -1498,24 +1501,31 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                                 />
                               ))}
                               {overlay.slopeArrows.map((arr, ai) => {
-                                const ax = arr.start.x * mmPerMeter;
-                                const ay = -arr.start.y * mmPerMeter;
-                                const bx = arr.end.x * mmPerMeter;
-                                const by = -arr.end.y * mmPerMeter;
+                                const sym = computeRoofSlopeSymbolPaper(
+                                  arr.start.x * mmPerMeter,
+                                  -arr.start.y * mmPerMeter,
+                                  arr.end.x * mmPerMeter,
+                                  -arr.end.y * mmPerMeter,
+                                  arr.label
+                                );
+                                if (!sym) return null;
+                                const [tip, b1, b2] = sym.triangle;
                                 return (
                                   <g key={ai}>
-                                    <line x1={ax} y1={ay} x2={bx} y2={by} stroke="#0f172a" strokeWidth={0.4} />
-                                    <circle cx={bx} cy={by} r={0.8} fill="#0f172a" />
+                                    <polygon
+                                      points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`}
+                                      fill="#0f172a"
+                                    />
                                     <text
-                                      x={(ax + bx) / 2}
-                                      y={(ay + by) / 2 - 1.2}
+                                      transform={`translate(${sym.textPos.x}, ${sym.textPos.y}) rotate(${sym.svgRotateDeg})`}
                                       textAnchor="middle"
-                                      fontSize={3.4}
-                                      fontWeight="bold"
+                                      dominantBaseline="central"
+                                      fontSize={sym.fontSizeMm}
+                                      fontWeight="600"
                                       fill="#0f172a"
                                       fontFamily="Inter, sans-serif"
                                     >
-                                      {arr.label}
+                                      {sym.label}
                                     </text>
                                   </g>
                                 );
@@ -2138,9 +2148,13 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                       const p1Y = -(winCy - uy * halfW) * mmPerMeter;
                       const p2X = (winCx + ux * halfW) * mmPerMeter;
                       const p2Y = -(winCy + uy * halfW) * mmPerMeter;
-                      const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, win.tagCode);
-                      const tagX = (winCx + nx * (host.thickness / 2 + 0.36)) * mmPerMeter;
-                      const tagY = -(winCy + ny * (host.thickness / 2 + 0.36)) * mmPerMeter;
+                      const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+                      const tagWorld = computeWindowTagWorldPos(win, host) ?? {
+                        x: winCx + nx * (host.thickness / 2 + 0.36),
+                        y: winCy + ny * (host.thickness / 2 + 0.36),
+                      };
+                      const tagX = tagWorld.x * mmPerMeter;
+                      const tagY = -tagWorld.y * mmPerMeter;
 
                       return (
                         <g key={win.id}>
@@ -2252,9 +2266,13 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                       const rightX = (doorCx + ux * halfW) * mmPerMeter;
                       const rightY = -(doorCy + uy * halfW) * mmPerMeter;
 
-                      const frac = formatOpeningFractionTag(door.width, door.height, undefined, door.tagCode);
-                      const tagX = (doorCx - nx * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
-                      const tagY = -(doorCy - ny * facing * (host.thickness / 2 + 0.34)) * mmPerMeter;
+                      const frac = formatOpeningFractionTag(door.width, door.height, undefined, undefined);
+                      const tagWorld = computeDoorTagWorldPos(door, host) ?? {
+                        x: doorCx + nx * facing * (door.width * 0.44),
+                        y: doorCy + ny * facing * (door.width * 0.44),
+                      };
+                      const tagX = tagWorld.x * mmPerMeter;
+                      const tagY = -tagWorld.y * mmPerMeter;
 
                       return (
                         <g key={door.id}>

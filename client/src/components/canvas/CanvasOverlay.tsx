@@ -41,6 +41,9 @@ import {
   drawOpeningTag2D,
   formatOpeningDimensionTag,
   formatOpeningFractionTag,
+  computeDoorTagWorldPos,
+  computeWindowTagWorldPos,
+  computeRoofSlopeSymbolPaper,
   resolveSectionSheetReference,
 } from '../../cad-core/geometry/annotations2D';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
@@ -217,13 +220,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   // Estados para Seleção por Caixa (Marquee Revit) e Arrasto/Modificação (Move / Stretch)
   const [marqueeBox, setMarqueeBox] = useState<{ start: Point2D; current: Point2D } | null>(null);
   const [dragAction, setDragAction] = useState<{
-    mode: 'move' | 'stretch_wall_grip' | 'slide_aperture';
+    mode: 'move' | 'stretch_wall_grip' | 'slide_aperture' | 'drag_opening_tag';
     startWorld: Point2D;
     currentWorld: Point2D;
     wallId?: string;
     gripPoint?: 'start' | 'end';
     targetId?: string;
     apertureType?: 'door' | 'window';
+    initialTagOffset?: Point2D;
     disjoin?: boolean;
     guideAxis?: {
       start: Point2D;
@@ -233,13 +237,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   } | null>(null);
   const marqueeBoxRef = useRef<{ start: Point2D; current: Point2D } | null>(null);
   const dragActionRef = useRef<{
-    mode: 'move' | 'stretch_wall_grip' | 'slide_aperture';
+    mode: 'move' | 'stretch_wall_grip' | 'slide_aperture' | 'drag_opening_tag';
     startWorld: Point2D;
     currentWorld: Point2D;
     wallId?: string;
     gripPoint?: 'start' | 'end';
     targetId?: string;
     apertureType?: 'door' | 'window';
+    initialTagOffset?: Point2D;
     disjoin?: boolean;
     guideAxis?: {
       start: Point2D;
@@ -702,42 +707,32 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.stroke();
         });
 
-        // Setas de Caimento com porcentagem (%)
+        // Simbologia de caimento (triângulo sólido + percentual orientado atrás da base)
         overlay.slopeArrows.forEach((arrow) => {
           const s = worldToScreen(arrow.start.x, arrow.start.y);
           const e = worldToScreen(arrow.end.x, arrow.end.y);
-          const adx = e.x - s.x;
-          const ady = e.y - s.y;
-          const aLen = Math.hypot(adx, ady);
-          if (aLen < 10) return;
-          const ang = Math.atan2(ady, adx);
+          const sym = computeRoofSlopeSymbolPaper(s.x, s.y, e.x, e.y, arrow.label, pxPerMm);
+          if (!sym) return;
+          const [tip, b1, b2] = sym.triangle;
 
-          ctx.strokeStyle = isMonoPlan ? '#e2e8f0' : '#fb923c';
           ctx.fillStyle = isMonoPlan ? '#e2e8f0' : '#fb923c';
-          ctx.lineWidth = 1.4;
           ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.stroke();
-
-          // Ponta da seta
-          const head = Math.max(2, 1.4 * pxPerMm);
-          ctx.beginPath();
-          ctx.moveTo(e.x, e.y);
-          ctx.lineTo(e.x - head * Math.cos(ang - 0.45), e.y - head * Math.sin(ang - 0.45));
-          ctx.lineTo(e.x - head * Math.cos(ang + 0.45), e.y - head * Math.sin(ang + 0.45));
+          ctx.moveTo(tip.x, tip.y);
+          ctx.lineTo(b1.x, b1.y);
+          ctx.lineTo(b2.x, b2.y);
           ctx.closePath();
           ctx.fill();
 
-          const mx = (s.x + e.x) / 2;
-          const my = (s.y + e.y) / 2;
-          const slopeFs = PAPER_MM_SPEC.roofSlopeFont * pxPerMm;
-          if (slopeFs >= 2.0) {
-            ctx.font = `700 ${slopeFs}px "JetBrains Mono", monospace`;
+          if (sym.fontSizeMm >= 2.0) {
+            ctx.save();
+            ctx.translate(sym.textPos.x, sym.textPos.y);
+            ctx.rotate((sym.svgRotateDeg * Math.PI) / 180);
+            ctx.font = `700 ${sym.fontSizeMm}px "JetBrains Mono", monospace`;
             ctx.textAlign = 'center';
-            ctx.textBaseline = 'bottom';
+            ctx.textBaseline = 'middle';
             ctx.fillStyle = isMonoPlan ? '#f8fafc' : '#fdba74';
-            ctx.fillText(arrow.label, mx, my - Math.max(1, 0.6 * pxPerMm));
+            ctx.fillText(sym.label, 0, 0);
+            ctx.restore();
           }
         });
         ctx.restore();
@@ -971,25 +966,46 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.restore();
         }
 
-        // Tag automática NBR em fração vertical (ex: 80 / 2.10) — escala real de papel sem caixinha
+        // Tag automática NBR em fração vertical (ex: 90 / 2.10) — dentro do arco da porta, sem P1/P2 e arrastável
         if (showOpeningTags && door.showTag !== false) {
-          const tagOffsetM = host.thickness / 2 + 0.36;
-          const tagWorld = {
-            x: doorCx - perpX * tagOffsetM * facingSign,
-            y: doorCy - perpY * tagOffsetM * facingSign,
-          };
-          const tag = formatOpeningDimensionTag(door.width, door.height, undefined, door.tagCode);
-          const frac = formatOpeningFractionTag(door.width, door.height, undefined, door.tagCode);
-          drawOpeningTag2D(
-            ctx,
-            worldToScreen(tagWorld.x, tagWorld.y),
-            tag.main,
-            undefined,
-            isMonoPlan ? '#e2e8f0' : '#f59e0b',
-            annotScale,
-            frac,
-            pxPerMm
-          );
+          const baseTagWorld = computeDoorTagWorldPos(door, host);
+          if (baseTagWorld) {
+            const isDraggingThisTag =
+              dragActionRef.current?.mode === 'drag_opening_tag' &&
+              dragActionRef.current.apertureType === 'door' &&
+              dragActionRef.current.targetId === door.id;
+            const tagWorld = isDraggingThisTag && dragActionRef.current
+              ? {
+                  x: baseTagWorld.x + (dragActionRef.current.currentWorld.x - dragActionRef.current.startWorld.x),
+                  y: baseTagWorld.y + (dragActionRef.current.currentWorld.y - dragActionRef.current.startWorld.y),
+                }
+              : baseTagWorld;
+            const tagScr = worldToScreen(tagWorld.x, tagWorld.y);
+            if (isDraggingThisTag) {
+              const anchorScr = worldToScreen(doorCx, doorCy);
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(anchorScr.x, anchorScr.y);
+              ctx.lineTo(tagScr.x, tagScr.y);
+              ctx.stroke();
+              ctx.restore();
+            }
+            const tag = formatOpeningDimensionTag(door.width, door.height, undefined, undefined);
+            const frac = formatOpeningFractionTag(door.width, door.height, undefined, undefined);
+            drawOpeningTag2D(
+              ctx,
+              tagScr,
+              tag.main,
+              undefined,
+              isMonoPlan ? '#e2e8f0' : '#f59e0b',
+              annotScale,
+              frac,
+              pxPerMm
+            );
+          }
         }
       });
 
@@ -1039,22 +1055,46 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
         ctx.restore();
 
-        // Tag automática NBR em fração vertical + Peitoril ao lado — escala real de papel sem caixinha
+        // Tag automática NBR em fração vertical + Peitoril ao lado — sem J1/J2 e arrastável
         if (showOpeningTags && win.showTag !== false) {
-          const tagOffsetM = host.thickness / 2 + 0.38;
-          const tagWorld = { x: winCx + perpX * tagOffsetM, y: winCy + perpY * tagOffsetM };
-          const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, win.tagCode);
-          const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, win.tagCode);
-          drawOpeningTag2D(
-            ctx,
-            worldToScreen(tagWorld.x, tagWorld.y),
-            tag.main,
-            tag.sub,
-            isMonoPlan ? '#e2e8f0' : '#38bdf8',
-            annotScale,
-            frac,
-            pxPerMm
-          );
+          const baseTagWorld = computeWindowTagWorldPos(win, host);
+          if (baseTagWorld) {
+            const isDraggingThisTag =
+              dragActionRef.current?.mode === 'drag_opening_tag' &&
+              dragActionRef.current.apertureType === 'window' &&
+              dragActionRef.current.targetId === win.id;
+            const tagWorld = isDraggingThisTag && dragActionRef.current
+              ? {
+                  x: baseTagWorld.x + (dragActionRef.current.currentWorld.x - dragActionRef.current.startWorld.x),
+                  y: baseTagWorld.y + (dragActionRef.current.currentWorld.y - dragActionRef.current.startWorld.y),
+                }
+              : baseTagWorld;
+            const tagScr = worldToScreen(tagWorld.x, tagWorld.y);
+            if (isDraggingThisTag) {
+              const anchorScr = worldToScreen(winCx, winCy);
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(anchorScr.x, anchorScr.y);
+              ctx.lineTo(tagScr.x, tagScr.y);
+              ctx.stroke();
+              ctx.restore();
+            }
+            const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, undefined);
+            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+            drawOpeningTag2D(
+              ctx,
+              tagScr,
+              tag.main,
+              tag.sub,
+              isMonoPlan ? '#e2e8f0' : '#38bdf8',
+              annotScale,
+              frac,
+              pxPerMm
+            );
+          }
         }
       });
 
@@ -4082,6 +4122,61 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
+        // A2. Checa clique direto em Tag de Porta ou Janela para arrastar/reposicionar livremente
+        if (showOpeningTags && !e.ctrlKey && !e.shiftKey) {
+          const TAG_HIT_PX = 18;
+          for (const door of levelDoors) {
+            if (door.showTag === false) continue;
+            const host = levelWalls.find((w) => w.id === door.wallId);
+            if (!host) continue;
+            const tagW = computeDoorTagWorldPos(door, host);
+            if (!tagW) continue;
+            const tagS = worldToScreen(tagW.x, tagW.y);
+            if (Math.hypot(screenClick.x - tagS.x, screenClick.y - tagS.y) <= TAG_HIT_PX) {
+              bimStore.setSelectedElementIds([door.id]);
+              const act = {
+                mode: 'drag_opening_tag' as const,
+                startWorld: rawWorld,
+                currentWorld: rawWorld,
+                targetId: door.id,
+                apertureType: 'door' as const,
+                initialTagOffset: door.tagOffset ? { ...door.tagOffset } : { x: 0, y: 0 },
+              };
+              setDragAction(act);
+              dragActionRef.current = act;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {}
+              return;
+            }
+          }
+          for (const win of levelWindows) {
+            if (win.showTag === false) continue;
+            const host = levelWalls.find((w) => w.id === win.wallId);
+            if (!host) continue;
+            const tagW = computeWindowTagWorldPos(win, host);
+            if (!tagW) continue;
+            const tagS = worldToScreen(tagW.x, tagW.y);
+            if (Math.hypot(screenClick.x - tagS.x, screenClick.y - tagS.y) <= TAG_HIT_PX) {
+              bimStore.setSelectedElementIds([win.id]);
+              const act = {
+                mode: 'drag_opening_tag' as const,
+                startWorld: rawWorld,
+                currentWorld: rawWorld,
+                targetId: win.id,
+                apertureType: 'window' as const,
+                initialTagOffset: win.tagOffset ? { ...win.tagOffset } : { x: 0, y: 0 },
+              };
+              setDragAction(act);
+              dragActionRef.current = act;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {}
+              return;
+            }
+          }
+        }
+
         let foundId: string | null = null;
 
         // B. Checa Portas (nível ativo)
@@ -5370,7 +5465,17 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const dy = action.currentWorld.y - action.startWorld.y;
       const moveDist = Math.hypot(dx, dy);
 
-      if (moveDist > 0.04) {
+      if (action.mode === 'drag_opening_tag' && action.targetId && action.apertureType) {
+        if (moveDist > 0.01) {
+          const base = action.initialTagOffset ?? { x: 0, y: 0 };
+          bimStore.updateElements([action.targetId], action.apertureType, {
+            tagOffset: {
+              x: Number((base.x + dx).toFixed(4)),
+              y: Number((base.y + dy).toFixed(4)),
+            },
+          });
+        }
+      } else if (moveDist > 0.04) {
         if (action.mode === 'move') {
           bimStore.moveElements(
             state.selectedElementIds,

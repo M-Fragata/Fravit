@@ -1,4 +1,12 @@
-import type { HatchPattern, Point2D, SectionElement, Sheet } from '../types';
+import type {
+  DoorElement,
+  HatchPattern,
+  Point2D,
+  SectionElement,
+  Sheet,
+  WallElement,
+  WindowElement,
+} from '../types';
 import { PAPER_MM_SPEC } from './viewDisplay';
 
 /**
@@ -45,6 +53,88 @@ export function formatOpeningFractionTag(
   const heightText = height.toFixed(2);
   const sillText = sillHeight !== undefined ? sillHeight.toFixed(2) : undefined;
   return { widthText, heightText, sillText, code };
+}
+
+/**
+ * Calcula a posição mundial (em metros) da tag de uma Porta:
+ * - Giro / Pivotante: centralizada DENTRO do arco de abertura (circunferência)
+ * - Dupla: centralizada entre os dois arcos
+ * - Correr / Vão Livre: rente ao vão, centralizada ao lado da folha
+ * Soma `door.tagOffset` caso o usuário tenha arrastado a tag manualmente.
+ */
+export function computeDoorTagWorldPos(
+  door: Pick<DoorElement, 'offsetRatio' | 'width' | 'flipFacing' | 'flipHand' | 'category' | 'tagOffset'>,
+  host: Pick<WallElement, 'start' | 'end' | 'thickness'>
+): Point2D | null {
+  const dx = host.end.x - host.start.x;
+  const dy = host.end.y - host.start.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 0.05) return null;
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const perpX = -uy;
+  const perpY = ux;
+  const doorCx = host.start.x + ux * (door.offsetRatio * len);
+  const doorCy = host.start.y + uy * (door.offsetRatio * len);
+  const facingSign = door.flipFacing ? -1 : 1;
+  const cat = door.category || 'Giro';
+
+  let baseX = doorCx;
+  let baseY = doorCy;
+
+  if (cat === 'Correr' || cat === 'VaoLivre') {
+    const offM = host.thickness / 2 + 0.28;
+    baseX = doorCx - perpX * offM * facingSign;
+    baseY = doorCy - perpY * offM * facingSign;
+  } else if (cat === 'Dupla') {
+    // Centralizada entre os dois arcos de abertura
+    const offM = Math.max(host.thickness / 2 + 0.22, door.width * 0.24);
+    baseX = doorCx + perpX * offM * facingSign;
+    baseY = doorCy + perpY * offM * facingSign;
+  } else {
+    // Giro / Pivotante: posicionada exatamente dentro do setor circular do arco
+    const isLeftHinge = !door.flipHand;
+    const halfW = door.width / 2;
+    const hingeX = isLeftHinge ? doorCx - ux * halfW : doorCx + ux * halfW;
+    const hingeY = isLeftHinge ? doorCy - uy * halfW : doorCy + uy * halfW;
+    const alongSign = isLeftHinge ? 1 : -1;
+    const dist = door.width * 0.42;
+    baseX = hingeX + ux * (alongSign * dist) + perpX * (facingSign * dist);
+    baseY = hingeY + uy * (alongSign * dist) + perpY * (facingSign * dist);
+  }
+
+  return {
+    x: baseX + (door.tagOffset?.x || 0),
+    y: baseY + (door.tagOffset?.y || 0),
+  };
+}
+
+/**
+ * Calcula a posição mundial (em metros) da tag de uma Janela,
+ * somando `win.tagOffset` caso o usuário tenha arrastado a tag manualmente.
+ */
+export function computeWindowTagWorldPos(
+  win: Pick<WindowElement, 'offsetRatio' | 'tagOffset'>,
+  host: Pick<WallElement, 'start' | 'end' | 'thickness'>
+): Point2D | null {
+  const dx = host.end.x - host.start.x;
+  const dy = host.end.y - host.start.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 0.05) return null;
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const perpX = -uy;
+  const perpY = ux;
+  const winCx = host.start.x + ux * (win.offsetRatio * len);
+  const winCy = host.start.y + uy * (win.offsetRatio * len);
+  const offM = host.thickness / 2 + 0.32;
+
+  return {
+    x: winCx + perpX * offM + (win.tagOffset?.x || 0),
+    y: winCy + perpY * offM + (win.tagOffset?.y || 0),
+  };
 }
 
 /**
@@ -493,4 +583,73 @@ export function drawOpeningTag2D(
     ctx.fillText(mainText, screenPos.x, screenPos.y);
   }
   ctx.restore();
+}
+
+export interface RoofSlopeSymbolPaper {
+  triangle: [Point2D, Point2D, Point2D]; // [tip, base1, base2] em mm de papel (Y para baixo)
+  textPos: Point2D;
+  fontSizeMm: number;
+  svgRotateDeg: number; // rotação horária em graus (SVG)
+  pdfAngleDeg: number; // rotação anti-horária em graus (jsPDF)
+  label: string;
+}
+
+/**
+ * Calcula a simbologia arquitetônica de inclinação de telhado (triângulo sólido apontando no sentido
+ * do caimento + percentual orientado alinhado atrás da base do triângulo, sem haste).
+ * Coordenadas em mm de papel (eixo Y crescente para baixo, padrão SVG / jsPDF).
+ */
+export function computeRoofSlopeSymbolPaper(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  label: string,
+  unitScale = 1
+): RoofSlopeSymbolPaper | null {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-4) return null;
+
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const px = -uy;
+  const py = ux;
+
+  // Triângulo isósceles largo e sólido (estilo planta de cobertura/situação NBR)
+  const s = Math.max(0.01, unitScale);
+  const triH = Math.min(2.6 * s, Math.max(1.3 * s, dist * 0.36));
+  const triHalfBase = triH * 1.1;
+
+  // Ponta ligeiramente avançada em direção ao beiral para deixar folga confortável ao texto atrás da base
+  const tipX = bx + ux * (triH * 0.25);
+  const tipY = by + uy * (triH * 0.25);
+  const baseX = tipX - ux * triH;
+  const baseY = tipY - uy * triH;
+
+  const b1: Point2D = { x: baseX + px * triHalfBase, y: baseY + py * triHalfBase };
+  const b2: Point2D = { x: baseX - px * triHalfBase, y: baseY - py * triHalfBase };
+
+  // Fonte proporcional em mm de papel (ou px via unitScale) + posição atrás da base do triângulo
+  const fontSizeMm = Math.min(2.2 * s, Math.max(1.6 * s, dist * 0.28));
+  const textBack = Math.max(1.8 * s, label.length * fontSizeMm * 0.3 + 0.7 * s);
+  const textPos: Point2D = {
+    x: baseX - ux * textBack,
+    y: baseY - uy * textBack,
+  };
+
+  // Orientação do texto: horizontal para setas L/O, vertical de baixo para cima (-90° SVG / +90° PDF) para N/S
+  let svgRotateDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  if (svgRotateDeg > 89) svgRotateDeg -= 180;
+  else if (svgRotateDeg <= -91) svgRotateDeg += 180;
+
+  return {
+    triangle: [{ x: tipX, y: tipY }, b1, b2],
+    textPos,
+    fontSizeMm,
+    svgRotateDeg,
+    pdfAngleDeg: -svgRotateDeg,
+    label,
+  };
 }

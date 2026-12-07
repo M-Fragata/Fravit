@@ -186,6 +186,7 @@ export interface DoorElement {
   category?: DoorCategory; // Giro | Dupla | Correr | Pivotante | VaoLivre
   tagCode?: string; // ex: P1, P2
   showTag?: boolean;
+  tagOffset?: Point2D; // deslocamento manual em metros aplicado pelo usuário ao arrastar a tag
   levelId: string;
   typeName?: string;
   material?: string;
@@ -202,6 +203,7 @@ export interface WindowElement {
   category?: WindowCategory; // Correr | Basculante | Fixo
   tagCode?: string; // ex: J1, J2
   showTag?: boolean;
+  tagOffset?: Point2D; // deslocamento manual em metros aplicado pelo usuário ao arrastar a tag
   levelId: string;
   typeName?: string;
   material?: string;

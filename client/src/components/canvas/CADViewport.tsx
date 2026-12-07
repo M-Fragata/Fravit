@@ -1255,6 +1255,59 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const belowDoorH = is3D ? Math.max(0, openingBaseElev - baseElev) : 0;
       const availWallH = Math.max(0.1, baseElev + wallHeight - openingBaseElev);
 
+      // Helper para trechos de parede acima/abaixo de vãos (peitoril, verga/dintel, embasamento)
+      // Usa o mesmo material da parede e desenha APENAS arestas horizontais de topo/base, evitando linhas verticais falsas na fachada
+      const addWallOpeningFiller = (
+        width: number,
+        height: number,
+        centerZ: number,
+        hasTopEdge: boolean,
+        hasBotEdge: boolean,
+        cx: number,
+        cy: number
+      ) => {
+        const geom = new THREE.BoxGeometry(width, wallThickness, height);
+        const mesh = new THREE.Mesh(geom, wall3DMaterial);
+        mesh.position.set(cx, cy, centerZ);
+        mesh.rotation.z = angle;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        tagElementObj(mesh, wall.id);
+        group.add(mesh);
+
+        const fEdgePts: THREE.Vector3[] = [];
+        const fHalfL = width / 2;
+        const fTopZ = centerZ + height / 2;
+        const fBotZ = centerZ - height / 2;
+        const x0 = cx - ux * fHalfL;
+        const y0 = cy - uy * fHalfL;
+        const x1 = cx + ux * fHalfL;
+        const y1 = cy + uy * fHalfL;
+
+        if (hasTopEdge) {
+          fEdgePts.push(
+            new THREE.Vector3(x0 + normX * halfW, y0 + normY * halfW, fTopZ),
+            new THREE.Vector3(x1 + normX * halfW, y1 + normY * halfW, fTopZ),
+            new THREE.Vector3(x0 - normX * halfW, y0 - normY * halfW, fTopZ),
+            new THREE.Vector3(x1 - normX * halfW, y1 - normY * halfW, fTopZ)
+          );
+        }
+        if (hasBotEdge) {
+          fEdgePts.push(
+            new THREE.Vector3(x0 + normX * halfW, y0 + normY * halfW, fBotZ),
+            new THREE.Vector3(x1 + normX * halfW, y1 + normY * halfW, fBotZ),
+            new THREE.Vector3(x0 - normX * halfW, y0 - normY * halfW, fBotZ),
+            new THREE.Vector3(x1 - normX * halfW, y1 - normY * halfW, fBotZ)
+          );
+        }
+        if (fEdgePts.length > 0) {
+          const fEdgeGeom = new THREE.BufferGeometry().setFromPoints(fEdgePts);
+          const fEdgeLine = new THREE.LineSegments(fEdgeGeom, edgeMaterial3D);
+          tagElementObj(fEdgeLine, wall.id);
+          group.add(fEdgeLine);
+        }
+      };
+
       openings.forEach((op) => {
         const opCenterX = wall.start.x + (dx / wallLen) * (op.centerRatio * wallLen);
         const opCenterY = wall.start.y + (dy / wallLen) * (op.centerRatio * wallLen);
@@ -1267,24 +1320,21 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           const dintelH = Math.max(0, availWallH - (sillH + winH));
 
           if (is3D) {
-            // Peitoril da Janela (incluindo embasamento se baseOffset < 0)
+            // Peitoril da Janela (incluindo embasamento se baseOffset < 0) — contínuo com a parede, sem linhas verticais
             if (totalSillH > 0.02) {
-              const sillGeom = new THREE.BoxGeometry(op.width, wallThickness, totalSillH);
-              addMeshWithEdges(sillGeom, sillMaterial, opCenterX, opCenterY, baseElev + totalSillH / 2, angle, 15, wall.id);
+              addWallOpeningFiller(op.width, totalSillH, baseElev + totalSillH / 2, false, true, opCenterX, opCenterY);
             }
 
-            // Dintel (Viga acima da janela)
+            // Dintel / Verga acima da janela — contínuo com a parede, sem linhas verticais
             if (dintelH > 0.02) {
-              const dintelGeom = new THREE.BoxGeometry(op.width, wallThickness, dintelH);
-              addMeshWithEdges(
-                dintelGeom,
-                wall3DMaterial,
-                opCenterX,
-                opCenterY,
+              addWallOpeningFiller(
+                op.width,
+                dintelH,
                 openingBaseElev + sillH + winH + dintelH / 2,
-                angle,
-                15,
-                wall.id
+                true,
+                false,
+                opCenterX,
+                opCenterY
               );
             }
 
@@ -1313,24 +1363,21 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           const dintelH = Math.max(0, availWallH - doorH);
 
           if (is3D) {
-            // Embasamento sob a porta se a parede tiver baseOffset negativo
+            // Embasamento sob a porta se a parede tiver baseOffset negativo — contínuo, sem linhas verticais
             if (belowDoorH > 0.02) {
-              const subGeom = new THREE.BoxGeometry(op.width, wallThickness, belowDoorH);
-              addMeshWithEdges(subGeom, wall3DMaterial, opCenterX, opCenterY, baseElev + belowDoorH / 2, angle, 15, wall.id);
+              addWallOpeningFiller(op.width, belowDoorH, baseElev + belowDoorH / 2, false, true, opCenterX, opCenterY);
             }
 
-            // Dintel acima da Porta
+            // Dintel acima da Porta — contínuo com a parede, sem linhas verticais
             if (dintelH > 0.02) {
-              const dintelGeom = new THREE.BoxGeometry(op.width, wallThickness, dintelH);
-              addMeshWithEdges(
-                dintelGeom,
-                wall3DMaterial,
-                opCenterX,
-                opCenterY,
+              addWallOpeningFiller(
+                op.width,
+                dintelH,
                 openingBaseElev + doorH + dintelH / 2,
-                angle,
-                15,
-                wall.id
+                true,
+                false,
+                opCenterX,
+                opCenterY
               );
             }
 
@@ -1377,47 +1424,42 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
                 door.id
               );
             } else if (doorCat === 'Dupla') {
-              // Porta / Portão Folha Dupla (2 folhas opostas)
-              const halfLeafW = (op.width - postW * 2) / 2;
+              // Porta / Portão Folha Dupla (2 folhas fechadas no plano da parede nas vistas 3D / Corte / Fachada)
+              const centerGap = 0.008;
+              const halfLeafW = Math.max(0.05, (op.width - postW * 2 - centerGap) / 2);
               const leafGeom = new THREE.BoxGeometry(halfLeafW, 0.035, doorH - 0.02);
-              const swingSign = door.flipFacing ? -1 : 1;
+              const innerOffset = halfLeafW / 2 + centerGap / 2;
               addMeshWithEdges(
                 leafGeom,
                 doorLeafMaterial,
-                lx + Math.cos(angle + swingSign * 0.9) * (halfLeafW / 2),
-                ly + Math.sin(angle + swingSign * 0.9) * (halfLeafW / 2),
+                opCenterX - ux * innerOffset,
+                opCenterY - uy * innerOffset,
                 openingBaseElev + doorH / 2,
-                angle + swingSign * 0.9,
+                angle,
                 15,
                 door.id
               );
               addMeshWithEdges(
                 leafGeom,
                 doorLeafMaterial,
-                rx - Math.cos(angle - swingSign * 0.9) * (halfLeafW / 2),
-                ry - Math.sin(angle - swingSign * 0.9) * (halfLeafW / 2),
+                opCenterX + ux * innerOffset,
+                opCenterY + uy * innerOffset,
                 openingBaseElev + doorH / 2,
-                angle - swingSign * 0.9,
+                angle,
                 15,
                 door.id
               );
             } else {
-              // Folha simples (Giro / Pivotante)
-              const leafWidth = op.width - postW * 2;
+              // Folha simples (Giro / Pivotante) — fechada no plano da parede nas vistas 3D / Corte / Fachada
+              const leafWidth = Math.max(0.1, op.width - postW * 2);
               const leafGeom = new THREE.BoxGeometry(leafWidth, 0.035, doorH - 0.02);
-              const isLeftHinge = !door.flipHand;
-              const hingeX = isLeftHinge ? lx : rx;
-              const hingeY = isLeftHinge ? ly : ry;
-              const baseDir = isLeftHinge ? 0 : Math.PI;
-              const swingSign = door.flipFacing ? -1 : 1;
-              const swingAngle = baseDir + (isLeftHinge ? swingSign * (Math.PI / 2.3) : -swingSign * (Math.PI / 2.3));
               addMeshWithEdges(
                 leafGeom,
                 doorLeafMaterial,
-                hingeX,
-                hingeY,
+                opCenterX,
+                opCenterY,
                 openingBaseElev + doorH / 2,
-                angle + swingAngle,
+                angle,
                 15,
                 door.id
               );
