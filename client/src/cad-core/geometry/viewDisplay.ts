@@ -1,4 +1,4 @@
-import type { ViewportScale, ViewportType, ViewSettings, VisualStyle } from '../types';
+import type { ViewportScale, ViewportType, ViewSettings, ViewVisibilityOverride, VisualStyle } from '../types';
 
 export interface VisualStyleOption {
   id: VisualStyle;
@@ -144,10 +144,15 @@ export const PAPER_MM_SPEC = {
   northRadius: 4.5,
   northFont: 2.6,
 
-  // Textos livres, terreno e cobertura
+  // Textos livres, terreno e cobertura (Planta de Situação calibrada em mm reais de papel)
   textNoteBaseFont: 2.2,
-  siteEdgeFont: 1.8,
-  siteStreetFont: 2.3,
+  siteEdgeFont: 2.0,
+  siteStreetFont: 2.4,
+  siteNeighborFont: 2.0,
+  siteSetbackFont: 1.9,
+  siteInfraFont: 1.45,
+  siteNorthRadius: 3.6,
+  siteNorthFont: 2.2,
   roofSlopeFont: 1.8,
   stairLabelFont: 1.9,
 } as const;
@@ -189,4 +194,52 @@ export function paperMmToPx(mm: number, scale: ViewportScale, zoomPxPerMeter: nu
  */
 export function paperMmToPdfPt(mm: number): number {
   return Math.round(mm * 2.83465 * 100) / 100;
+}
+
+/**
+ * Chave padronizada de visibilidade por vista ("plan:<levelId>", "sitePlan", "section:<sectionId>").
+ */
+export function getViewVisibilityKey(
+  viewType: 'plan' | 'sitePlan' | 'section' | 'elevation' | '3d',
+  targetId?: string
+): string {
+  if (viewType === 'sitePlan') return 'sitePlan';
+  if (viewType === '3d') return '3d';
+  return targetId ? `${viewType}:${targetId}` : viewType;
+}
+
+export function isElementHiddenInView(
+  id: string,
+  viewKey: string,
+  viewVisibility?: Record<string, ViewVisibilityOverride>
+): boolean {
+  const ov = viewVisibility?.[viewKey];
+  return Boolean(ov?.hiddenIds?.includes(id));
+}
+
+export function isElementForceShownInView(
+  id: string,
+  viewKey: string,
+  viewVisibility?: Record<string, ViewVisibilityOverride>
+): boolean {
+  const ov = viewVisibility?.[viewKey];
+  return Boolean(ov?.shownIds?.includes(id));
+}
+
+export function resolveElementViewVisibility(
+  id: string,
+  viewKey: string,
+  viewVisibility: Record<string, ViewVisibilityOverride> | undefined,
+  defaultVisible: boolean
+): boolean {
+  if (isElementHiddenInView(id, viewKey, viewVisibility)) return false;
+  if (isElementForceShownInView(id, viewKey, viewVisibility)) return true;
+  return defaultVisible;
+}
+
+export function countHiddenInView(
+  viewKey: string,
+  viewVisibility?: Record<string, ViewVisibilityOverride>
+): number {
+  return viewVisibility?.[viewKey]?.hiddenIds?.length ?? 0;
 }

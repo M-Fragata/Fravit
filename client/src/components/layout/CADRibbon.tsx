@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
+import { getViewVisibilityKey } from '../../cad-core/geometry/viewDisplay';
 import type { ToolType } from '../../cad-core/types';
 import {
   ArrowLeft,
@@ -43,6 +44,10 @@ import {
   CopyPlus,
   AlignLeft,
   Trash2,
+  Pin,
+  EyeOff,
+  Sparkles,
+  ClipboardPaste,
   ChevronUp,
   ChevronDown,
 } from 'lucide-react';
@@ -98,6 +103,10 @@ const TOOL_LABELS: Record<ToolType, string> = {
   northArrow: 'Seta de Norte (NT)',
   siteBoundary: 'Terreno / Lote (LT)',
   section: 'Corte (SC)',
+  move: 'Mover (MV)',
+  copy: 'Copiar (CO)',
+  rotate: 'Rotacionar (RO)',
+  mirror: 'Espelhar (MM)',
 };
 
 export const CADRibbon: React.FC<CADRibbonProps> = ({
@@ -108,13 +117,74 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
   onExportFravit,
   onOpenProjectInfo,
 }) => {
-  const { activeTool, activeView, history, selectedElementIds, showOpeningTags } = useBIM();
+  const {
+    activeTool,
+    activeView,
+    activeLevelId,
+    activeSectionId,
+    history,
+    selectedElementIds,
+    showOpeningTags,
+    clipboard,
+  } = useBIM();
   const [activeRibbonTab, setActiveRibbonTab] = useState<RibbonTabId>('architecture');
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const prevTabBeforeModifyRef = useRef<RibbonTabId>('architecture');
+  const prevSelectionCountRef = useRef<number>(0);
+
+  // Troca contextual automática para a aba Modificar ao selecionar elementos (estilo Autodesk Revit)
+  useEffect(() => {
+    const prevCount = prevSelectionCountRef.current;
+    const currCount = selectedElementIds.length;
+    if (prevCount === 0 && currCount > 0) {
+      if (activeRibbonTab !== 'modify') {
+        prevTabBeforeModifyRef.current = activeRibbonTab;
+        setActiveRibbonTab('modify');
+      }
+    } else if (prevCount > 0 && currCount === 0) {
+      if (activeRibbonTab === 'modify' && activeTool === 'select') {
+        setActiveRibbonTab(prevTabBeforeModifyRef.current || 'architecture');
+      }
+    }
+    prevSelectionCountRef.current = currCount;
+  }, [selectedElementIds.length, activeRibbonTab, activeTool]);
+
+  const currentVisKey =
+    activeView === 'plan'
+      ? getViewVisibilityKey('plan', activeLevelId)
+      : activeView === 'sitePlan'
+        ? getViewVisibilityKey('sitePlan')
+        : activeView === 'section' && activeSectionId
+          ? getViewVisibilityKey('section', activeSectionId)
+          : null;
 
   const activateTool = (tool: ToolType) => {
     if (tool === 'select') {
       bimStore.setActiveTool('select');
+      return;
+    }
+
+    // Ferramentas de transformação e Situação funcionam diretamente em Planta ou Situação
+    if (
+      activeView === 'sitePlan' &&
+      (tool === 'dimension' ||
+        tool === 'textNote' ||
+        tool === 'northArrow' ||
+        tool === 'block' ||
+        tool === 'move' ||
+        tool === 'copy' ||
+        tool === 'rotate' ||
+        tool === 'mirror')
+    ) {
+      bimStore.setActiveTool(tool);
+      return;
+    }
+
+    if (tool === 'move' || tool === 'copy' || tool === 'rotate' || tool === 'mirror') {
+      if (activeView !== 'plan' && activeView !== 'sitePlan') {
+        bimStore.openViewTab('plan');
+      }
+      bimStore.setActiveTool(tool);
       return;
     }
 
@@ -475,64 +545,74 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
           {
             id: 'move',
             label: 'Mover',
-            tooltip: 'Selecionar e Arrastar elementos (Esc)',
-            shortcut: 'Esc',
+            tooltip: 'Mover elementos com ponto base → destino e distância exata (MV)',
+            shortcut: 'MV',
             icon: <Move size={20} />,
-            active: activeTool === 'select',
-            onClick: () => activateTool('select'),
+            active: activeTool === 'move',
+            disabled: selectedElementIds.length === 0 && activeTool !== 'move',
+            onClick: () => activateTool('move'),
           },
           {
             id: 'copy',
             label: 'Copiar',
-            tooltip: 'Copiar elementos com vetor de deslocamento — Em breve (Fase 9)',
+            tooltip: 'Copiar elementos com vetor base → destino (CO)',
+            shortcut: 'CO',
             icon: <Copy size={20} />,
-            upcoming: true,
+            active: activeTool === 'copy',
+            disabled: selectedElementIds.length === 0 && activeTool !== 'copy',
+            onClick: () => activateTool('copy'),
           },
           {
             id: 'rotate',
             label: 'Rotacionar',
-            tooltip: 'Rotacionar elementos em torno de pivô — Em breve (Fase 9)',
+            tooltip: 'Rotacionar elementos em torno do pivô por ângulo interativo ou digitado (RO)',
+            shortcut: 'RO',
             icon: <RotateCw size={20} />,
-            upcoming: true,
+            active: activeTool === 'rotate',
+            disabled: selectedElementIds.length === 0 && activeTool !== 'rotate',
+            onClick: () => activateTool('rotate'),
           },
           {
             id: 'mirror',
             label: 'Espelhar',
-            tooltip: 'Espelhar elementos por eixo — Em breve (Fase 9)',
+            tooltip: 'Espelhar elementos desenhando um eixo de simetria (MM)',
+            shortcut: 'MM',
             icon: <FlipHorizontal2 size={20} />,
-            upcoming: true,
+            active: activeTool === 'mirror',
+            disabled: selectedElementIds.length === 0 && activeTool !== 'mirror',
+            onClick: () => activateTool('mirror'),
           },
         ],
       },
       {
         id: 'geometry',
-        title: 'Geometria',
+        title: 'Geometria (9B)',
         tools: [
           {
             id: 'trimExtend',
             label: 'Aparar',
-            tooltip: 'Aparar / Estender canto entre paredes (Trim/Extend) — Em breve (Fase 9)',
+            tooltip: 'Aparar / Estender canto entre paredes (Trim/Extend) — Fase 9B',
             icon: <CornerDownRight size={20} />,
             upcoming: true,
           },
           {
             id: 'splitWall',
             label: 'Dividir',
-            tooltip: 'Dividir parede em dois segmentos (Split) — Em breve (Fase 9)',
+            tooltip: 'Dividir parede em dois segmentos (Split) — Fase 9B',
             icon: <Split size={20} />,
             upcoming: true,
           },
           {
             id: 'offset',
             label: 'Deslocar',
-            tooltip: 'Criar cópia paralela a distância fixa (Offset) — Em breve (Fase 9)',
+            tooltip: 'Criar cópia paralela a distância fixa (Offset) — Fase 9B',
             icon: <CopyPlus size={20} />,
             upcoming: true,
           },
           {
             id: 'align',
             label: 'Alinhar',
-            tooltip: 'Alinhar faces ou eixos entre elementos (Align) — Em breve (Fase 9)',
+            tooltip: 'Alinhar faces ou eixos entre elementos (Align) — Fase 9B',
             icon: <AlignLeft size={20} />,
             upcoming: true,
           },
@@ -540,8 +620,54 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
       },
       {
         id: 'actions',
-        title: 'Ação',
+        title: 'Ação & Vista',
         tools: [
+          {
+            id: 'createSimilar',
+            label: 'Similar',
+            tooltip: 'Criar Similar — copia tipo/dimensões e ativa a ferramenta de criação (CS)',
+            shortcut: 'CS',
+            icon: <Sparkles size={20} />,
+            disabled: selectedElementIds.length === 0,
+            onClick: () => {
+              if (selectedElementIds.length > 0) bimStore.createSimilar(selectedElementIds[0]);
+            },
+          },
+          {
+            id: 'pinSelected',
+            label: 'Fixar',
+            tooltip: 'Fixar / Desafixar elementos contra movimentação e exclusão acidental (PN)',
+            shortcut: 'PN',
+            icon: <Pin size={20} />,
+            disabled: selectedElementIds.length === 0,
+            onClick: () => {
+              if (selectedElementIds.length > 0) bimStore.togglePinElements(selectedElementIds);
+            },
+          },
+          {
+            id: 'hideInView',
+            label: 'Ocultar',
+            tooltip: 'Ocultar elementos selecionados nesta vista (EH) — use a Lâmpada para reexibir',
+            shortcut: 'EH',
+            icon: <EyeOff size={20} />,
+            disabled: selectedElementIds.length === 0 || !currentVisKey,
+            onClick: () => {
+              if (selectedElementIds.length > 0 && currentVisKey) {
+                bimStore.hideInView(currentVisKey, selectedElementIds);
+              }
+            },
+          },
+          {
+            id: 'pasteClipboard',
+            label: 'Colar',
+            tooltip: clipboard
+              ? `Colar ${clipboard.elements.length} elemento(s) da Área de Transferência (Ctrl+V)`
+              : 'Copie um elemento primeiro com Ctrl+C',
+            shortcut: 'Ctrl+V',
+            icon: <ClipboardPaste size={20} />,
+            disabled: !clipboard,
+            onClick: () => bimStore.pasteFromClipboard(),
+          },
           {
             id: 'deleteSelected',
             label: 'Excluir',

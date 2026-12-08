@@ -22,14 +22,19 @@ import type {
   SiteBoundaryElement,
   ProjectInfo,
   ViewSettings,
+  ViewVisibilityOverride,
 } from '../cad-core/types';
 import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
+import { computeStairGeometry } from '../cad-core/geometry/stairGeometry';
+import { computeRoofOverlay2D } from '../cad-core/geometry/roofGeometry';
 import {
   formatElevationNBR,
   formatOpeningFractionTag,
   computeDoorTagWorldPos,
   computeWindowTagWorldPos,
   computeRoofSlopeSymbolPaper,
+  isBlockVisibleInFloorPlan,
+  getLowerLevelRoofsVisibleInPlan,
   resolveSectionSheetReference,
 } from '../cad-core/geometry/annotations2D';
 import { computeDimensionLabelLayout } from '../cad-core/geometry/revitDimension';
@@ -42,7 +47,14 @@ import {
 } from '../cad-core/geometry/sheetProjection';
 import { computeUrbanMetrics, buildSanitationRows } from '../cad-core/geometry/urbanMetrics';
 import { resolveDimensionPoints } from '../cad-core/geometry/associativeDimensions';
-import { resolveViewSettings, PAPER_MM_SPEC, paperMmToPdfPt } from '../cad-core/geometry/viewDisplay';
+import {
+  resolveViewSettings,
+  PAPER_MM_SPEC,
+  paperMmToPdfPt,
+  getViewVisibilityKey,
+  resolveElementViewVisibility,
+  isElementForceShownInView,
+} from '../cad-core/geometry/viewDisplay';
 
 const PDF_DOOR_CAT_LABELS: Record<string, string> = {
   Giro: 'Porta de Abrir',
@@ -140,7 +152,8 @@ export const pdfExportService = {
     levels: BIMLevel[] = [],
     projectInfo?: ProjectInfo,
     viewSettings?: Record<string, ViewSettings>,
-    allSheets: Sheet[] = [sheet]
+    allSheets: Sheet[] = [sheet],
+    viewVisibility?: Record<string, ViewVisibilityOverride>
   ) => {
     const dim = SHEET_DIMENSIONS[sheet.size] || SHEET_DIMENSIONS.A1;
     const isLandscape = sheet.orientation === 'landscape';
@@ -343,26 +356,95 @@ export const pdfExportService = {
 
       // Desenho dos Elementos da Planta Baixa na Escala (Auto-centralizado no bounding box real do nível)
       if (vp.type === 'plan') {
-        const planBounds = computePlanBounds(elements, vp.targetId);
+        const vpLevelId = vp.targetId || levels[0]?.id;
+        const planBounds = computePlanBounds(elements, vpLevelId, levels);
         const centerX = vpX + vpW / 2 - planBounds.cx * mmPerMeter;
         const centerY = vpY + vpH / 2 + planBounds.cy * mmPerMeter;
-        const matchLvl = (lvlId?: string) => !vp.targetId || !lvlId || lvlId === vp.targetId;
-        const vpWalls = elements.walls.filter((w) => matchLvl(w.levelId));
-        const vpDoors = elements.doors.filter((d) => matchLvl(d.levelId));
-        const vpWindows = elements.windows.filter((w) => matchLvl(w.levelId));
-        const vpFloors = (elements.floors || []).filter((f) => matchLvl(f.levelId));
-        const vpColumns = (elements.columns || []).filter((c) => matchLvl(c.levelId));
-        const vpRailings = (elements.railings || []).filter((r) => matchLvl(r.levelId));
-        const vpDims = elements.dimensions.filter((d) => (!d.view || d.view === 'plan') && matchLvl(d.levelId));
-        const vpRooms = elements.rooms.filter((rm) => matchLvl(rm.levelId));
-        const vpBlocks = (elements.blocks || []).filter((b) => matchLvl(b.levelId));
-        const vpFilledRegions = (elements.filledRegions || []).filter((fr) => matchLvl(fr.levelId));
-        const vpDetailLines = (elements.detailLines || []).filter((dl) => matchLvl(dl.levelId));
-        const vpSpotElevations = (elements.spotElevations || []).filter(
-          (sp) => (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId)
+        const planVisKey = getViewVisibilityKey('plan', vpLevelId);
+        const keepInVp = (id: string, defVis: boolean) =>
+          resolveElementViewVisibility(id, planVisKey, viewVisibility, defVis);
+        const matchLvl = (lvlId?: string) => !vpLevelId || !lvlId || lvlId === vpLevelId;
+        const vpWalls = elements.walls.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
+        const vpDoors = elements.doors.filter((d) => keepInVp(d.id, matchLvl(d.levelId)));
+        const vpWindows = elements.windows.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
+        const vpFloors = (elements.floors || []).filter((f) => keepInVp(f.id, matchLvl(f.levelId)));
+        const vpColumns = (elements.columns || []).filter((c) => keepInVp(c.id, matchLvl(c.levelId)));
+        const vpRailings = (elements.railings || []).filter((r) => keepInVp(r.id, matchLvl(r.levelId)));
+        const vpStairs = (elements.stairs || []).filter((s) =>
+          keepInVp(s.id, matchLvl(s.levelId) || (Boolean(vpLevelId) && s.topLevelId === vpLevelId))
         );
-        const vpTextNotes = (elements.textNotes || []).filter((tn) => matchLvl(tn.levelId));
-        const vpNorthArrows = (elements.northArrows || []).filter((na) => matchLvl(na.levelId));
+        const vpDims = elements.dimensions.filter((d) =>
+          keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
+        );
+        const vpRooms = elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)));
+        const vpBlocks = (elements.blocks || []).filter((b) =>
+          keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
+        );
+        const vpFilledRegions = (elements.filledRegions || []).filter((fr) => keepInVp(fr.id, matchLvl(fr.levelId)));
+        const vpDetailLines = (elements.detailLines || []).filter((dl) => keepInVp(dl.id, matchLvl(dl.levelId)));
+        const vpSpotElevations = (elements.spotElevations || []).filter((sp) =>
+          keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
+        );
+        const vpTextNotes = (elements.textNotes || []).filter((tn) =>
+          keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
+        );
+        const defaultLowerRoofIds = new Set(
+          getLowerLevelRoofsVisibleInPlan(elements.roofs || [], levels, vpLevelId).map((r) => r.id)
+        );
+        const vpLowerRoofs = (elements.roofs || []).filter((rf) =>
+          keepInVp(rf.id, defaultLowerRoofIds.has(rf.id))
+        );
+        const vpForcedNorthArrows = (elements.northArrows || []).filter((na) =>
+          isElementForceShownInView(na.id, planVisKey, viewVisibility)
+        );
+
+        // Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso no 2º piso)
+        vpLowerRoofs.forEach((rf) => {
+          const ov = computeRoofOverlay2D(rf);
+          if (ov.eavesPolygon.length < 3) return;
+          doc.setDrawColor(100, 116, 139);
+          doc.setFillColor(248, 250, 252);
+          doc.setLineWidth(0.22);
+          const p0 = ov.eavesPolygon[0];
+          const segs: [number, number][] = [];
+          for (let i = 1; i < ov.eavesPolygon.length; i++) {
+            const prev = ov.eavesPolygon[i - 1];
+            const curr = ov.eavesPolygon[i];
+            segs.push([(curr.x - prev.x) * mmPerMeter, -(curr.y - prev.y) * mmPerMeter]);
+          }
+          doc.lines(segs, centerX + p0.x * mmPerMeter, centerY - p0.y * mmPerMeter, [1, 1], isWire ? 'S' : 'FD', true);
+          doc.setLineWidth(0.18);
+          [...ov.ridgeLines, ...ov.hipLines].forEach((ln) => {
+            doc.line(
+              centerX + ln.start.x * mmPerMeter,
+              centerY - ln.start.y * mmPerMeter,
+              centerX + ln.end.x * mmPerMeter,
+              centerY - ln.end.y * mmPerMeter
+            );
+          });
+          ov.slopeArrows.forEach((arr) => {
+            const sym = computeRoofSlopeSymbolPaper(
+              centerX + arr.start.x * mmPerMeter,
+              centerY - arr.start.y * mmPerMeter,
+              centerX + arr.end.x * mmPerMeter,
+              centerY - arr.end.y * mmPerMeter,
+              arr.label,
+              0.82
+            );
+            if (!sym) return;
+            const [tip, b1, b2] = sym.triangle;
+            doc.setFillColor(71, 85, 105);
+            doc.triangle(tip.x, tip.y, b1.x, b1.y, b2.x, b2.y, 'F');
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(paperMmToPdfPt(sym.fontSizeMm));
+            doc.setTextColor(71, 85, 105);
+            doc.text(sym.label, sym.textPos.x, sym.textPos.y, {
+              align: 'center',
+              baseline: 'middle',
+              angle: sym.pdfAngleDeg,
+            });
+          });
+        });
 
         // Hachuras Vetoriais reais em Pisos e Regiões Preenchidas (recortadas ao polígono)
         if (!isWire) {
@@ -538,6 +620,79 @@ export const pdfExportService = {
               centerX + p1.x * mmPerMeter,
               centerY - p1.y * mmPerMeter
             );
+          }
+        });
+
+        // Escadas (saída SOBE e chegada DESCE)
+        vpStairs.forEach((st) => {
+          const geom = computeStairGeometry(st, levels);
+          if (geom.blocks.length === 0) return;
+          const isArrival = Boolean(vp.targetId) && st.levelId !== vp.targetId && st.topLevelId === vp.targetId;
+          doc.setDrawColor(71, 85, 105);
+          doc.setFillColor(241, 245, 249);
+          doc.setLineWidth(0.2);
+          geom.blocks.forEach((b) => {
+            if (b.corners.length < 3) return;
+            const c0 = b.corners[0];
+            const segs: [number, number][] = [];
+            for (let i = 1; i < b.corners.length; i++) {
+              const prev = b.corners[i - 1];
+              const curr = b.corners[i];
+              segs.push([(curr.x - prev.x) * mmPerMeter, -(curr.y - prev.y) * mmPerMeter]);
+            }
+            doc.lines(
+              segs,
+              centerX + c0.x * mmPerMeter,
+              centerY - c0.y * mmPerMeter,
+              [1, 1],
+              isWire || isHidden ? 'S' : 'FD',
+              true
+            );
+          });
+
+          const walk = isArrival ? [...geom.walkLine].reverse() : geom.walkLine;
+          if (walk.length >= 2) {
+            if (isColored) {
+              doc.setDrawColor(2, 132, 199);
+              doc.setFillColor(2, 132, 199);
+              doc.setTextColor(3, 105, 161);
+            } else {
+              doc.setDrawColor(15, 23, 42);
+              doc.setFillColor(15, 23, 42);
+              doc.setTextColor(15, 23, 42);
+            }
+            doc.setLineWidth(0.22);
+            const w0 = walk[0];
+            doc.circle(centerX + w0.x * mmPerMeter, centerY - w0.y * mmPerMeter, 0.7, 'S');
+            for (let i = 1; i < walk.length; i++) {
+              doc.line(
+                centerX + walk[i - 1].x * mmPerMeter,
+                centerY - walk[i - 1].y * mmPerMeter,
+                centerX + walk[i].x * mmPerMeter,
+                centerY - walk[i].y * mmPerMeter
+              );
+            }
+            const wLast = walk[walk.length - 1];
+            const wPrev = walk[walk.length - 2];
+            const lx = centerX + wLast.x * mmPerMeter;
+            const ly = centerY - wLast.y * mmPerMeter;
+            const ang = Math.atan2(-(wLast.y - wPrev.y), wLast.x - wPrev.x);
+            const hl = 1.5;
+            doc.triangle(
+              lx,
+              ly,
+              lx - hl * Math.cos(ang - 0.5),
+              ly - hl * Math.sin(ang - 0.5),
+              lx - hl * Math.cos(ang + 0.5),
+              ly - hl * Math.sin(ang + 0.5),
+              'F'
+            );
+            const wMid = walk[Math.floor(walk.length / 2)];
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.stairLabelFont));
+            doc.text(isArrival ? 'DESCE' : 'SOBE', centerX + wMid.x * mmPerMeter, centerY - wMid.y * mmPerMeter - 1.1, {
+              align: 'center',
+            });
           }
         });
 
@@ -840,30 +995,29 @@ export const pdfExportService = {
           doc.text(tn.text, tx, ty);
         });
 
-        // Seta de Norte (calibração única ABNT NBR: r=4.5mm)
-        vpNorthArrows.forEach((na) => {
+        // Seta de Norte se marcada em "Mostrar em Outra Vista" para esta Planta
+        vpForcedNorthArrows.forEach((na) => {
           const nxPos = centerX + na.position.x * mmPerMeter;
           const nyPos = centerY - na.position.y * mmPerMeter;
-          const r = PAPER_MM_SPEC.northRadius * (na.scale || 1);
-          const rad = -((na.rotation || 0) * Math.PI) / 180;
-          const tipX = nxPos + Math.sin(rad) * r;
-          const tipY = nyPos - Math.cos(rad) * r;
-          const baseLX = nxPos + Math.sin(rad - 2.4) * (r * 0.6);
-          const baseLY = nyPos - Math.cos(rad - 2.4) * (r * 0.6);
-          const baseRX = nxPos + Math.sin(rad + 2.4) * (r * 0.6);
-          const baseRY = nyPos - Math.cos(rad + 2.4) * (r * 0.6);
-
-          doc.setDrawColor(20, 20, 20);
-          doc.setFillColor(20, 20, 20);
-          doc.setLineWidth(0.28);
-          doc.circle(nxPos, nyPos, r, 'S');
-          doc.triangle(tipX, tipY, baseRX, baseRY, nxPos, nyPos, 'F');
-          doc.triangle(tipX, tipY, baseLX, baseLY, nxPos, nyPos, 'S');
-
+          const nr = PAPER_MM_SPEC.siteNorthRadius * (na.scale || 1);
+          const nRad = -((na.rotation || 0) * Math.PI) / 180;
+          doc.setDrawColor(15, 23, 42);
+          doc.setFillColor(15, 23, 42);
+          doc.setLineWidth(0.26);
+          doc.circle(nxPos, nyPos, nr, 'S');
+          doc.triangle(
+            nxPos + Math.sin(nRad) * nr,
+            nyPos - Math.cos(nRad) * nr,
+            nxPos + Math.sin(nRad + 2.4) * (nr * 0.6),
+            nyPos - Math.cos(nRad + 2.4) * (nr * 0.6),
+            nxPos,
+            nyPos,
+            'F'
+          );
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.northFont));
-          doc.setTextColor(20, 20, 20);
-          doc.text('N', nxPos + Math.sin(rad) * (r + 2.5), nyPos - Math.cos(rad) * (r + 2.5) + 0.8, { align: 'center' });
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.siteNorthFont));
+          doc.setTextColor(15, 23, 42);
+          doc.text('N', nxPos + Math.sin(nRad) * (nr + 2.0), nyPos - Math.cos(nRad) * (nr + 2.0) + 0.6, { align: 'center' });
         });
 
         // Linhas de Corte Normativas NBR / Revit com referência da Prancha (r=3.5mm)
@@ -1094,11 +1248,15 @@ export const pdfExportService = {
         });
       } else if (vp.type === 'sitePlan') {
         // Projeção Vetorial 1:1 da Planta de Situação e Cobertura
-        const siteData = computeSitePlanData(elements, levels);
+        const siteData = computeSitePlanData(elements, levels, viewVisibility);
         const sOriginX = vpX + vpW / 2 - siteData.bounds.cx * mmPerMeter;
         const sOriginY = vpY + vpH / 2 + siteData.bounds.cy * mmPerMeter;
 
-        // Divisas do lote + medidas + rua + vizinhos
+        // Divisas do lote + rua + vizinhos (posicionados por fora das cotas externas das divisas)
+        const maxEdgeOffM = siteData.autoDimensions
+          .filter((d) => d.kind === 'lotEdge')
+          .reduce((acc, d) => Math.max(acc, Math.abs(d.offset)), 1.05);
+        const outerLabelOffMm = (maxEdgeOffM + 1.25) * mmPerMeter;
         siteData.lots.forEach((lot) => {
           doc.setDrawColor(15, 23, 42);
           doc.setLineWidth(0.45);
@@ -1115,32 +1273,27 @@ export const pdfExportService = {
           }
           doc.setLineDashPattern([], 0);
 
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(5.5);
-          doc.setTextColor(15, 23, 42);
-          lot.edges.forEach((e) => {
-            doc.text(e.lengthM.toFixed(2), sOriginX + e.mid.x * mmPerMeter, sOriginY - e.mid.y * mmPerMeter - 1, {
-              align: 'center',
-            });
-          });
-
-          const midTopX = sOriginX + ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter;
+          const lotCx = (lot.bbox.minX + lot.bbox.maxX) / 2;
+          const lotCy = (lot.bbox.minY + lot.bbox.maxY) / 2;
+          const midTopX = sOriginX + lotCx * mmPerMeter;
           const midTopY = sOriginY - lot.bbox.maxY * mmPerMeter;
           const midBotY = sOriginY - lot.bbox.minY * mmPerMeter;
           const midLeftX = sOriginX + lot.bbox.minX * mmPerMeter;
           const midRightX = sOriginX + lot.bbox.maxX * mmPerMeter;
-          const midY = sOriginY - ((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter;
+          const midY = sOriginY - lotCy * mmPerMeter;
 
+          doc.setTextColor(15, 23, 42);
           if (lot.streetName) {
-            doc.setFontSize(6.5);
-            const sx = lot.streetSide === 'left' ? midLeftX - 7 : lot.streetSide === 'right' ? midRightX + 7 : midTopX;
-            const sy = lot.streetSide === 'bottom' ? midBotY + 6 : lot.streetSide === 'left' || lot.streetSide === 'right' ? midY : midTopY - 5;
-            doc.text(lot.streetName.toUpperCase(), sx, sy, { align: 'center' });
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.siteStreetFont));
+            const sx = lot.streetSide === 'left' ? midLeftX - outerLabelOffMm : lot.streetSide === 'right' ? midRightX + outerLabelOffMm : midTopX;
+            const sy = lot.streetSide === 'bottom' ? midBotY + outerLabelOffMm : lot.streetSide === 'left' || lot.streetSide === 'right' ? midY : midTopY - outerLabelOffMm;
+            doc.text(lot.streetName.toUpperCase(), sx, sy, { align: 'center', baseline: 'middle' });
           }
           doc.setFont('helvetica', 'normal');
-          doc.setFontSize(5.5);
-          if (lot.leftNeighbor) doc.text(lot.leftNeighbor, midLeftX - 2.5, midY, { align: 'right' });
-          if (lot.rightNeighbor) doc.text(lot.rightNeighbor, midRightX + 2.5, midY, { align: 'left' });
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.siteNeighborFont));
+          if (lot.leftNeighbor) doc.text(lot.leftNeighbor, midLeftX - outerLabelOffMm, midY, { align: 'right', baseline: 'middle' });
+          if (lot.rightNeighbor) doc.text(lot.rightNeighbor, midRightX + outerLabelOffMm, midY, { align: 'left', baseline: 'middle' });
         });
 
         // Projeção tracejada das paredes do térreo
@@ -1209,47 +1362,138 @@ export const pdfExportService = {
         siteData.infraBlocks.forEach((b) => {
           const cx = sOriginX + b.position.x * mmPerMeter;
           const cy = sOriginY - b.position.y * mmPerMeter;
-          const r = Math.max(1.8, (b.width / 2) * mmPerMeter);
+          const r = Math.max(1.6, (b.width / 2) * mmPerMeter);
           const cat = getBlockCatalogItem(b.blockType);
           doc.setDrawColor(15, 23, 42);
-          doc.setLineWidth(0.3);
+          doc.setFillColor(255, 255, 255);
+          doc.setLineWidth(0.25);
           if (b.blockType === 'water_tank') doc.setLineDashPattern([1.2, 0.8], 0);
-          doc.circle(cx, cy, r, 'S');
+          doc.circle(cx, cy, r, 'FD');
           doc.setLineDashPattern([], 0);
-          const tag = b.label || cat.shortTag;
-          if (tag) {
+          const rawTag = b.label || cat.shortTag;
+          if (rawTag) {
+            const isTwoLine = rawTag.length > 5 && rawTag.includes('.');
+            const fsMm = Math.min(PAPER_MM_SPEC.siteInfraFont, r * (isTwoLine ? 0.52 : 0.7));
             doc.setFont('helvetica', 'bold');
-            doc.setFontSize(4.5);
-            doc.text(tag, cx, cy + 0.9, { align: 'center' });
+            doc.setFontSize(paperMmToPdfPt(fsMm));
+            doc.setTextColor(15, 23, 42);
+            if (isTwoLine) {
+              const p1 = rawTag.slice(0, rawTag.indexOf('.') + 1);
+              const p2 = rawTag.slice(rawTag.indexOf('.') + 1);
+              doc.text(p1, cx, cy - fsMm * 0.5, { align: 'center', baseline: 'middle' });
+              doc.text(p2, cx, cy + fsMm * 0.52, { align: 'center', baseline: 'middle' });
+            } else {
+              doc.text(rawTag, cx, cy, { align: 'center', baseline: 'middle' });
+            }
           }
         });
 
-        // Recuos automáticos
-        siteData.setbacks.forEach((sb) => {
-          const ax = sOriginX + sb.p1.x * mmPerMeter;
-          const ay = sOriginY - sb.p1.y * mmPerMeter;
-          const bx = sOriginX + sb.p2.x * mmPerMeter;
-          const by = sOriginY - sb.p2.y * mmPerMeter;
-          doc.setDrawColor(0, 100, 160);
+        // Cotas técnicas completas da Situação (Automáticas de Divisas/Recuos + Manuais)
+        const allSiteDims = [
+          ...siteData.autoDimensions.map((ad) => ({
+            start: ad.start,
+            end: ad.end,
+            offset: ad.offset,
+            isSetback: ad.kind === 'setback',
+          })),
+          ...siteData.manualDimensions.map((md) => ({
+            start: md.start,
+            end: md.end,
+            offset: md.offset,
+            isSetback: true,
+          })),
+        ];
+        allSiteDims.forEach((d, dIdx) => {
+          const dx = d.end.x - d.start.x;
+          const dy = d.end.y - d.start.y;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.05) return;
+          const nx = -dy / len;
+          const ny = dx / len;
+          const s1X = sOriginX + d.start.x * mmPerMeter;
+          const s1Y = sOriginY - d.start.y * mmPerMeter;
+          const s2X = sOriginX + d.end.x * mmPerMeter;
+          const s2Y = sOriginY - d.end.y * mmPerMeter;
+          const c1X = sOriginX + (d.start.x + nx * d.offset) * mmPerMeter;
+          const c1Y = sOriginY - (d.start.y + ny * d.offset) * mmPerMeter;
+          const c2X = sOriginX + (d.end.x + nx * d.offset) * mmPerMeter;
+          const c2Y = sOriginY - (d.end.y + ny * d.offset) * mmPerMeter;
+
+          const extDx = c1X - s1X;
+          const extDy = c1Y - s1Y;
+          const extLen = Math.hypot(extDx, extDy);
+          const hasExt = extLen > 0.6;
+          const mainDx = c2X - c1X;
+          const mainDy = c2Y - c1Y;
+          const mainLen = Math.hypot(mainDx, mainDy) || 1;
+          const mainUx = mainDx / mainLen;
+          const mainUy = mainDy / mainLen;
+          const extUx = hasExt ? extDx / extLen : -mainUy;
+          const extUy = hasExt ? extDy / extLen : mainUx;
+
+          if (isColored && d.isSetback) {
+            doc.setDrawColor(0, 100, 160);
+            doc.setTextColor(0, 90, 150);
+          } else {
+            doc.setDrawColor(15, 23, 42);
+            doc.setTextColor(15, 23, 42);
+          }
+
+          if (hasExt) {
+            doc.setLineWidth(0.14);
+            doc.line(s1X + extUx * 0.4, s1Y + extUy * 0.4, c1X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c1Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
+            doc.line(s2X + extUx * 0.4, s2Y + extUy * 0.4, c2X + extUx * PAPER_MM_SPEC.dimExtOvershoot, c2Y + extUy * PAPER_MM_SPEC.dimExtOvershoot);
+          }
+
+          const over = PAPER_MM_SPEC.dimOvershoot;
           doc.setLineWidth(0.2);
-          doc.setLineDashPattern([1.2, 0.8], 0);
-          doc.line(ax, ay, bx, by);
-          doc.setLineDashPattern([], 0);
+          doc.line(c1X - mainUx * over, c1Y - mainUy * over, c2X + mainUx * over, c2Y + mainUy * over);
+
+          const tk = PAPER_MM_SPEC.dimTick;
+          doc.setLineWidth(0.35);
+          doc.line(c1X - tk, c1Y + tk, c1X + tk, c1Y - tk);
+          doc.line(c2X - tk, c2Y + tk, c2X + tk, c2Y - tk);
+
+          const labelStr = len.toFixed(2);
+          const layout = computeDimensionLabelLayout(
+            { x: c1X, y: c1Y },
+            { x: c2X, y: c2Y },
+            extUx,
+            extUy,
+            labelStr.length * (PAPER_MM_SPEC.dimFont * 0.62),
+            PAPER_MM_SPEC.dimTextOffset,
+            dIdx
+          );
+          if (layout.isTight) {
+            doc.setLineWidth(0.12);
+            doc.line(layout.leaderStart.x, layout.leaderStart.y, layout.leaderEnd.x, layout.leaderEnd.y);
+          }
           doc.setFont('helvetica', 'bold');
-          doc.setFontSize(5);
-          doc.setTextColor(0, 90, 150);
-          doc.text(sb.label, (ax + bx) / 2, (ay + by) / 2 - 0.8, { align: 'center' });
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.dimFont));
+          const degCCW = -((layout.angleRad * 180) / Math.PI);
+          doc.text(labelStr, layout.textX, layout.textY, { align: 'center', baseline: 'middle', angle: degCCW });
+        });
+
+        // Textos livres da Situação (view === 'sitePlan')
+        siteData.siteTextNotes.forEach((tn) => {
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12)));
+          doc.setTextColor(15, 23, 42);
+          doc.text(tn.text, sOriginX + tn.position.x * mmPerMeter, sOriginY - tn.position.y * mmPerMeter, {
+            align: 'center',
+            baseline: 'middle',
+          });
         });
 
         // Seta de Norte
         const na = siteData.northArrow;
         const nxPos = sOriginX + na.position.x * mmPerMeter;
         const nyPos = sOriginY - na.position.y * mmPerMeter;
-        const nr = 4.5 * na.scale;
+        const nr = PAPER_MM_SPEC.siteNorthRadius * na.scale;
         const nRad = -(na.rotation * Math.PI) / 180;
         doc.setDrawColor(15, 23, 42);
         doc.setFillColor(15, 23, 42);
-        doc.setLineWidth(0.3);
+        doc.setLineWidth(0.26);
         doc.circle(nxPos, nyPos, nr, 'S');
         doc.triangle(
           nxPos + Math.sin(nRad) * nr,
@@ -1261,7 +1505,7 @@ export const pdfExportService = {
           'F'
         );
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(6);
+        doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.siteNorthFont));
         doc.setTextColor(15, 23, 42);
         doc.text('N', nxPos + Math.sin(nRad) * (nr + 2.8), nyPos - Math.cos(nRad) * (nr + 2.8) + 0.8, { align: 'center' });
       }

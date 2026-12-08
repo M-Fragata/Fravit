@@ -20,12 +20,22 @@ import type {
   SiteBoundaryElement,
   ElevationDirection,
   ViewportScale,
+  ViewVisibilityOverride,
   Point2D,
 } from '../types';
 import { getVerticalBounds, getRoofBaseZ } from './levelUtils';
 import { computeStairGeometry } from './stairGeometry';
 import { getWallOpenings } from './wallGeometry';
-import { formatElevationNBR } from './annotations2D';
+import {
+  formatElevationNBR,
+  isBlockVisibleInFloorPlan,
+  getLowerLevelRoofsVisibleInPlan,
+} from './annotations2D';
+import {
+  getViewVisibilityKey,
+  isElementHiddenInView,
+  isElementForceShownInView,
+} from './viewDisplay';
 import {
   computeRoofOverlay2D,
   computeRoofFaces3D,
@@ -162,7 +172,8 @@ export function computeViewportSizeMm(
  */
 export function computePlanBounds(
   elements: ProjectElementsSnapshot,
-  levelId?: string
+  levelId?: string,
+  levels?: BIMLevel[]
 ): PlanBounds {
   let minX = Infinity;
   let maxX = -Infinity;
@@ -189,6 +200,14 @@ export function computePlanBounds(
     f.polygon.forEach((p) => include(p.x, p.y, 0.2));
   });
 
+  // Inclui telhados de pavimentos inferiores vistos de cima para evitar recorte nas bordas da viewport
+  if (levels && levelId) {
+    getLowerLevelRoofsVisibleInPlan(elements.roofs || [], levels, levelId).forEach((rf) => {
+      const ov = computeRoofOverlay2D(rf);
+      ov.eavesPolygon.forEach((p) => include(p.x, p.y, 0.2));
+    });
+  }
+
   (elements.columns || []).filter((c) => matchLvl(c.levelId)).forEach((c) => {
     include(c.position.x, c.position.y, Math.max(c.width, c.depth) / 2 + 0.2);
   });
@@ -202,9 +221,11 @@ export function computePlanBounds(
     r.points.forEach((p) => include(p.x, p.y, 0.2));
   });
 
-  (elements.blocks || []).filter((b) => matchLvl(b.levelId)).forEach((b) => {
-    include(b.position.x, b.position.y, Math.max(b.width, b.depth) / 2 + 0.2);
-  });
+  (elements.blocks || [])
+    .filter((b) => matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
+    .forEach((b) => {
+      include(b.position.x, b.position.y, Math.max(b.width, b.depth) / 2 + 0.2);
+    });
 
   (elements.detailLines || []).filter((d) => matchLvl(d.levelId)).forEach((d) => {
     include(d.start.x, d.start.y, 0.15);
@@ -229,10 +250,6 @@ export function computePlanBounds(
 
   (elements.textNotes || []).filter((t) => matchLvl(t.levelId)).forEach((t) => {
     include(t.position.x, t.position.y, 0.6);
-  });
-
-  (elements.northArrows || []).filter((n) => matchLvl(n.levelId)).forEach((n) => {
-    include(n.position.x, n.position.y, 0.7);
   });
 
   if (!Number.isFinite(minX)) {
@@ -1028,13 +1045,27 @@ export interface SitePlanLotRender {
   bbox: { minX: number; maxX: number; minY: number; maxY: number };
 }
 
+export interface SitePlanAutoDim {
+  key: string;
+  lotId: string;
+  kind: 'lotEdge' | 'setback';
+  start: Point2D;
+  end: Point2D;
+  offset: number;
+  label: string;
+}
+
 export interface SitePlanData {
   lots: SitePlanLotRender[];
   roofOverlays: { id: string; overlay: RoofOverlay2D }[];
   footprintWalls: WallElement[];
   infraBlocks: BlockElement[];
-  northArrow: { position: Point2D; rotation: number; scale: number };
+  northArrow: { id?: string; position: Point2D; rotation: number; scale: number };
   setbacks: { p1: Point2D; p2: Point2D; label: string }[];
+  autoDimensions: SitePlanAutoDim[];
+  manualDimensions: DimensionElement[];
+  siteTextNotes: TextNoteElement[];
+  hasAutoDimOverrides: boolean;
   bounds: PlanBounds;
 }
 
@@ -1045,8 +1076,17 @@ export interface SitePlanData {
  */
 export function computeSitePlanData(
   elements: ProjectElementsSnapshot,
-  levels: BIMLevel[]
+  levels: BIMLevel[],
+  viewVisibility?: Record<string, ViewVisibilityOverride>,
+  revealHidden: boolean = false
 ): SitePlanData {
+  const siteVisKey = getViewVisibilityKey('sitePlan');
+  const keepInSite = (id: string, defaultVisible: boolean): boolean => {
+    if (isElementHiddenInView(id, siteVisKey, viewVisibility)) return revealHidden;
+    if (isElementForceShownInView(id, siteVisKey, viewVisibility)) return true;
+    return defaultVisible;
+  };
+
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -1060,9 +1100,10 @@ export function computeSitePlanData(
     if (y + pad > maxY) maxY = y + pad;
   };
 
-  const lots: SitePlanLotRender[] = (elements.siteBoundaries || [])
-    .filter((s) => s.polygon.length >= 3)
-    .map((s) => {
+  const rawLots = (elements.siteBoundaries || []).filter(
+    (s) => s.polygon.length >= 3 && keepInSite(s.id, true)
+  );
+  const lots: SitePlanLotRender[] = rawLots.map((s) => {
       let lMinX = Infinity, lMaxX = -Infinity, lMinY = Infinity, lMaxY = -Infinity;
       s.polygon.forEach((p) => {
         include(p.x, p.y, 2.2);
@@ -1093,8 +1134,10 @@ export function computeSitePlanData(
       };
     });
 
-  const roofOverlays = (elements.roofs || [])
-    .filter((rf) => rf.polygon.length >= 3)
+  const getLevelElev = (lvlId?: string) => levels.find((l) => l.id === lvlId)?.elevation ?? 0;
+  const roofOverlays = [...(elements.roofs || [])]
+    .filter((rf) => rf.polygon.length >= 3 && keepInSite(rf.id, true))
+    .sort((a, b) => getLevelElev(a.levelId) + (a.baseOffset || 0) - (getLevelElev(b.levelId) + (b.baseOffset || 0)))
     .map((rf) => {
       const overlay = computeRoofOverlay2D(rf);
       overlay.eavesPolygon.forEach((p) => include(p.x, p.y, 1.0));
@@ -1102,40 +1145,179 @@ export function computeSitePlanData(
     });
 
   const groundLevelId = [...levels].sort((a, b) => a.elevation - b.elevation)[0]?.id;
-  const footprintWalls = elements.walls.filter((w) => !groundLevelId || w.levelId === groundLevelId);
+  const groundWalls = elements.walls.filter((w) => !groundLevelId || w.levelId === groundLevelId);
+  const groundRooms = (elements.rooms || []).filter(
+    (rm) => (!groundLevelId || rm.levelId === groundLevelId) && rm.polygon.length >= 3
+  );
+  const groundIndoorFloors = (elements.floors || []).filter(
+    (fl) =>
+      (!groundLevelId || fl.levelId === groundLevelId) &&
+      fl.polygon.length >= 3 &&
+      fl.surfaceKind !== 'permeable' &&
+      fl.surfaceKind !== 'paved'
+  );
+  const interiorPolys: Point2D[][] = [
+    ...groundRooms.map((rm) => rm.polygon),
+    ...groundIndoorFloors.map((fl) => fl.polygon),
+  ];
+
+  const isPtInPoly = (p: Point2D, poly: Point2D[]) => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].x, yi = poly[i].y;
+      const xj = poly[j].x, yj = poly[j].y;
+      const intersect = yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi || 1e-9) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
+
+  // Na Planta de Situação e Cobertura (NBR 6492), exibe apenas o perímetro externo da edificação
+  // (oculta divisórias internas que têm ambientes/laje coberta nos dois lados da parede).
+  const isExteriorWall = (w: WallElement): boolean => {
+    if (interiorPolys.length === 0) return true;
+    const dx = w.end.x - w.start.x;
+    const dy = w.end.y - w.start.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.05) return false;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const probe = Math.max(0.28, (w.thickness || 0.15) * 1.6);
+    const samples = [0.25, 0.5, 0.75];
+    let interiorSamples = 0;
+    for (const t of samples) {
+      const mx = w.start.x + dx * t;
+      const my = w.start.y + dy * t;
+      const pPlus = { x: mx + nx * probe, y: my + ny * probe };
+      const pMinus = { x: mx - nx * probe, y: my - ny * probe };
+      const inPlus = interiorPolys.some((poly) => isPtInPoly(pPlus, poly));
+      const inMinus = interiorPolys.some((poly) => isPtInPoly(pMinus, poly));
+      if (inPlus && inMinus) interiorSamples++;
+    }
+    // Se a parede divide área interna/coberta em ambos os lados em quase toda sua extensão, é divisória interna
+    return interiorSamples < 2;
+  };
+
+  const footprintWalls = groundWalls.filter(isExteriorWall);
+
+  // Para cálculo de recuos, ignora muros soltos na divisa do lote (sem ambiente/piso interno encostado)
+  const isBuildingPerimeterWall = (w: WallElement): boolean => {
+    if (interiorPolys.length === 0) return true;
+    const dx = w.end.x - w.start.x;
+    const dy = w.end.y - w.start.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.05) return false;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const probe = Math.max(0.28, (w.thickness || 0.15) * 1.6);
+    const mx = (w.start.x + w.end.x) / 2;
+    const my = (w.start.y + w.end.y) / 2;
+    const inPlus = interiorPolys.some((poly) => isPtInPoly({ x: mx + nx * probe, y: my + ny * probe }, poly));
+    const inMinus = interiorPolys.some((poly) => isPtInPoly({ x: mx - nx * probe, y: my - ny * probe }, poly));
+    return inPlus || inMinus;
+  };
+
   let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
   footprintWalls.forEach((w) => {
     include(w.start.x, w.start.y, 0.8);
     include(w.end.x, w.end.y, 0.8);
-    bMinX = Math.min(bMinX, w.start.x, w.end.x);
-    bMaxX = Math.max(bMaxX, w.start.x, w.end.x);
-    bMinY = Math.min(bMinY, w.start.y, w.end.y);
-    bMaxY = Math.max(bMaxY, w.start.y, w.end.y);
+    if (isBuildingPerimeterWall(w)) {
+      bMinX = Math.min(bMinX, w.start.x, w.end.x);
+      bMaxX = Math.max(bMaxX, w.start.x, w.end.x);
+      bMinY = Math.min(bMinY, w.start.y, w.end.y);
+      bMaxY = Math.max(bMaxY, w.start.y, w.end.y);
+    }
   });
 
   const infraTypes = new Set(['water_tank', 'septic_tank', 'anaerobic_filter', 'soakaway']);
-  const infraBlocks = (elements.blocks || []).filter((b) => infraTypes.has(b.blockType));
+  const infraBlocks = (elements.blocks || []).filter((b) => keepInSite(b.id, infraTypes.has(b.blockType)));
   infraBlocks.forEach((b) => include(b.position.x, b.position.y, Math.max(b.width, b.depth) / 2 + 0.5));
 
   // Recuos automáticos da edificação em relação ao primeiro lote (se ambos existirem)
   const setbacks: { p1: Point2D; p2: Point2D; label: string }[] = [];
+  const autoDimensions: SitePlanAutoDim[] = [];
+  let hasAutoDimOverrides = false;
+
+  // Cotas automáticas externas das 4 divisas de cada lote (editáveis: offset / hidden em lot.autoDimOverrides)
+  lots.forEach((lot, lotIdx) => {
+    const rawLot = rawLots[lotIdx];
+    const overrides = rawLot?.autoDimOverrides || {};
+    if (Object.keys(overrides).length > 0) hasAutoDimOverrides = true;
+    const lotCx = (lot.bbox.minX + lot.bbox.maxX) / 2;
+    const lotCy = (lot.bbox.minY + lot.bbox.maxY) / 2;
+
+    lot.edges.forEach((edge, ei) => {
+      if (edge.lengthM < 0.1) return;
+      const key = `edge-${ei}`;
+      const ov = overrides[key];
+      if (ov?.hidden) return;
+      const dx = edge.end.x - edge.start.x;
+      const dy = edge.end.y - edge.start.y;
+      const nx = -dy / edge.lengthM;
+      const ny = dx / edge.lengthM;
+      const outDot = nx * (edge.mid.x - lotCx) + ny * (edge.mid.y - lotCy);
+      const defaultOffset = outDot >= 0 ? 1.05 : -1.05;
+      const offset = ov?.offset ?? defaultOffset;
+      autoDimensions.push({
+        key,
+        lotId: lot.id,
+        kind: 'lotEdge',
+        start: edge.start,
+        end: edge.end,
+        offset,
+        label: edge.lengthM.toFixed(2),
+      });
+      const pad = Math.abs(offset) + 0.9;
+      include(edge.start.x + nx * offset, edge.start.y + ny * offset, pad * 0.45);
+      include(edge.end.x + nx * offset, edge.end.y + ny * offset, pad * 0.45);
+    });
+  });
+
   if (lots.length > 0 && Number.isFinite(bMinX)) {
     const lb = lots[0].bbox;
+    const firstLotId = lots[0].id;
+    const overrides = rawLots[0]?.autoDimOverrides || {};
     const bMidX = (bMinX + bMaxX) / 2;
     const bMidY = (bMinY + bMaxY) / 2;
+    const rawSetbacks: { key: string; p1: Point2D; p2: Point2D; label: string }[] = [];
     if (bMinX > lb.minX + 0.25) {
-      setbacks.push({ p1: { x: lb.minX, y: bMidY }, p2: { x: bMinX, y: bMidY }, label: (bMinX - lb.minX).toFixed(2) });
+      rawSetbacks.push({ key: 'setback-left', p1: { x: lb.minX, y: bMidY }, p2: { x: bMinX, y: bMidY }, label: (bMinX - lb.minX).toFixed(2) });
     }
     if (lb.maxX > bMaxX + 0.25) {
-      setbacks.push({ p1: { x: bMaxX, y: bMidY }, p2: { x: lb.maxX, y: bMidY }, label: (lb.maxX - bMaxX).toFixed(2) });
+      rawSetbacks.push({ key: 'setback-right', p1: { x: bMaxX, y: bMidY }, p2: { x: lb.maxX, y: bMidY }, label: (lb.maxX - bMaxX).toFixed(2) });
     }
     if (lb.maxY > bMaxY + 0.25) {
-      setbacks.push({ p1: { x: bMidX, y: bMaxY }, p2: { x: bMidX, y: lb.maxY }, label: (lb.maxY - bMaxY).toFixed(2) });
+      rawSetbacks.push({ key: 'setback-front', p1: { x: bMidX, y: bMaxY }, p2: { x: bMidX, y: lb.maxY }, label: (lb.maxY - bMaxY).toFixed(2) });
     }
     if (bMinY > lb.minY + 0.25) {
-      setbacks.push({ p1: { x: bMidX, y: lb.minY }, p2: { x: bMidX, y: bMinY }, label: (bMinY - lb.minY).toFixed(2) });
+      rawSetbacks.push({ key: 'setback-back', p1: { x: bMidX, y: lb.minY }, p2: { x: bMidX, y: bMinY }, label: (bMinY - lb.minY).toFixed(2) });
     }
+    rawSetbacks.forEach((sb) => {
+      const ov = overrides[sb.key];
+      if (ov?.hidden) return;
+      setbacks.push({ p1: sb.p1, p2: sb.p2, label: sb.label });
+      autoDimensions.push({
+        key: sb.key,
+        lotId: firstLotId,
+        kind: 'setback',
+        start: sb.p1,
+        end: sb.p2,
+        offset: ov?.offset ?? 0,
+        label: sb.label,
+      });
+    });
   }
+
+  // Cotas manuais e textos criados diretamente na Planta de Situação e Cobertura (respeitam Ocultar/Mostrar na Vista)
+  const manualDimensions = (elements.dimensions || []).filter((d) => keepInSite(d.id, d.view === 'sitePlan'));
+  manualDimensions.forEach((d) => {
+    const pad = Math.abs(d.offset || 0.4) + 0.6;
+    include(d.start.x, d.start.y, pad);
+    include(d.end.x, d.end.y, pad);
+  });
+
+  const siteTextNotes = (elements.textNotes || []).filter((tn) => keepInSite(tn.id, tn.view === 'sitePlan'));
+  siteTextNotes.forEach((tn) => include(tn.position.x, tn.position.y, 0.8));
 
   const existingNorth = (elements.northArrows || [])[0];
   if (!Number.isFinite(minX)) {
@@ -1147,6 +1329,7 @@ export function computeSitePlanData(
 
   const northArrow = existingNorth
     ? {
+        id: existingNorth.id,
         position: existingNorth.position,
         rotation: existingNorth.rotation || 0,
         scale: existingNorth.scale || 1,
@@ -1164,6 +1347,10 @@ export function computeSitePlanData(
     infraBlocks,
     northArrow,
     setbacks,
+    autoDimensions,
+    manualDimensions,
+    siteTextNotes,
+    hasAutoDimOverrides,
     bounds: {
       minX,
       maxX,

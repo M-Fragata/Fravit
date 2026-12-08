@@ -3,6 +3,7 @@ import type { ProjectDetail } from '../../types';
 import type { Point2D } from '../../cad-core/types';
 import { projectService } from '../../services/api';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
+import { getViewVisibilityKey } from '../../cad-core/geometry/viewDisplay';
 import { CADViewport } from '../canvas/CADViewport';
 import { SitePlanView } from '../canvas/SitePlanView';
 import { CADRibbon } from '../layout/CADRibbon';
@@ -106,6 +107,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
     activeSheetId,
     projectInfo,
     viewSettings,
+    viewVisibility,
     openViewTabs,
     activeTabId,
   } = useBIM();
@@ -152,6 +154,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         activeSheetId,
         projectInfo,
         viewSettings,
+        viewVisibility,
       };
 
       await projectService.update(project.id, {
@@ -162,7 +165,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
     } catch (err: any) {
       alert(err.message || 'Erro ao salvar projeto.');
     }
-  }, [project, activeLevelId, levels, elements, sheets, activeSheetId, projectInfo, viewSettings]);
+  }, [project, activeLevelId, levels, elements, sheets, activeSheetId, projectInfo, viewSettings, viewVisibility]);
 
   // Atalhos Globais de Teclado (Ctrl+Z para Desfazer, Ctrl+Shift+Z / Ctrl+Y para Refazer, Ctrl+S para Salvar)
   useEffect(() => {
@@ -187,6 +190,31 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         bimStore.redo();
+        return;
+      }
+
+      // Copiar / Recortar / Colar (Ctrl+C, Ctrl+X, Ctrl+V)
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        const sel = bimStore.getState().selectedElementIds;
+        if (sel.length > 0) {
+          e.preventDefault();
+          bimStore.copyToClipboard(sel);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+        const sel = bimStore.getState().selectedElementIds;
+        if (sel.length > 0) {
+          e.preventDefault();
+          bimStore.cutToClipboard(sel);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (bimStore.getState().clipboard) {
+          e.preventDefault();
+          bimStore.pasteFromClipboard();
+        }
         return;
       }
 
@@ -228,6 +256,48 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
 
         if (buf === 'tg') {
           bimStore.toggleOpeningTags();
+          (window as any).__revitShortcut = '';
+          return;
+        }
+
+        // Atalhos da Fase 9A (Modificar + Menu de Contexto Revit)
+        const stNow = bimStore.getState();
+        if (buf === 'mv' || buf === 'co' || buf === 'mm' || (buf === 'ro' && stNow.selectedElementIds.length > 0)) {
+          const mapMod: Record<string, any> = { mv: 'move', co: 'copy', mm: 'mirror', ro: 'rotate' };
+          bimStore.setActiveTool(mapMod[buf]);
+          (window as any).__revitShortcut = '';
+          return;
+        }
+        if (buf === 'cs' && stNow.selectedElementIds.length > 0) {
+          bimStore.createSimilar(stNow.selectedElementIds[0]);
+          (window as any).__revitShortcut = '';
+          return;
+        }
+        if (buf === 'sa' && stNow.selectedElementIds.length > 0) {
+          bimStore.selectAllInstances(stNow.selectedElementIds[0], 'view');
+          (window as any).__revitShortcut = '';
+          return;
+        }
+        if (buf === 'pn' && stNow.selectedElementIds.length > 0) {
+          bimStore.togglePinElements(stNow.selectedElementIds);
+          (window as any).__revitShortcut = '';
+          return;
+        }
+        if (buf === 'eh' && stNow.selectedElementIds.length > 0) {
+          const vk =
+            stNow.activeView === 'plan'
+              ? getViewVisibilityKey('plan', stNow.activeLevelId)
+              : stNow.activeView === 'sitePlan'
+                ? getViewVisibilityKey('sitePlan')
+                : stNow.activeView === 'section' && stNow.activeSectionId
+                  ? getViewVisibilityKey('section', stNow.activeSectionId)
+                  : null;
+          if (vk) bimStore.hideInView(vk, stNow.selectedElementIds);
+          (window as any).__revitShortcut = '';
+          return;
+        }
+        if (buf === 'rh') {
+          bimStore.toggleRevealHidden();
           (window as any).__revitShortcut = '';
           return;
         }
@@ -285,7 +355,16 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
         onSave={handleSave}
         onOpenProjectInfo={(tab) => setProjectInfoModalTab(tab || 'info')}
         onExportFravit={() =>
-          projectService.exportToFile(project, { ...project.bimData, elements, levels, sheets, activeSheetId, projectInfo, viewSettings })
+          projectService.exportToFile(project, {
+            ...project.bimData,
+            elements,
+            levels,
+            sheets,
+            activeSheetId,
+            projectInfo,
+            viewSettings,
+            viewVisibility,
+          })
         }
       />
 

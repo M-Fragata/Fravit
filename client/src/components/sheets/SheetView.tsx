@@ -27,12 +27,15 @@ import {
 } from '../../services/pdfExportService';
 import { computeInteriorLabelPoint } from '../../cad-core/geometry/roomDetection';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
+import { computeRoofOverlay2D } from '../../cad-core/geometry/roofGeometry';
 import {
   formatElevationNBR,
   formatOpeningFractionTag,
   computeDoorTagWorldPos,
   computeWindowTagWorldPos,
   computeRoofSlopeSymbolPaper,
+  isBlockVisibleInFloorPlan,
+  getLowerLevelRoofsVisibleInPlan,
   resolveSectionSheetReference,
 } from '../../cad-core/geometry/annotations2D';
 import { computeDimensionLabelLayout } from '../../cad-core/geometry/revitDimension';
@@ -50,6 +53,9 @@ import {
   resolveViewSettings,
   VISUAL_STYLE_OPTIONS,
   PAPER_MM_SPEC,
+  getViewVisibilityKey,
+  resolveElementViewVisibility,
+  isElementForceShownInView,
 } from '../../cad-core/geometry/viewDisplay';
 import type { VisualStyle } from '../../cad-core/types';
 
@@ -93,7 +99,7 @@ interface SheetViewProps {
 
 export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
   const state = useBIM();
-  const { sheets, activeSheetId, elements, levels, projectInfo, viewSettings } = state;
+  const { sheets, activeSheetId, elements, levels, projectInfo, viewSettings, viewVisibility } = state;
 
   const currentSheet: Sheet | undefined =
     sheets.find((s) => s.id === activeSheetId) || sheets[0];
@@ -393,7 +399,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
   const getViewModelDimensionsM = useCallback(
     (type: SheetViewport['type'], targetId?: string): { widthM: number; heightM: number } => {
       if (type === 'plan') {
-        const b = computePlanBounds(elements, targetId || levels[0]?.id);
+        const b = computePlanBounds(elements, targetId || levels[0]?.id, levels);
         return { widthM: b.widthM, heightM: b.heightM };
       }
       if (type === 'section' || type === 'elevation') {
@@ -401,7 +407,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
         return { widthM: proj.bounds.widthM, heightM: proj.bounds.heightM };
       }
       if (type === 'sitePlan') {
-        const sp = computeSitePlanData(elements, levels);
+        const sp = computeSitePlanData(elements, levels, viewVisibility);
         return { widthM: sp.bounds.widthM, heightM: sp.bounds.heightM };
       }
       return { widthM: 12, heightM: 8 };
@@ -691,7 +697,8 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
         levels,
         projectInfo,
         viewSettings,
-        sheets
+        sheets,
+        viewVisibility
       );
     } catch (err) {
       console.error('Erro ao exportar PDF:', err);
@@ -1390,7 +1397,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                 {/* Conteúdo Gráfico Técnico 2D em Escala Vetorial (Planta Baixa, Corte, Fachada ou Situação/Cobertura) */}
                 {(() => {
                   if (vp.type === 'sitePlan') {
-                    const siteData = computeSitePlanData(elements, levels);
+                    const siteData = computeSitePlanData(elements, levels, viewVisibility);
                     const spTx = vpWMm / 2 - siteData.bounds.cx * mmPerMeter;
                     const spTy = vpHMm / 2 + siteData.bounds.cy * mmPerMeter;
 
@@ -1400,70 +1407,79 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                       >
                         <g transform={`translate(${spTx}, ${spTy})`}>
-                          {/* Lotes / Divisas */}
-                          {siteData.lots.map((lot) => {
-                            const midTop = { x: ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter, y: -lot.bbox.maxY * mmPerMeter };
-                            const midBot = { x: ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter, y: -lot.bbox.minY * mmPerMeter };
-                            const midLeft = { x: lot.bbox.minX * mmPerMeter, y: -((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter };
-                            const midRight = { x: lot.bbox.maxX * mmPerMeter, y: -((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter };
-                            const stPt =
-                              lot.streetSide === 'bottom'
-                                ? { x: midBot.x, y: midBot.y + 7 }
-                                : lot.streetSide === 'left'
-                                  ? { x: midLeft.x - 8, y: midLeft.y }
-                                  : lot.streetSide === 'right'
-                                    ? { x: midRight.x + 8, y: midRight.y }
-                                    : { x: midTop.x, y: midTop.y - 6 };
+                          {/* Lotes / Divisas (Rua e Vizinhos posicionados por fora das cotas externas das divisas) */}
+                          {(() => {
+                            const maxEdgeOffM = siteData.autoDimensions
+                              .filter((d) => d.kind === 'lotEdge')
+                              .reduce((acc, d) => Math.max(acc, Math.abs(d.offset)), 1.05);
+                            const outerLabelOffMm = (maxEdgeOffM + 1.25) * mmPerMeter;
+                            return siteData.lots.map((lot) => {
+                              const midTop = { x: ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter, y: -lot.bbox.maxY * mmPerMeter };
+                              const midBot = { x: ((lot.bbox.minX + lot.bbox.maxX) / 2) * mmPerMeter, y: -lot.bbox.minY * mmPerMeter };
+                              const midLeft = { x: lot.bbox.minX * mmPerMeter, y: -((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter };
+                              const midRight = { x: lot.bbox.maxX * mmPerMeter, y: -((lot.bbox.minY + lot.bbox.maxY) / 2) * mmPerMeter };
+                              const stPt =
+                                lot.streetSide === 'bottom'
+                                  ? { x: midBot.x, y: midBot.y + outerLabelOffMm }
+                                  : lot.streetSide === 'left'
+                                    ? { x: midLeft.x - outerLabelOffMm, y: midLeft.y }
+                                    : lot.streetSide === 'right'
+                                      ? { x: midRight.x + outerLabelOffMm, y: midRight.y }
+                                      : { x: midTop.x, y: midTop.y - outerLabelOffMm };
 
-                            return (
-                              <g key={lot.id}>
-                                <polygon
-                                  points={lot.polygon.map((p) => `${p.x * mmPerMeter},${-p.y * mmPerMeter}`).join(' ')}
-                                  fill={isWire ? 'none' : isColored ? '#f0fdf4' : '#ffffff'}
-                                  stroke="#0f172a"
-                                  strokeWidth={0.75}
-                                  strokeDasharray="4,1.6,0.7,1.6"
-                                />
-                                {lot.edges.map((e, ei) => (
-                                  <text
-                                    key={ei}
-                                    x={e.mid.x * mmPerMeter}
-                                    y={-e.mid.y * mmPerMeter - 1.4}
-                                    textAnchor="middle"
-                                    fontSize={3.6}
-                                    fontWeight="600"
-                                    fill="#0f172a"
-                                    fontFamily="Inter, sans-serif"
-                                  >
-                                    {e.lengthM.toFixed(2)}
-                                  </text>
-                                ))}
-                                {lot.streetName && (
-                                  <text
-                                    x={stPt.x}
-                                    y={stPt.y}
-                                    textAnchor="middle"
-                                    fontSize={4.2}
-                                    fontWeight="bold"
-                                    fill="#0f172a"
-                                    fontFamily="Inter, sans-serif"
-                                  >
-                                    {lot.streetName.toUpperCase()}
-                                  </text>
-                                )}
-                                {lot.leftNeighbor && (
-                                  <text x={midLeft.x - 3} y={midLeft.y} textAnchor="end" fontSize={3.6} fill="#334155" fontFamily="Inter, sans-serif">
-                                    {lot.leftNeighbor}
-                                  </text>
-                                )}
-                                {lot.rightNeighbor && (
-                                  <text x={midRight.x + 3} y={midRight.y} textAnchor="start" fontSize={3.6} fill="#334155" fontFamily="Inter, sans-serif">
-                                    {lot.rightNeighbor}
-                                  </text>
-                                )}
-                              </g>
-                            );
-                          })}
+                              return (
+                                <g key={lot.id}>
+                                  <polygon
+                                    points={lot.polygon.map((p) => `${p.x * mmPerMeter},${-p.y * mmPerMeter}`).join(' ')}
+                                    fill={isWire ? 'none' : isColored ? '#f0fdf4' : '#ffffff'}
+                                    stroke="#0f172a"
+                                    strokeWidth={0.55}
+                                    strokeDasharray="3.5,1.4,0.6,1.4"
+                                  />
+                                  {lot.streetName && (
+                                    <text
+                                      x={stPt.x}
+                                      y={stPt.y}
+                                      textAnchor="middle"
+                                      dominantBaseline="central"
+                                      fontSize={PAPER_MM_SPEC.siteStreetFont}
+                                      fontWeight="bold"
+                                      fill="#0f172a"
+                                      fontFamily="Inter, sans-serif"
+                                    >
+                                      {lot.streetName.toUpperCase()}
+                                    </text>
+                                  )}
+                                  {lot.leftNeighbor && (
+                                    <text
+                                      x={midLeft.x - outerLabelOffMm}
+                                      y={midLeft.y}
+                                      textAnchor="end"
+                                      dominantBaseline="central"
+                                      fontSize={PAPER_MM_SPEC.siteNeighborFont}
+                                      fill="#334155"
+                                      fontFamily="Inter, sans-serif"
+                                    >
+                                      {lot.leftNeighbor}
+                                    </text>
+                                  )}
+                                  {lot.rightNeighbor && (
+                                    <text
+                                      x={midRight.x + outerLabelOffMm}
+                                      y={midRight.y}
+                                      textAnchor="start"
+                                      dominantBaseline="central"
+                                      fontSize={PAPER_MM_SPEC.siteNeighborFont}
+                                      fill="#334155"
+                                      fontFamily="Inter, sans-serif"
+                                    >
+                                      {lot.rightNeighbor}
+                                    </text>
+                                  )}
+                                </g>
+                              );
+                            });
+                          })()}
 
                           {/* Projeção tracejada das paredes do térreo */}
                           {siteData.footprintWalls.map((w) => (
@@ -1536,59 +1552,183 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                           {/* Infraestrutura externa (F.S, F.A, SUM., CX.1000L) */}
                           {siteData.infraBlocks.map((b) => {
                             const cat = getBlockCatalogItem(b.blockType);
+                            const r = Math.max(1.6, (b.width / 2) * mmPerMeter);
+                            const rawTag = b.label || cat.shortTag || '';
+                            const isTwoLine = rawTag.length > 5 && rawTag.includes('.');
+                            const parts = isTwoLine
+                              ? [rawTag.slice(0, rawTag.indexOf('.') + 1), rawTag.slice(rawTag.indexOf('.') + 1)]
+                              : [rawTag];
+                            const fs = Math.min(PAPER_MM_SPEC.siteInfraFont, r * (isTwoLine ? 0.52 : 0.7));
                             return (
                               <g key={b.id} transform={`translate(${b.position.x * mmPerMeter}, ${-b.position.y * mmPerMeter})`}>
                                 <circle
                                   cx={0}
                                   cy={0}
-                                  r={Math.max(2, (b.width / 2) * mmPerMeter)}
+                                  r={r}
                                   fill="#ffffff"
                                   stroke="#0f172a"
-                                  strokeWidth={0.45}
-                                  strokeDasharray={b.blockType === 'water_tank' ? '1.5,1' : undefined}
+                                  strokeWidth={0.35}
+                                  strokeDasharray={b.blockType === 'water_tank' ? '1.3,0.9' : undefined}
                                 />
-                                <text textAnchor="middle" y={1.1} fontSize={3} fontWeight="bold" fill="#0f172a">
-                                  {b.label || cat.shortTag}
+                                {isTwoLine ? (
+                                  <>
+                                    <text textAnchor="middle" dominantBaseline="central" y={-fs * 0.52} fontSize={fs} fontWeight="bold" fill="#0f172a">
+                                      {parts[0]}
+                                    </text>
+                                    <text textAnchor="middle" dominantBaseline="central" y={fs * 0.55} fontSize={fs} fontWeight="bold" fill="#0f172a">
+                                      {parts[1]}
+                                    </text>
+                                  </>
+                                ) : (
+                                  <text textAnchor="middle" dominantBaseline="central" y={0} fontSize={fs} fontWeight="bold" fill="#0f172a">
+                                    {rawTag}
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
+
+                          {/* Cotas técnicas completas da Situação (Automáticas de Divisas/Recuos + Manuais) */}
+                          {[
+                            ...siteData.autoDimensions.map((ad) => ({
+                              id: `auto-${ad.lotId}-${ad.key}`,
+                              start: ad.start,
+                              end: ad.end,
+                              offset: ad.offset,
+                              color: isColored ? (ad.kind === 'lotEdge' ? '#0f172a' : '#0369a1') : '#0f172a',
+                            })),
+                            ...siteData.manualDimensions.map((md) => ({
+                              id: md.id,
+                              start: md.start,
+                              end: md.end,
+                              offset: md.offset,
+                              color: isColored ? '#0369a1' : '#0f172a',
+                            })),
+                          ].map((d, dIdx) => {
+                            const dx = d.end.x - d.start.x;
+                            const dy = d.end.y - d.start.y;
+                            const len = Math.hypot(dx, dy);
+                            if (len < 0.05) return null;
+                            const nx = -dy / len;
+                            const ny = dx / len;
+                            const s1X = d.start.x * mmPerMeter;
+                            const s1Y = -d.start.y * mmPerMeter;
+                            const s2X = d.end.x * mmPerMeter;
+                            const s2Y = -d.end.y * mmPerMeter;
+                            const c1X = (d.start.x + nx * d.offset) * mmPerMeter;
+                            const c1Y = -(d.start.y + ny * d.offset) * mmPerMeter;
+                            const c2X = (d.end.x + nx * d.offset) * mmPerMeter;
+                            const c2Y = -(d.end.y + ny * d.offset) * mmPerMeter;
+                            const extDx = c1X - s1X;
+                            const extDy = c1Y - s1Y;
+                            const extLen = Math.hypot(extDx, extDy);
+                            const hasExt = extLen > 0.6;
+                            const mainDx = c2X - c1X;
+                            const mainDy = c2Y - c1Y;
+                            const mainLen = Math.hypot(mainDx, mainDy) || 1;
+                            const mainUx = mainDx / mainLen;
+                            const mainUy = mainDy / mainLen;
+                            const extUx = hasExt ? extDx / extLen : -mainUy;
+                            const extUy = hasExt ? extDy / extLen : mainUx;
+                            const tk = PAPER_MM_SPEC.dimTick;
+                            const over = PAPER_MM_SPEC.dimOvershoot;
+                            const extOver = PAPER_MM_SPEC.dimExtOvershoot;
+                            const labelStr = len.toFixed(2);
+                            const layout = computeDimensionLabelLayout(
+                              { x: c1X, y: c1Y },
+                              { x: c2X, y: c2Y },
+                              extUx,
+                              extUy,
+                              labelStr.length * (PAPER_MM_SPEC.dimFont * 0.62),
+                              PAPER_MM_SPEC.dimTextOffset,
+                              dIdx
+                            );
+                            return (
+                              <g key={d.id}>
+                                {hasExt && (
+                                  <>
+                                    <line
+                                      x1={s1X + extUx * 0.4}
+                                      y1={s1Y + extUy * 0.4}
+                                      x2={c1X + extUx * extOver}
+                                      y2={c1Y + extUy * extOver}
+                                      stroke={d.color}
+                                      strokeWidth={0.18}
+                                      strokeOpacity={0.75}
+                                    />
+                                    <line
+                                      x1={s2X + extUx * 0.4}
+                                      y1={s2Y + extUy * 0.4}
+                                      x2={c2X + extUx * extOver}
+                                      y2={c2Y + extUy * extOver}
+                                      stroke={d.color}
+                                      strokeWidth={0.18}
+                                      strokeOpacity={0.75}
+                                    />
+                                  </>
+                                )}
+                                <line
+                                  x1={c1X - mainUx * over}
+                                  y1={c1Y - mainUy * over}
+                                  x2={c2X + mainUx * over}
+                                  y2={c2Y + mainUy * over}
+                                  stroke={d.color}
+                                  strokeWidth={0.22}
+                                />
+                                <line x1={c1X - tk} y1={c1Y + tk} x2={c1X + tk} y2={c1Y - tk} stroke={d.color} strokeWidth={0.36} />
+                                <line x1={c2X - tk} y1={c2Y + tk} x2={c2X + tk} y2={c2Y - tk} stroke={d.color} strokeWidth={0.36} />
+                                {layout.isTight && (
+                                  <line
+                                    x1={layout.leaderStart.x}
+                                    y1={layout.leaderStart.y}
+                                    x2={layout.leaderEnd.x}
+                                    y2={layout.leaderEnd.y}
+                                    stroke={d.color}
+                                    strokeWidth={0.15}
+                                  />
+                                )}
+                                <text
+                                  transform={`translate(${layout.textX}, ${layout.textY}) rotate(${(layout.angleRad * 180) / Math.PI})`}
+                                  textAnchor="middle"
+                                  dominantBaseline="central"
+                                  fontSize={PAPER_MM_SPEC.dimFont}
+                                  fontWeight="600"
+                                  fill={d.color}
+                                  fontFamily="Inter, sans-serif"
+                                >
+                                  {labelStr}
                                 </text>
                               </g>
                             );
                           })}
 
-                          {/* Recuos automáticos */}
-                          {siteData.setbacks.map((sb, idx) => (
-                            <g key={idx}>
-                              <line
-                                x1={sb.p1.x * mmPerMeter}
-                                y1={-sb.p1.y * mmPerMeter}
-                                x2={sb.p2.x * mmPerMeter}
-                                y2={-sb.p2.y * mmPerMeter}
-                                stroke={isColored ? '#0369a1' : '#0f172a'}
-                                strokeWidth={0.3}
-                                strokeDasharray="1.5,1"
-                              />
-                              <text
-                                x={((sb.p1.x + sb.p2.x) / 2) * mmPerMeter}
-                                y={-((sb.p1.y + sb.p2.y) / 2) * mmPerMeter - 1}
-                                textAnchor="middle"
-                                fontSize={3.2}
-                                fontWeight="bold"
-                                fill={isColored ? '#0369a1' : '#0f172a'}
-                              >
-                                {sb.label}
-                              </text>
-                            </g>
+                          {/* Textos livres da Situação (view === 'sitePlan') */}
+                          {siteData.siteTextNotes.map((tn) => (
+                            <text
+                              key={tn.id}
+                              x={tn.position.x * mmPerMeter}
+                              y={-tn.position.y * mmPerMeter}
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              fontSize={PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12)}
+                              fontWeight="bold"
+                              fill="#0f172a"
+                              fontFamily="Inter, sans-serif"
+                            >
+                              {tn.text}
+                            </text>
                           ))}
 
                           {/* Seta de Norte */}
                           {(() => {
                             const na = siteData.northArrow;
-                            const r = 4.8 * na.scale;
+                            const r = PAPER_MM_SPEC.siteNorthRadius * na.scale;
                             return (
                               <g transform={`translate(${na.position.x * mmPerMeter}, ${-na.position.y * mmPerMeter}) rotate(${-na.rotation})`}>
-                                <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.45} />
+                                <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.35} />
                                 <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill="#0f172a" />
-                                <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#0f172a" strokeWidth={0.4} />
-                                <text x={0} y={-r - 1.2} textAnchor="middle" fontSize={4.2} fontWeight="bold" fill="#0f172a">
+                                <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#0f172a" strokeWidth={0.32} />
+                                <text x={0} y={-r - 1.0} textAnchor="middle" fontSize={PAPER_MM_SPEC.siteNorthFont} fontWeight="bold" fill="#0f172a">
                                   N
                                 </text>
                               </g>
@@ -1820,26 +1960,47 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                   }
 
                   const vpLevelId = vp.targetId || levels[0]?.id;
-                  const planBounds = computePlanBounds(elements, vpLevelId);
+                  const planBounds = computePlanBounds(elements, vpLevelId, levels);
+                  const planVisKey = getViewVisibilityKey('plan', vpLevelId);
+                  const keepInVp = (id: string, defVis: boolean) =>
+                    resolveElementViewVisibility(id, planVisKey, viewVisibility, defVis);
                   const matchLvl = (lvlId?: string) => !vpLevelId || !lvlId || lvlId === vpLevelId;
-                  const vpWalls = elements.walls.filter((w) => matchLvl(w.levelId));
-                  const vpWindows = elements.windows.filter((w) => matchLvl(w.levelId));
-                  const vpDoors = elements.doors.filter((d) => matchLvl(d.levelId));
-                  const vpFloors = (elements.floors || []).filter((f) => matchLvl(f.levelId));
-                  const vpColumns = elements.columns.filter((c) => matchLvl(c.levelId));
-                  const vpRailings = elements.railings.filter((r) => matchLvl(r.levelId));
-                  const vpStairs = elements.stairs.filter((s) => matchLvl(s.levelId));
-                  const vpRooms = elements.rooms.filter((rm) => matchLvl(rm.levelId));
-                  const vpBlocks = (elements.blocks || []).filter((b) => matchLvl(b.levelId));
-                  const vpFilledRegions = (elements.filledRegions || []).filter((fr) => matchLvl(fr.levelId));
-                  const vpDetailLines = (elements.detailLines || []).filter((dl) => matchLvl(dl.levelId));
-                  const vpSpotElevations = (elements.spotElevations || []).filter(
-                    (sp) => (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId)
+                  const vpWalls = elements.walls.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
+                  const vpWindows = elements.windows.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
+                  const vpDoors = elements.doors.filter((d) => keepInVp(d.id, matchLvl(d.levelId)));
+                  const vpFloors = (elements.floors || []).filter((f) => keepInVp(f.id, matchLvl(f.levelId)));
+                  const vpColumns = elements.columns.filter((c) => keepInVp(c.id, matchLvl(c.levelId)));
+                  const vpRailings = elements.railings.filter((r) => keepInVp(r.id, matchLvl(r.levelId)));
+                  const vpStairs = elements.stairs.filter((s) =>
+                    keepInVp(s.id, matchLvl(s.levelId) || (Boolean(vpLevelId) && s.topLevelId === vpLevelId))
                   );
-                  const vpTextNotes = (elements.textNotes || []).filter((tn) => matchLvl(tn.levelId));
-                  const vpNorthArrows = (elements.northArrows || []).filter((na) => matchLvl(na.levelId));
-                  const vpDims = (elements.dimensions || []).filter(
-                    (d) => (!d.view || d.view === 'plan') && matchLvl(d.levelId)
+                  const vpRooms = elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)));
+                  const vpBlocks = (elements.blocks || []).filter((b) =>
+                    keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
+                  );
+                  const vpFilledRegions = (elements.filledRegions || []).filter((fr) =>
+                    keepInVp(fr.id, matchLvl(fr.levelId))
+                  );
+                  const vpDetailLines = (elements.detailLines || []).filter((dl) =>
+                    keepInVp(dl.id, matchLvl(dl.levelId))
+                  );
+                  const vpSpotElevations = (elements.spotElevations || []).filter((sp) =>
+                    keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
+                  );
+                  const vpTextNotes = (elements.textNotes || []).filter((tn) =>
+                    keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
+                  );
+                  const defaultLowerRoofIds = new Set(
+                    getLowerLevelRoofsVisibleInPlan(elements.roofs || [], levels, vpLevelId).map((r) => r.id)
+                  );
+                  const vpLowerRoofs = (elements.roofs || []).filter((rf) =>
+                    keepInVp(rf.id, defaultLowerRoofIds.has(rf.id))
+                  );
+                  const vpForcedNorthArrows = (elements.northArrows || []).filter((na) =>
+                    isElementForceShownInView(na.id, planVisKey, viewVisibility)
+                  );
+                  const vpDims = (elements.dimensions || []).filter((d) =>
+                    keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
                   );
                   const planTx = vpWMm / 2 - planBounds.cx * mmPerMeter;
                   const planTy = vpHMm / 2 + planBounds.cy * mmPerMeter;
@@ -1856,6 +2017,61 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                   viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                 >
                   <g transform={`translate(${planTx}, ${planTy})`}>
+                    {/* Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso no 2º piso) */}
+                    {vpLowerRoofs.map((rf) => {
+                      const ov = computeRoofOverlay2D(rf);
+                      if (ov.eavesPolygon.length < 3) return null;
+                      return (
+                        <g key={`lower-rf-${rf.id}`}>
+                          <polygon
+                            points={ov.eavesPolygon.map((p) => `${p.x * mmPerMeter},${-p.y * mmPerMeter}`).join(' ')}
+                            fill={isWire ? 'none' : isColored ? '#f1f5f9' : '#f8fafc'}
+                            stroke="#64748b"
+                            strokeWidth={0.32}
+                          />
+                          {[...ov.ridgeLines, ...ov.hipLines].map((ln, li) => (
+                            <line
+                              key={li}
+                              x1={ln.start.x * mmPerMeter}
+                              y1={-ln.start.y * mmPerMeter}
+                              x2={ln.end.x * mmPerMeter}
+                              y2={-ln.end.y * mmPerMeter}
+                              stroke="#64748b"
+                              strokeWidth={0.28}
+                            />
+                          ))}
+                          {ov.slopeArrows.map((arr, ai) => {
+                            const sym = computeRoofSlopeSymbolPaper(
+                              arr.start.x * mmPerMeter,
+                              -arr.start.y * mmPerMeter,
+                              arr.end.x * mmPerMeter,
+                              -arr.end.y * mmPerMeter,
+                              arr.label,
+                              0.82
+                            );
+                            if (!sym) return null;
+                            const [tip, b1, b2] = sym.triangle;
+                            return (
+                              <g key={ai}>
+                                <polygon points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`} fill="#475569" />
+                                <text
+                                  transform={`translate(${sym.textPos.x}, ${sym.textPos.y}) rotate(${sym.svgRotateDeg})`}
+                                  textAnchor="middle"
+                                  dominantBaseline="central"
+                                  fontSize={sym.fontSizeMm}
+                                  fontWeight="600"
+                                  fill="#475569"
+                                  fontFamily="Inter, sans-serif"
+                                >
+                                  {sym.label}
+                                </text>
+                              </g>
+                            );
+                          })}
+                        </g>
+                      );
+                    })}
+
                     {/* Hachuras Vetoriais de Pisos (Cerâmica 45°/90°, Grama, Concreto — recortadas ao polígono) */}
                     {!isWire &&
                       vpFloors.map((fl) => {
@@ -2109,9 +2325,25 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                       ) : null
                     )}
 
-                    {/* Escadas */}
+                    {/* Escadas (saída com SOBE e pavimento de chegada com DESCE) */}
                     {vpStairs.map((st) => {
                       const geom = computeStairGeometry(st, levels);
+                      const isArrival = Boolean(vpLevelId) && st.levelId !== vpLevelId && st.topLevelId === vpLevelId;
+                      const walk = isArrival ? [...geom.walkLine].reverse() : geom.walkLine;
+                      const wStart = walk.length >= 2 ? walk[0] : null;
+                      const wLast = walk.length >= 2 ? walk[walk.length - 1] : null;
+                      const wPrev = walk.length >= 2 ? walk[walk.length - 2] : null;
+                      const wMid = walk.length >= 2 ? walk[Math.floor(walk.length / 2)] : null;
+                      let arrowPts = '';
+                      if (wLast && wPrev) {
+                        const ax = (wLast.x - wPrev.x) * mmPerMeter;
+                        const ay = -(wLast.y - wPrev.y) * mmPerMeter;
+                        const ang = Math.atan2(ay, ax);
+                        const hl = 1.6;
+                        const lx = wLast.x * mmPerMeter;
+                        const ly = -wLast.y * mmPerMeter;
+                        arrowPts = `${lx},${ly} ${lx - hl * Math.cos(ang - 0.5)},${ly - hl * Math.sin(ang - 0.5)} ${lx - hl * Math.cos(ang + 0.5)},${ly - hl * Math.sin(ang + 0.5)}`;
+                      }
                       return (
                         <g key={st.id}>
                           {geom.blocks.map((b, bi) => (
@@ -2120,9 +2352,40 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               points={b.corners.map((c) => `${c.x * mmPerMeter},${-c.y * mmPerMeter}`).join(' ')}
                               fill={isWire ? 'none' : isHidden ? '#ffffff' : '#f1f5f9'}
                               stroke={isColored ? '#475569' : '#0f172a'}
-                              strokeWidth={0.4}
+                              strokeWidth={0.35}
                             />
                           ))}
+                          {walk.length >= 2 && wStart && wMid && (
+                            <>
+                              <polyline
+                                points={walk.map((p) => `${p.x * mmPerMeter},${-p.y * mmPerMeter}`).join(' ')}
+                                fill="none"
+                                stroke={isColored ? '#0284c7' : '#0f172a'}
+                                strokeWidth={0.32}
+                              />
+                              <circle
+                                cx={wStart.x * mmPerMeter}
+                                cy={-wStart.y * mmPerMeter}
+                                r={0.75}
+                                fill="none"
+                                stroke={isColored ? '#0284c7' : '#0f172a'}
+                                strokeWidth={0.32}
+                              />
+                              {arrowPts && (
+                                <polygon points={arrowPts} fill={isColored ? '#0284c7' : '#0f172a'} />
+                              )}
+                              <text
+                                x={wMid.x * mmPerMeter}
+                                y={-wMid.y * mmPerMeter - 1.2}
+                                textAnchor="middle"
+                                fontSize={PAPER_MM_SPEC.stairLabelFont}
+                                fontWeight="700"
+                                fill={isColored ? '#0369a1' : '#0f172a'}
+                              >
+                                {isArrival ? 'DESCE' : 'SOBE'}
+                              </text>
+                            </>
+                          )}
                         </g>
                       );
                     })}
@@ -2693,25 +2956,18 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                       </text>
                     ))}
 
-                    {/* Seta de Norte (calibração ABNT NBR: r=4.5mm) */}
-                    {vpNorthArrows.map((na) => {
-                      const cx = na.position.x * mmPerMeter;
-                      const cy = -na.position.y * mmPerMeter;
-                      const r = PAPER_MM_SPEC.northRadius * (na.scale || 1);
+                    {/* Seta de Norte se marcada em "Mostrar em Outra Vista" para esta Planta */}
+                    {vpForcedNorthArrows.map((na) => {
+                      const r = PAPER_MM_SPEC.siteNorthRadius * (na.scale || 1);
                       return (
-                        <g key={na.id} transform={`translate(${cx}, ${cy}) rotate(${-(na.rotation || 0)})`}>
-                          <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.38} />
+                        <g
+                          key={na.id}
+                          transform={`translate(${na.position.x * mmPerMeter}, ${-na.position.y * mmPerMeter}) rotate(${-(na.rotation || 0)})`}
+                        >
+                          <circle cx={0} cy={0} r={r} fill="#ffffff" stroke="#0f172a" strokeWidth={0.35} />
                           <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill="#0f172a" />
-                          <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#0f172a" strokeWidth={0.35} />
-                          <text
-                            x={0}
-                            y={-r - 1.0}
-                            textAnchor="middle"
-                            fontSize={PAPER_MM_SPEC.northFont}
-                            fontWeight="bold"
-                            fill="#0f172a"
-                            fontFamily="Inter, sans-serif"
-                          >
+                          <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#0f172a" strokeWidth={0.32} />
+                          <text x={0} y={-r - 1.0} textAnchor="middle" fontSize={PAPER_MM_SPEC.siteNorthFont} fontWeight="bold" fill="#0f172a">
                             N
                           </text>
                         </g>

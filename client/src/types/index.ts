@@ -48,6 +48,7 @@ export interface BIMData {
   activeSheetId?: string;
   projectInfo?: any;
   viewSettings?: Record<string, any>;
+  viewVisibility?: Record<string, any>;
 }
 
 export interface ProjectDetail extends ProjectSummary {

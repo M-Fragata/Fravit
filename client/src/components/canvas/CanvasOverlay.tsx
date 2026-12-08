@@ -44,6 +44,9 @@ import {
   computeDoorTagWorldPos,
   computeWindowTagWorldPos,
   computeRoofSlopeSymbolPaper,
+  isBlockVisibleInFloorPlan,
+  getLowerLevelRoofsVisibleInPlan,
+  SITE_ONLY_BLOCK_TYPES,
   resolveSectionSheetReference,
 } from '../../cad-core/geometry/annotations2D';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
@@ -52,7 +55,16 @@ import {
   getAnnotationScaleFactor,
   PAPER_MM_SPEC,
   paperMmToPx,
+  getViewVisibilityKey,
+  isElementHiddenInView,
+  isElementForceShownInView,
 } from '../../cad-core/geometry/viewDisplay';
+import {
+  computeElementsCentroid,
+  rotatePoint,
+  mirrorPoint,
+} from '../../cad-core/geometry/modifyTransforms';
+import { ContextMenu, type ContextMenuState } from './ContextMenu';
 import {
   calculateStretchedWall,
   getConnectedWallAdjustments,
@@ -172,7 +184,20 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const state = useBIM();
-  const { activeTool, drawMode, activeLevelId, levels, elements, snapConfig, defaults, selectedElementIds, showOpeningTags, viewSettings } = state;
+  const {
+    activeTool,
+    drawMode,
+    activeLevelId,
+    levels,
+    elements,
+    snapConfig,
+    defaults,
+    selectedElementIds,
+    showOpeningTags,
+    viewSettings,
+    viewVisibility,
+    revealHiddenMode,
+  } = state;
 
   // Escala da Vista (1:25, 1:50, 1:100, 1:200) e Estilo Visual (Revit) da Planta Ativa
   const planViewCfg = resolveViewSettings(viewSettings, 'plan', activeLevelId);
@@ -180,28 +205,83 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const isMonoPlan = planViewCfg.visualStyle === 'hiddenLine';
   const isWirePlan = planViewCfg.visualStyle === 'wireframe';
 
+  // Sobreposições de Visibilidade por Vista (Ocultar nesta Vista / Mostrar em Outra Vista / Lâmpada Revelar Ocultos)
+  const planVisKey = getViewVisibilityKey('plan', activeLevelId);
+  const keepInPlanView = (id: string, defaultVisible: boolean): boolean => {
+    if (isElementHiddenInView(id, planVisKey, viewVisibility)) return revealHiddenMode;
+    if (isElementForceShownInView(id, planVisKey, viewVisibility)) return true;
+    return defaultVisible;
+  };
+
   // Isolamento estrito por pavimento na Planta 2D (Cortes são planos globais visíveis em todos os níveis)
-  const levelWalls = elements.walls.filter((w) => w.levelId === activeLevelId);
-  const levelDoors = elements.doors.filter((d) => d.levelId === activeLevelId);
-  const levelWindows = elements.windows.filter((w) => w.levelId === activeLevelId);
-  const levelFloors = elements.floors.filter((f) => f.levelId === activeLevelId);
-  const levelRoofs = elements.roofs.filter((r) => r.levelId === activeLevelId);
-  const levelColumns = elements.columns.filter((c) => c.levelId === activeLevelId);
-  const levelBlocks = elements.blocks.filter((b) => b.levelId === activeLevelId);
-  const levelStairs = elements.stairs.filter((s) => s.levelId === activeLevelId);
-  const levelRailings = elements.railings.filter((r) => r.levelId === activeLevelId);
-  const levelRooms = elements.rooms.filter((rm) => rm.levelId === activeLevelId);
-  const levelSeparators = elements.roomSeparators.filter((s) => s.levelId === activeLevelId);
-  const levelDimensions = elements.dimensions.filter((d) => d.levelId === activeLevelId);
-  const levelSpotElevations = elements.spotElevations.filter(
-    (sp) => (!sp.view || sp.view === 'plan') && sp.levelId === activeLevelId
+  const showSiteOnlyBlocks =
+    activeTool === 'block' && Boolean(defaults.block?.blockType && SITE_ONLY_BLOCK_TYPES.has(defaults.block.blockType));
+  const showRoofsInPlan = activeTool === 'roof';
+
+  const levelWalls = elements.walls.filter((w) => keepInPlanView(w.id, w.levelId === activeLevelId));
+  const levelDoors = elements.doors.filter((d) => keepInPlanView(d.id, d.levelId === activeLevelId));
+  const levelWindows = elements.windows.filter((w) => keepInPlanView(w.id, w.levelId === activeLevelId));
+  const levelFloors = elements.floors.filter((f) => keepInPlanView(f.id, f.levelId === activeLevelId));
+  const levelRoofs = elements.roofs.filter((r) =>
+    keepInPlanView(r.id, r.levelId === activeLevelId && (showRoofsInPlan || selectedElementIds.includes(r.id)))
   );
-  const levelTextNotes = elements.textNotes.filter((tn) => tn.levelId === activeLevelId);
-  const levelDetailLines = elements.detailLines.filter((dl) => dl.levelId === activeLevelId);
-  const levelFilledRegions = elements.filledRegions.filter((fr) => fr.levelId === activeLevelId);
-  const levelNorthArrows = elements.northArrows.filter((na) => na.levelId === activeLevelId);
-  // Terrenos/Lotes ficam sempre visíveis como referência global na planta
-  const allSiteBoundaries = elements.siteBoundaries || [];
+  // Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso vista no 2º piso)
+  const lowerLevelRoofs = getLowerLevelRoofsVisibleInPlan(elements.roofs, levels, activeLevelId).filter(
+    (rf) => !isElementHiddenInView(rf.id, planVisKey, viewVisibility) || revealHiddenMode
+  );
+  const levelColumns = elements.columns.filter((c) => keepInPlanView(c.id, c.levelId === activeLevelId));
+  const levelBlocks = elements.blocks.filter((b) =>
+    keepInPlanView(
+      b.id,
+      b.levelId === activeLevelId &&
+        (showSiteOnlyBlocks || isBlockVisibleInFloorPlan(b) || selectedElementIds.includes(b.id))
+    )
+  );
+  // Escadas aparecem no pavimento de saída (SOBE) e também no pavimento de chegada (DESCE)
+  const levelStairs = elements.stairs.filter((s) =>
+    keepInPlanView(s.id, s.levelId === activeLevelId || s.topLevelId === activeLevelId)
+  );
+  const levelRailings = elements.railings.filter((r) => keepInPlanView(r.id, r.levelId === activeLevelId));
+  const levelRooms = elements.rooms.filter((rm) => keepInPlanView(rm.id, rm.levelId === activeLevelId));
+  const levelSeparators = elements.roomSeparators.filter((s) => keepInPlanView(s.id, s.levelId === activeLevelId));
+  const levelDimensions = elements.dimensions.filter((d) =>
+    keepInPlanView(d.id, (!d.view || d.view === 'plan') && d.levelId === activeLevelId)
+  );
+  const levelSpotElevations = elements.spotElevations.filter((sp) =>
+    keepInPlanView(sp.id, (!sp.view || sp.view === 'plan') && sp.levelId === activeLevelId)
+  );
+  const levelTextNotes = elements.textNotes.filter((tn) =>
+    keepInPlanView(tn.id, (!tn.view || tn.view === 'plan') && tn.levelId === activeLevelId)
+  );
+  const levelDetailLines = elements.detailLines.filter((dl) => keepInPlanView(dl.id, dl.levelId === activeLevelId));
+  const levelFilledRegions = elements.filledRegions.filter((fr) => keepInPlanView(fr.id, fr.levelId === activeLevelId));
+  // Rosa dos Ventos e Terreno/Rua são exclusivos da Planta de Situação (exceto edição ou "Mostrar nesta Vista")
+  const levelNorthArrows = elements.northArrows.filter((na) =>
+    keepInPlanView(na.id, na.levelId === activeLevelId && (activeTool === 'northArrow' || selectedElementIds.includes(na.id)))
+  );
+  const allSiteBoundaries = (elements.siteBoundaries || []).filter((sb) =>
+    keepInPlanView(sb.id, activeTool === 'siteBoundary' || selectedElementIds.includes(sb.id))
+  );
+
+  // Estados da Fase 9A (Menu de Contexto botão direito + Ferramentas MV / CO / RO / MM)
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const rightClickStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [transformBasePt, setTransformBasePt] = useState<Point2D | null>(null);
+  const [rotatePivot, setRotatePivot] = useState<Point2D | null>(null);
+  const [mirrorKeepOriginal, setMirrorKeepOriginal] = useState<boolean>(true);
+  const [copyMultiple, setCopyMultiple] = useState<boolean>(true);
+  const [transformNumeric, setTransformNumeric] = useState<string>('');
+
+  // Reinicia estados parciais ao trocar de ferramenta ativa
+  useEffect(() => {
+    setTransformBasePt(null);
+    setTransformNumeric('');
+    if (activeTool === 'rotate' && selectedElementIds.length > 0) {
+      setRotatePivot(computeElementsCentroid(selectedElementIds, elements));
+    } else {
+      setRotatePivot(null);
+    }
+  }, [activeTool, activeLevelId]);
 
   // Estados de desenho interativo
   const [drawingStart, setDrawingStart] = useState<Point2D | null>(null);
@@ -607,6 +687,71 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#f8fafc' : '#6ee7b7';
           ctx.fillText(badge, topMid.x, topMid.y - badgeFs * 0.8);
         }
+        ctx.restore();
+      });
+
+      // A1B. Telhados de pavimentos inferiores vistos de cima (ex.: cobertura da varanda do 1º piso no 2º piso)
+      lowerLevelRoofs.forEach((rf) => {
+        const overlay = computeRoofOverlay2D(rf);
+        const eaves = overlay.eavesPolygon;
+        if (eaves.length < 3) return;
+
+        ctx.save();
+        ctx.beginPath();
+        const s0 = worldToScreen(eaves[0].x, eaves[0].y);
+        ctx.moveTo(s0.x, s0.y);
+        for (let i = 1; i < eaves.length; i++) {
+          const pt = worldToScreen(eaves[i].x, eaves[i].y);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.closePath();
+        if (!isWirePlan) {
+          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.05)' : 'rgba(148, 163, 184, 0.08)';
+          ctx.fill();
+        }
+        ctx.strokeStyle = isMonoPlan ? 'rgba(203, 213, 225, 0.65)' : 'rgba(148, 163, 184, 0.72)';
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+
+        // Cumeeiras e espigões vistos de cima (linha contínua fina)
+        ctx.strokeStyle = isMonoPlan ? 'rgba(203, 213, 225, 0.55)' : 'rgba(148, 163, 184, 0.62)';
+        ctx.lineWidth = 0.9;
+        [...overlay.ridgeLines, ...overlay.hipLines].forEach((ln) => {
+          const ls = worldToScreen(ln.start.x, ln.start.y);
+          const le = worldToScreen(ln.end.x, ln.end.y);
+          ctx.beginPath();
+          ctx.moveTo(ls.x, ls.y);
+          ctx.lineTo(le.x, le.y);
+          ctx.stroke();
+        });
+
+        // Simbologia discreta de inclinação (triângulo sólido + percentual orientado)
+        overlay.slopeArrows.forEach((arrow) => {
+          const as = worldToScreen(arrow.start.x, arrow.start.y);
+          const ae = worldToScreen(arrow.end.x, arrow.end.y);
+          const sym = computeRoofSlopeSymbolPaper(as.x, as.y, ae.x, ae.y, arrow.label, pxPerMm * 0.85);
+          if (!sym) return;
+          const [tip, b1, b2] = sym.triangle;
+          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(148, 163, 184, 0.85)';
+          ctx.beginPath();
+          ctx.moveTo(tip.x, tip.y);
+          ctx.lineTo(b1.x, b1.y);
+          ctx.lineTo(b2.x, b2.y);
+          ctx.closePath();
+          ctx.fill();
+
+          if (sym.fontSizeMm >= 2.0) {
+            ctx.save();
+            ctx.translate(sym.textPos.x, sym.textPos.y);
+            ctx.rotate((sym.svgRotateDeg * Math.PI) / 180);
+            ctx.font = `600 ${sym.fontSizeMm}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.78)' : 'rgba(203, 213, 225, 0.88)';
+            ctx.fillText(sym.label, 0, 0);
+            ctx.restore();
+          }
+        });
         ctx.restore();
       });
 
@@ -1121,17 +1266,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.stroke();
         });
 
-        // Linha de subida (walkline) com círculo inicial e seta final
-        if (computed.walkLine.length >= 2) {
-          const wStart = worldToScreen(computed.walkLine[0].x, computed.walkLine[0].y);
-          const wLast = worldToScreen(
-            computed.walkLine[computed.walkLine.length - 1].x,
-            computed.walkLine[computed.walkLine.length - 1].y
-          );
-          const wPrev = worldToScreen(
-            computed.walkLine[computed.walkLine.length - 2].x,
-            computed.walkLine[computed.walkLine.length - 2].y
-          );
+        // Linha de subida/descida (walkline) com círculo inicial e seta final (SOBE na saída, DESCE na chegada)
+        const isArrivalLevel = st.levelId !== activeLevelId && st.topLevelId === activeLevelId;
+        const walkPts = isArrivalLevel ? [...computed.walkLine].reverse() : computed.walkLine;
+        if (walkPts.length >= 2) {
+          const wStart = worldToScreen(walkPts[0].x, walkPts[0].y);
+          const wLast = worldToScreen(walkPts[walkPts.length - 1].x, walkPts[walkPts.length - 1].y);
+          const wPrev = worldToScreen(walkPts[walkPts.length - 2].x, walkPts[walkPts.length - 2].y);
 
           ctx.strokeStyle = '#38bdf8';
           ctx.fillStyle = '#38bdf8';
@@ -1142,13 +1283,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           ctx.beginPath();
           ctx.moveTo(wStart.x, wStart.y);
-          for (let i = 1; i < computed.walkLine.length; i++) {
-            const wp = worldToScreen(computed.walkLine[i].x, computed.walkLine[i].y);
+          for (let i = 1; i < walkPts.length; i++) {
+            const wp = worldToScreen(walkPts[i].x, walkPts[i].y);
             ctx.lineTo(wp.x, wp.y);
           }
           ctx.stroke();
 
-          // Ponta da seta de subida
+          // Ponta da seta
           const ang = Math.atan2(wLast.y - wPrev.y, wLast.x - wPrev.x);
           const head = 7;
           ctx.beginPath();
@@ -1158,13 +1299,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.closePath();
           ctx.fill();
 
-          const midPt = computed.walkLine[Math.floor(computed.walkLine.length / 2)];
+          const midPt = walkPts[Math.floor(walkPts.length / 2)];
           const midScreen = worldToScreen(midPt.x, midPt.y);
           const stairFs = PAPER_MM_SPEC.stairLabelFont * pxPerMm;
           if (stairFs >= 2.0) {
             ctx.font = `700 ${stairFs}px "JetBrains Mono", monospace`;
             ctx.textAlign = 'center';
-            ctx.fillText(`SOBE (${computed.stepsCount}d)`, midScreen.x, midScreen.y - stairFs * 0.75);
+            const dirLabel = isArrivalLevel ? 'DESCE' : 'SOBE';
+            ctx.fillText(`${dirLabel} (${computed.stepsCount}d)`, midScreen.x, midScreen.y - stairFs * 0.75);
           }
         }
         ctx.restore();
@@ -3642,6 +3784,259 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
       }
 
+      // H2. Destaques da Fase 9A: Elementos Ocultos em Magenta (Modo Lâmpada), Alfinete de Pin e Preview de Transformações (MV/CO/RO/MM)
+      if (revealHiddenMode) {
+        const hiddenIds = new Set(viewVisibility?.[planVisKey]?.hiddenIds || []);
+        if (hiddenIds.size > 0) {
+          ctx.save();
+          ctx.strokeStyle = '#ec4899';
+          ctx.fillStyle = 'rgba(236, 72, 153, 0.22)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 3]);
+          levelWalls.forEach((w) => {
+            if (!hiddenIds.has(w.id)) return;
+            const s1 = worldToScreen(w.start.x, w.start.y);
+            const s2 = worldToScreen(w.end.x, w.end.y);
+            ctx.beginPath();
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.stroke();
+          });
+          levelBlocks.forEach((b) => {
+            if (!hiddenIds.has(b.id)) return;
+            const c = worldToScreen(b.position.x, b.position.y);
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, Math.max(8, (Math.max(b.width, b.depth) / 2) * zoom), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          });
+          levelColumns.forEach((col) => {
+            if (!hiddenIds.has(col.id)) return;
+            const c = worldToScreen(col.position.x, col.position.y);
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, Math.max(7, (Math.max(col.width, col.depth) / 2) * zoom), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          });
+          levelRoofs.forEach((rf) => {
+            if (!hiddenIds.has(rf.id) || rf.polygon.length < 3) return;
+            ctx.beginPath();
+            const p0 = worldToScreen(rf.polygon[0].x, rf.polygon[0].y);
+            ctx.moveTo(p0.x, p0.y);
+            for (let i = 1; i < rf.polygon.length; i++) {
+              const pi = worldToScreen(rf.polygon[i].x, rf.polygon[i].y);
+              ctx.lineTo(pi.x, pi.y);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          });
+          levelDimensions.forEach((d) => {
+            if (!hiddenIds.has(d.id)) return;
+            const s1 = worldToScreen(d.start.x, d.start.y);
+            const s2 = worldToScreen(d.end.x, d.end.y);
+            ctx.beginPath();
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.stroke();
+          });
+          ctx.restore();
+        }
+      }
+
+      // Indicador visual de elemento Fixado (Pinned) na seleção ativa
+      if (selectedElementIds.length > 0) {
+        const pinnedSelectedIds = selectedElementIds.filter((id) => {
+          const found = Object.values(elements).flat().find((it: any) => it.id === id) as any;
+          return Boolean(found?.pinned);
+        });
+        if (pinnedSelectedIds.length > 0) {
+          const pinCenter = computeElementsCentroid(pinnedSelectedIds, elements);
+          if (pinCenter) {
+            const ps = worldToScreen(pinCenter.x, pinCenter.y);
+            ctx.save();
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.95)';
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.roundRect(ps.x - 16, ps.y - 24, 32, 16, 4);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '800 9px "Inter", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('PIN', ps.x, ps.y - 16);
+            ctx.restore();
+          }
+        }
+      }
+
+      // Preview interativo ao vivo das ferramentas MV / CO / RO / MM
+      if (
+        (activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') &&
+        selectedElementIds.length > 0
+      ) {
+        const selSet = new Set(selectedElementIds);
+        const curPt = currentSnapped?.point || rawWorldMouseRef.current;
+
+        const drawGhostGeometry = (mapPt: (p: Point2D) => Point2D) => {
+          ctx.save();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([5, 3]);
+          levelWalls.forEach((w) => {
+            if (!selSet.has(w.id)) return;
+            const s1 = worldToScreen(mapPt(w.start).x, mapPt(w.start).y);
+            const s2 = worldToScreen(mapPt(w.end).x, mapPt(w.end).y);
+            ctx.beginPath();
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.stroke();
+          });
+          levelBlocks.forEach((b) => {
+            if (!selSet.has(b.id)) return;
+            const np = mapPt(b.position);
+            const c = worldToScreen(np.x, np.y);
+            const r = Math.max(6, (Math.max(b.width, b.depth) / 2) * zoom);
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          });
+          levelColumns.forEach((col) => {
+            if (!selSet.has(col.id)) return;
+            const np = mapPt(col.position);
+            const c = worldToScreen(np.x, np.y);
+            const rw = Math.max(5, col.width * zoom);
+            const rd = Math.max(5, col.depth * zoom);
+            ctx.fillRect(c.x - rw / 2, c.y - rd / 2, rw, rd);
+            ctx.strokeRect(c.x - rw / 2, c.y - rd / 2, rw, rd);
+          });
+          [...levelFloors, ...levelRoofs, ...levelFilledRegions].forEach((polyEl) => {
+            if (!selSet.has(polyEl.id) || polyEl.polygon.length < 3) return;
+            ctx.beginPath();
+            const p0 = mapPt(polyEl.polygon[0]);
+            const s0 = worldToScreen(p0.x, p0.y);
+            ctx.moveTo(s0.x, s0.y);
+            for (let i = 1; i < polyEl.polygon.length; i++) {
+              const pi = mapPt(polyEl.polygon[i]);
+              const si = worldToScreen(pi.x, pi.y);
+              ctx.lineTo(si.x, si.y);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          });
+          ctx.restore();
+        };
+
+        if ((activeTool === 'move' || activeTool === 'copy') && transformBasePt && curPt) {
+          const dx = curPt.x - transformBasePt.x;
+          const dy = curPt.y - transformBasePt.y;
+          const dist = Math.hypot(dx, dy);
+          drawGhostGeometry((p) => ({ x: p.x + dx, y: p.y + dy }));
+
+          const sb = worldToScreen(transformBasePt.x, transformBasePt.y);
+          const sc = worldToScreen(curPt.x, curPt.y);
+          ctx.save();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(sb.x, sb.y);
+          ctx.lineTo(sc.x, sc.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(sb.x, sb.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+          const label = transformNumeric ? `${transformNumeric} m` : `${dist.toFixed(2)} m`;
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(label).width;
+          const mx = (sb.x + sc.x) / 2;
+          const my = (sb.y + sc.y) / 2;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.roundRect(mx - tw / 2 - 6, my - 10, tw + 12, 20, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#7dd3fc';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, mx, my);
+          ctx.restore();
+        } else if (activeTool === 'rotate') {
+          const piv = rotatePivot || computeElementsCentroid(selectedElementIds, elements);
+          if (piv) {
+            const sp = worldToScreen(piv.x, piv.y);
+            ctx.save();
+            ctx.strokeStyle = '#f59e0b';
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+
+            if (transformBasePt && curPt) {
+              const a1 = Math.atan2(transformBasePt.y - piv.y, transformBasePt.x - piv.x);
+              const a2 = Math.atan2(curPt.y - piv.y, curPt.x - piv.x);
+              const deltaRad = a2 - a1;
+              const deltaDeg = ((deltaRad * 180) / Math.PI);
+              drawGhostGeometry((p) => rotatePoint(p, piv, deltaRad));
+
+              const sRef = worldToScreen(transformBasePt.x, transformBasePt.y);
+              const sCur = worldToScreen(curPt.x, curPt.y);
+              ctx.save();
+              ctx.strokeStyle = '#f59e0b';
+              ctx.setLineDash([4, 3]);
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(sp.x, sp.y);
+              ctx.lineTo(sRef.x, sRef.y);
+              ctx.moveTo(sp.x, sp.y);
+              ctx.lineTo(sCur.x, sCur.y);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              const label = transformNumeric ? `${transformNumeric}°` : `${deltaDeg.toFixed(1)}°`;
+              ctx.font = '700 11px "JetBrains Mono", monospace';
+              const tw = ctx.measureText(label).width;
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+              ctx.strokeStyle = '#f59e0b';
+              ctx.beginPath();
+              ctx.roundRect(sCur.x - tw / 2 - 6, sCur.y - 26, tw + 12, 20, 4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = '#fbbf24';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(label, sCur.x, sCur.y - 16);
+              ctx.restore();
+            }
+          }
+        } else if (activeTool === 'mirror' && transformBasePt && curPt) {
+          if (Math.hypot(curPt.x - transformBasePt.x, curPt.y - transformBasePt.y) > 0.05) {
+            drawGhostGeometry((p) => mirrorPoint(p, transformBasePt, curPt));
+          }
+          const s1 = worldToScreen(transformBasePt.x, transformBasePt.y);
+          const s2 = worldToScreen(curPt.x, curPt.y);
+          ctx.save();
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([7, 4]);
+          ctx.beginPath();
+          ctx.moveTo(s1.x, s1.y);
+          ctx.lineTo(s2.x, s2.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
       // I. Mira Técnica CAD (Crosshair) - apenas ao desenhar (não na ferramenta Selecionar)
       if (mouse.x > 0 && mouse.y > 0 && !isPanningRef.current && activeTool !== 'select') {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
@@ -3689,6 +4084,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     planViewCfg.scale,
     planViewCfg.visualStyle,
     state.sheets,
+    viewVisibility,
+    revealHiddenMode,
+    transformBasePt,
+    rotatePivot,
+    transformNumeric,
   ]);
 
   const shortcutBufferRef = useRef<string>('');
@@ -3810,6 +4210,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           shortcutBufferRef.current = '';
           return;
         }
+        if (buf === 'mv' || buf === 'co' || buf === 'mm' || (buf === 'ro' && state.selectedElementIds.length > 0)) {
+          const mapMod: Record<string, any> = { mv: 'move', co: 'copy', mm: 'mirror', ro: 'rotate' };
+          bimStore.setActiveTool(mapMod[buf]);
+          shortcutBufferRef.current = '';
+          return;
+        }
 
         if (toolMap[buf]) {
           bimStore.setActiveTool(toolMap[buf]);
@@ -3893,6 +4299,57 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         return;
       }
 
+      // Entrada numérica direta nas ferramentas Transformar (MV/CO distância em m; RO ângulo em graus)
+      if (
+        (activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate') &&
+        state.selectedElementIds.length > 0
+      ) {
+        if ((e.key >= '0' && e.key <= '9') || e.key === '.' || e.key === ',' || e.key === '-') {
+          const ch = e.key === ',' ? '.' : e.key;
+          setTransformNumeric((prev) => prev + ch);
+          return;
+        }
+        if (e.key === 'Backspace' && transformNumeric.length > 0) {
+          setTransformNumeric((prev) => prev.slice(0, -1));
+          return;
+        }
+        if (e.key === 'Enter' && transformNumeric.length > 0) {
+          const val = parseFloat(transformNumeric);
+          if (!isNaN(val)) {
+            if (activeTool === 'rotate') {
+              const piv = rotatePivot || computeElementsCentroid(state.selectedElementIds, elements);
+              if (piv) {
+                bimStore.rotateElements(state.selectedElementIds, piv, (val * Math.PI) / 180);
+                setTransformBasePt(null);
+                setTransformNumeric('');
+                bimStore.setActiveTool('select');
+              }
+            } else if ((activeTool === 'move' || activeTool === 'copy') && transformBasePt) {
+              const cur = currentSnapped?.point || rawWorldMouseRef.current;
+              const dx = cur.x - transformBasePt.x;
+              const dy = cur.y - transformBasePt.y;
+              const len = Math.hypot(dx, dy);
+              const ux = len > 1e-4 ? dx / len : 1;
+              const uy = len > 1e-4 ? dy / len : 0;
+              const delta = { x: ux * val, y: uy * val };
+              if (activeTool === 'move') {
+                bimStore.moveElements(state.selectedElementIds, delta, e.altKey);
+                setTransformBasePt(null);
+                bimStore.setActiveTool('select');
+              } else {
+                bimStore.copyElements(state.selectedElementIds, delta);
+                if (!copyMultiple) {
+                  setTransformBasePt(null);
+                  bimStore.setActiveTool('select');
+                }
+              }
+              setTransformNumeric('');
+            }
+          }
+          return;
+        }
+      }
+
       // Entrada numérica direta ao desenhar paredes
       if (drawingStart && activeTool === 'wall' && drawMode === 'line') {
         if ((e.key >= '0' && e.key <= '9') || e.key === '.' || e.key === ',') {
@@ -3970,7 +4427,80 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     state.selectedElementIds,
     elements.doors,
     railingPoints,
+    transformBasePt,
+    rotatePivot,
+    transformNumeric,
+    copyMultiple,
   ]);
+
+  // Hit-test reutilizável para clique direito (Menu de Contexto)
+  const hitTestElementAtPoint = (p: Point2D): string | null => {
+    for (const door of levelDoors) {
+      const host = levelWalls.find((w) => w.id === door.wallId);
+      if (!host) continue;
+      const dx = host.end.x - host.start.x;
+      const dy = host.end.y - host.start.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.05) continue;
+      const cx = host.start.x + (dx / len) * (door.offsetRatio * len);
+      const cy = host.start.y + (dy / len) * (door.offsetRatio * len);
+      if (distance(p, { x: cx, y: cy }) <= Math.max(0.55, door.width * 0.8)) return door.id;
+    }
+    for (const win of levelWindows) {
+      const host = levelWalls.find((w) => w.id === win.wallId);
+      if (!host) continue;
+      const dx = host.end.x - host.start.x;
+      const dy = host.end.y - host.start.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.05) continue;
+      const cx = host.start.x + (dx / len) * (win.offsetRatio * len);
+      const cy = host.start.y + (dy / len) * (win.offsetRatio * len);
+      if (distance(p, { x: cx, y: cy }) <= Math.max(0.55, win.width * 0.7)) return win.id;
+    }
+    for (const col of levelColumns) {
+      if (distance(p, col.position) <= Math.max(0.25, Math.max(col.width, col.depth) / 2 + 0.12)) return col.id;
+    }
+    for (const sp of levelSpotElevations) {
+      if (distance(p, sp.position) <= 0.45) return sp.id;
+    }
+    for (const tn of levelTextNotes) {
+      if (distance(p, tn.position) <= 0.65) return tn.id;
+    }
+    for (const na of levelNorthArrows) {
+      if (distance(p, na.position) <= 0.55) return na.id;
+    }
+    for (const blk of levelBlocks) {
+      if (distance(p, blk.position) <= Math.max(0.32, Math.max(blk.width, blk.depth) / 2 + 0.08)) return blk.id;
+    }
+    for (const dl of levelDetailLines) {
+      if (distToSegment(p, dl.start, dl.end) <= 0.25) return dl.id;
+    }
+    for (const wall of levelWalls) {
+      if (distToSegment(p, wall.start, wall.end) <= Math.max(0.22, wall.thickness / 2 + 0.1)) return wall.id;
+    }
+    for (const dim of levelDimensions) {
+      if (distToSegment(p, dim.start, dim.end) <= 0.35) return dim.id;
+    }
+    for (const sec of elements.sections) {
+      if (distToSegment(p, sec.start, sec.end) <= 0.35) return sec.id;
+    }
+    for (const st of levelStairs) {
+      const geom = computeStairGeometry(st, levels);
+      if (geom.blocks.some((b) => isPointInsidePolygon(p, b.corners))) return st.id;
+    }
+    for (const rf of levelRoofs) {
+      const ov = computeRoofOverlay2D(rf);
+      const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
+      if (isPointInsidePolygon(p, poly)) return rf.id;
+    }
+    for (const rm of levelRooms) {
+      if (isPointInsidePolygon(p, rm.polygon)) return rm.id;
+    }
+    for (const fl of levelFloors) {
+      if (isPointInsidePolygon(p, fl.polygon)) return fl.id;
+    }
+    return null;
+  };
 
   // Manipulação de Ponteiro com setPointerCapture para Pan Confiável com Scroll e Botão Direito
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -3987,8 +4517,15 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     }
 
     // Botão do meio (1), botão direito (2) ou Tecla Espaço para Pan
+    // (Clique curto com botão direito < 5px abre o Menu de Contexto estilo Revit no pointerUp!)
     if (e.button === 1 || e.button === 2 || isSpacePressedRef.current) {
       e.preventDefault();
+      if (e.button === 2) {
+        rightClickStartRef.current = { x: e.clientX, y: e.clientY };
+      } else {
+        rightClickStartRef.current = null;
+      }
+      setContextMenu(null);
       isPanningRef.current = true;
       setIsPanning(true);
       startPanMouseRef.current = { x: e.clientX, y: e.clientY };
@@ -4000,6 +4537,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
     // Clique Esquerdo (0) para Ações das Ferramentas BIM
     if (e.button === 0) {
+      if (contextMenu) setContextMenu(null);
       if (editingTempDim) {
         setEditingTempDim(null);
       }
@@ -4008,6 +4546,78 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const screenClick = { x: e.clientX - rect.left, y: e.clientY - rect.top };
       const rawWorld = screenToWorld(e.clientX, e.clientY);
       rawWorldMouseRef.current = rawWorld;
+
+      // 0A. FERRAMENTAS DE TRANSFORMAÇÃO DA ABA MODIFICAR (MV / CO / RO / MM)
+      if (activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') {
+        const pt = currentSnapped?.point || rawWorld;
+        if (state.selectedElementIds.length === 0) {
+          const hit = hitTestElementAtPoint(rawWorld);
+          if (hit) {
+            bimStore.setSelectedElementIds([hit]);
+            if (activeTool === 'rotate') {
+              setRotatePivot(computeElementsCentroid([hit], elements));
+            }
+          }
+          return;
+        }
+
+        if (activeTool === 'move' || activeTool === 'copy') {
+          if (!transformBasePt) {
+            setTransformBasePt(pt);
+          } else {
+            const delta = { x: pt.x - transformBasePt.x, y: pt.y - transformBasePt.y };
+            if (Math.hypot(delta.x, delta.y) > 0.005) {
+              if (activeTool === 'move') {
+                bimStore.moveElements(state.selectedElementIds, delta, e.altKey);
+                setTransformBasePt(null);
+                setTransformNumeric('');
+                bimStore.setActiveTool('select');
+              } else {
+                bimStore.copyElements(state.selectedElementIds, delta);
+                setTransformNumeric('');
+                if (!copyMultiple) {
+                  setTransformBasePt(null);
+                  bimStore.setActiveTool('select');
+                }
+              }
+            }
+          }
+          return;
+        }
+
+        if (activeTool === 'rotate') {
+          const piv = rotatePivot || computeElementsCentroid(state.selectedElementIds, elements);
+          if (e.altKey || !piv) {
+            setRotatePivot(pt);
+            setTransformBasePt(null);
+            return;
+          }
+          if (!transformBasePt) {
+            setTransformBasePt(pt);
+          } else {
+            const a1 = Math.atan2(transformBasePt.y - piv.y, transformBasePt.x - piv.x);
+            const a2 = Math.atan2(pt.y - piv.y, pt.x - piv.x);
+            bimStore.rotateElements(state.selectedElementIds, piv, a2 - a1);
+            setTransformBasePt(null);
+            setTransformNumeric('');
+            bimStore.setActiveTool('select');
+          }
+          return;
+        }
+
+        if (activeTool === 'mirror') {
+          if (!transformBasePt) {
+            setTransformBasePt(pt);
+          } else {
+            if (Math.hypot(pt.x - transformBasePt.x, pt.y - transformBasePt.y) > 0.05) {
+              bimStore.mirrorElements(state.selectedElementIds, transformBasePt, pt, mirrorKeepOriginal);
+              setTransformBasePt(null);
+              bimStore.setActiveTool('select');
+            }
+          }
+          return;
+        }
+      }
 
       // 0. SELEÇÃO / INSPEÇÃO / MODIFICAÇÃO (Select / Revit Marquee / Move / Grip Stretch / Cotas Temporárias)
       if (activeTool === 'select') {
@@ -5231,6 +5841,38 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
+
+      // Clique curto com botão direito (< 5px): abre Menu de Contexto estilo Revit!
+      if (e.button === 2 && rightClickStartRef.current) {
+        const movePx = Math.hypot(
+          e.clientX - rightClickStartRef.current.x,
+          e.clientY - rightClickStartRef.current.y
+        );
+        rightClickStartRef.current = null;
+        if (movePx < 5) {
+          const wPos = screenToWorld(e.clientX, e.clientY);
+          const hitId = hitTestElementAtPoint(wPos);
+          let menuTargets: string[] = [];
+          if (hitId) {
+            if (state.selectedElementIds.includes(hitId)) {
+              menuTargets = [...state.selectedElementIds];
+            } else {
+              bimStore.setSelectedElementIds([hitId]);
+              menuTargets = [hitId];
+            }
+          } else if (state.selectedElementIds.length > 0) {
+            menuTargets = [...state.selectedElementIds];
+          }
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            worldPos: wPos,
+            targetIds: menuTargets,
+          });
+          return;
+        }
+      }
+      rightClickStartRef.current = null;
     }
 
     // Finalização de Caixa de Seleção Marquee (Revit Window / Crossing)
@@ -5761,6 +6403,133 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             </button>
           )}
         </div>
+      )}
+
+      {/* Barra Flutuante Interativa das Ferramentas Transformar (MV / CO / RO / MM) */}
+      {(activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            bottom: 24,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 55,
+            background: 'rgba(15, 23, 42, 0.96)',
+            border: '1px solid rgba(56, 189, 248, 0.55)',
+            borderRadius: 8,
+            padding: '7px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 12,
+            color: '#e2e8f0',
+            boxShadow: '0 10px 28px rgba(0, 0, 0, 0.55)',
+          }}
+        >
+          <strong style={{ color: '#38bdf8' }}>
+            {activeTool === 'move'
+              ? 'MOVER (MV)'
+              : activeTool === 'copy'
+                ? 'COPIAR (CO)'
+                : activeTool === 'rotate'
+                  ? 'ROTACIONAR (RO)'
+                  : 'ESPELHAR (MM)'}
+          </strong>
+          <span style={{ color: '#cbd5e1', fontSize: 11.5 }}>
+            {selectedElementIds.length === 0
+              ? 'Clique em um elemento para selecionar'
+              : activeTool === 'move' || activeTool === 'copy'
+                ? !transformBasePt
+                  ? 'Clique no ponto base'
+                  : 'Clique no destino (ou digite a distância em m + Enter)'
+                : activeTool === 'rotate'
+                  ? !transformBasePt
+                    ? 'Clique no raio inicial (Alt+Clique move o pivô • ou digite graus + Enter)'
+                    : 'Clique no ângulo final (ou digite graus + Enter)'
+                  : !transformBasePt
+                    ? 'Clique no 1º ponto do eixo de espelhamento'
+                    : 'Clique no 2º ponto do eixo'}
+          </span>
+
+          {activeTool === 'copy' && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer', color: '#7dd3fc' }}>
+              <input type="checkbox" checked={copyMultiple} onChange={(e) => setCopyMultiple(e.target.checked)} />
+              Múltiplo
+            </label>
+          )}
+
+          {activeTool === 'mirror' && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer', color: '#34d399' }}>
+              <input
+                type="checkbox"
+                checked={mirrorKeepOriginal}
+                onChange={(e) => setMirrorKeepOriginal(e.target.checked)}
+              />
+              Copiar original
+            </label>
+          )}
+
+          {activeTool === 'rotate' && selectedElementIds.length > 0 && (
+            <div style={{ display: 'flex', gap: 4 }}>
+              {[90, -90, 180].map((deg) => (
+                <button
+                  key={deg}
+                  type="button"
+                  onClick={() => {
+                    const piv = rotatePivot || computeElementsCentroid(selectedElementIds, elements);
+                    if (piv) {
+                      bimStore.rotateElements(selectedElementIds, piv, (deg * Math.PI) / 180);
+                      setTransformBasePt(null);
+                      bimStore.setActiveTool('select');
+                    }
+                  }}
+                  style={{
+                    background: 'rgba(245, 158, 11, 0.18)',
+                    border: '1px solid rgba(245, 158, 11, 0.5)',
+                    color: '#fbbf24',
+                    borderRadius: 4,
+                    padding: '2px 7px',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {deg > 0 ? `+${deg}°` : `${deg}°`}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setTransformBasePt(null);
+              setTransformNumeric('');
+              bimStore.setActiveTool('select');
+            }}
+            style={{
+              background: 'rgba(255,255,255,0.08)',
+              border: '1px solid var(--border-color)',
+              color: '#cbd5e1',
+              borderRadius: 4,
+              padding: '2px 7px',
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >
+            Esc
+          </button>
+        </div>
+      )}
+
+      {/* Menu de Contexto Flutuante (Clique Direito estilo Autodesk Revit) */}
+      {contextMenu && (
+        <ContextMenu
+          menu={contextMenu}
+          viewKey={planVisKey}
+          onClose={() => setContextMenu(null)}
+        />
       )}
     </div>
   );

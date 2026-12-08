@@ -7,6 +7,10 @@ import {
   VISUAL_STYLE_OPTIONS,
   VIEW_SCALE_OPTIONS,
   getVisualStyleMeta,
+  getViewVisibilityKey,
+  countHiddenInView,
+  isElementHiddenInView,
+  isElementForceShownInView,
 } from '../../cad-core/geometry/viewDisplay';
 import {
   getWallOpenings,
@@ -35,7 +39,7 @@ import { buildBlockGroup3D } from '../../cad-core/geometry/blockLibrary';
 import { CanvasOverlay } from './CanvasOverlay';
 import { SectionOverlay } from './SectionOverlay';
 import { ElevationOverlay } from './ElevationOverlay';
-import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation, Box as CubeIcon, ChevronUp } from 'lucide-react';
+import { ZoomIn, ZoomOut, Maximize2, Crosshair, Navigation, Box as CubeIcon, ChevronUp, Lightbulb } from 'lucide-react';
 
 interface CADViewportProps {
   onCursorMove?: (worldPos: Point2D) => void;
@@ -55,6 +59,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     activeElevationDir,
     selectedElementIds,
     viewSettings,
+    viewVisibility,
+    revealHiddenMode,
   } = state;
 
   const currentViewTargetId =
@@ -69,6 +75,11 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     activeView === 'plan' || activeView === 'section' || activeView === 'elevation' || activeView === '3d'
       ? activeView
       : 'plan';
+  const currentVisKey =
+    currentViewType === 'plan' || currentViewType === 'section'
+      ? getViewVisibilityKey(currentViewType, currentViewTargetId)
+      : '';
+  const hiddenCountInView = currentVisKey ? countHiddenInView(currentVisKey, viewVisibility) : 0;
   const currentViewConfig = resolveViewSettings(viewSettings, currentViewType, currentViewTargetId);
   const currentVisualStyle: VisualStyle = currentViewConfig.visualStyle;
   const currentViewScale: ViewportScale = currentViewConfig.scale;
@@ -803,13 +814,32 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       group.add(mesh);
     };
 
-    // Isolamento de Pavimento na Planta 2D (3D e Cortes sempre exibem todos os pavimentos)
-    const visibleFloors = is3D ? elements.floors : elements.floors.filter((f) => f.levelId === activeLevelId);
-    const visibleRoofs = is3D ? elements.roofs : elements.roofs.filter((r) => r.levelId === activeLevelId);
-    const visibleColumns = is3D ? elements.columns : elements.columns.filter((c) => c.levelId === activeLevelId);
-    const visibleStairs = is3D ? elements.stairs : elements.stairs.filter((s) => s.levelId === activeLevelId);
-    const visibleRailings = is3D ? elements.railings : elements.railings.filter((r) => r.levelId === activeLevelId);
-    const visibleWalls = is3D ? elements.walls : elements.walls.filter((w) => w.levelId === activeLevelId);
+    // Isolamento de Pavimento + Sobreposições de Visibilidade por Vista na Planta 2D (3D/Cortes exibem todos)
+    const planVisKey = getViewVisibilityKey('plan', activeLevelId);
+    const keepInPlan = (id: string, defaultVisible: boolean) => {
+      if (is3D) return true;
+      if (isElementHiddenInView(id, planVisKey, viewVisibility)) return revealHiddenMode;
+      if (isElementForceShownInView(id, planVisKey, viewVisibility)) return true;
+      return defaultVisible;
+    };
+    const visibleFloors = is3D
+      ? elements.floors
+      : elements.floors.filter((f) => keepInPlan(f.id, f.levelId === activeLevelId));
+    const visibleRoofs = is3D
+      ? elements.roofs
+      : elements.roofs.filter((r) => keepInPlan(r.id, r.levelId === activeLevelId));
+    const visibleColumns = is3D
+      ? elements.columns
+      : elements.columns.filter((c) => keepInPlan(c.id, c.levelId === activeLevelId));
+    const visibleStairs = is3D
+      ? elements.stairs
+      : elements.stairs.filter((s) => keepInPlan(s.id, s.levelId === activeLevelId));
+    const visibleRailings = is3D
+      ? elements.railings
+      : elements.railings.filter((r) => keepInPlan(r.id, r.levelId === activeLevelId));
+    const visibleWalls = is3D
+      ? elements.walls
+      : elements.walls.filter((w) => keepInPlan(w.id, w.levelId === activeLevelId));
 
     // 0. SUBJACÊNCIA (UNDERLAY) NA PLANTA 2D — Exibe o pavimento inferior em cinza translúcido (não selecionável)
     const resolvedUnderlayId = !is3D ? resolveUnderlayLevelId(underlayLevelId, activeLevelId, levels) : null;
@@ -1488,6 +1518,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     activeView,
     activeSectionId,
     currentVisualStyle,
+    viewVisibility,
+    revealHiddenMode,
   ]);
 
   // 2B. Destaque Visual Instantâneo de Seleção em 3D / Corte / Fachada (sem reconstruir geometria)
@@ -2194,7 +2226,92 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
             </div>
           )}
         </div>
+
+        {/* Botão Lâmpada — Revelar Elementos Ocultos (estilo Revit RH) */}
+        {(activeView === 'plan' || activeView === 'section') && (
+          <>
+            <div style={{ width: 1, height: 16, background: 'var(--border-color)', margin: '0 2px' }} />
+            <button
+              type="button"
+              onClick={() => bimStore.toggleRevealHidden()}
+              title={
+                revealHiddenMode
+                  ? 'Desativar modo Revelar Elementos Ocultos (RH)'
+                  : `Revelar Elementos Ocultos nesta vista (RH)${hiddenCountInView > 0 ? ` — ${hiddenCountInView} oculto(s)` : ''}`
+              }
+              style={{
+                background: revealHiddenMode ? 'rgba(236, 72, 153, 0.25)' : 'rgba(255, 255, 255, 0.04)',
+                border: `1px solid ${revealHiddenMode ? '#ec4899' : hiddenCountInView > 0 ? 'rgba(236, 72, 153, 0.5)' : 'var(--border-color)'}`,
+                color: revealHiddenMode ? '#f9a8d4' : hiddenCountInView > 0 ? '#f472b6' : 'var(--text-muted)',
+                cursor: 'pointer',
+                padding: '4px 7px',
+                borderRadius: '5px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: '11px',
+                fontWeight: 700,
+              }}
+            >
+              <Lightbulb size={13} />
+              {hiddenCountInView > 0 && <span>{hiddenCountInView}</span>}
+            </button>
+          </>
+        )}
       </div>
+
+      {/* Borda Magenta estilo Revit quando o modo Revelar Elementos Ocultos está ativo */}
+      {revealHiddenMode && (activeView === 'plan' || activeView === 'section') && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            pointerEvents: 'none',
+            border: '3px solid #ec4899',
+            boxShadow: 'inset 0 0 18px rgba(236, 72, 153, 0.28)',
+            zIndex: 45,
+          }}
+        >
+          <div
+            style={{
+              position: 'absolute',
+              top: 10,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              background: 'rgba(131, 24, 67, 0.94)',
+              border: '1px solid #f472b6',
+              color: '#fce7f3',
+              padding: '4px 12px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 700,
+              pointerEvents: 'auto',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <Lightbulb size={12} />
+            <span>Revelando Elementos Ocultos ({hiddenCountInView}) — clique direito para Reexibir</span>
+            <button
+              type="button"
+              onClick={() => bimStore.toggleRevealHidden(false)}
+              style={{
+                background: 'rgba(255,255,255,0.16)',
+                border: 'none',
+                color: '#fff',
+                borderRadius: 4,
+                padding: '1px 6px',
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
 
     </div>
   );

@@ -49,6 +49,8 @@ import type {
   ViewportType,
   VisualStyle,
   ViewSettings,
+  ViewVisibilityOverride,
+  BIMElement,
   OpenViewTab,
   Point2D,
 } from '../types';
@@ -59,6 +61,13 @@ import {
 import { syncDimensionsWithWalls } from '../geometry/associativeDimensions';
 import { DEFAULT_PROJECT_INFO } from '../geometry/urbanMetrics';
 import { getViewKey, resolveViewSettings } from '../geometry/viewDisplay';
+import {
+  translateElement,
+  rotateElement,
+  mirrorElement,
+  cloneElementWithNewId,
+  computeElementsCentroid,
+} from '../geometry/modifyTransforms';
 import {
   computePlanBounds,
   computeOrthoViewProjection,
@@ -78,6 +87,13 @@ export interface BIMState {
   sheets: Sheet[];
   projectInfo: ProjectInfo;
   viewSettings: Record<string, ViewSettings>;
+  viewVisibility: Record<string, ViewVisibilityOverride>;
+  revealHiddenMode: boolean;
+  clipboard: {
+    elements: BIMElement[];
+    anchor: Point2D;
+    sourceLevelId: string;
+  } | null;
   openViewTabs: OpenViewTab[];
   activeTabId: string;
   underlayLevelId: string; // 'auto' (nível abaixo) | 'none' | '<levelId>'
@@ -250,6 +266,9 @@ const initialBimState: BIMState = {
   ],
   projectInfo: structuredClone(DEFAULT_PROJECT_INFO),
   viewSettings: {},
+  viewVisibility: {},
+  revealHiddenMode: false,
+  clipboard: null,
   openViewTabs: [
     {
       id: 'plan:lvl-ground',
@@ -559,7 +578,7 @@ export const bimStore = {
           let widthM = 12;
           let heightM = 8;
           if (vp.type === 'plan') {
-            const b = computePlanBounds(currentState.elements, vpTarget);
+            const b = computePlanBounds(currentState.elements, vpTarget, currentState.levels);
             widthM = b.widthM;
             heightM = b.heightM;
           } else if (vp.type === 'section' || vp.type === 'elevation') {
@@ -1102,17 +1121,28 @@ export const bimStore = {
     bimStore.updateElements([id], elementType, patch);
   },
 
-  // Mover elementos selecionados em lote (Move / Drag com auto-healing de paredes conectadas)
+  // Mover elementos selecionados em lote (Move / Drag com auto-healing de paredes conectadas; respeita pinned)
   moveElements: (ids: string[], delta: Point2D, disjoin: boolean = false) => {
     if (ids.length === 0 || (delta.x === 0 && delta.y === 0)) return;
+    // Ignora elementos fixados (pinned === true)
+    const pinnedIds = new Set<string>();
+    const collectPinned = (arr: Array<{ id: string; pinned?: boolean }>) => {
+      for (const it of arr) if (it.pinned) pinnedIds.add(it.id);
+    };
+    Object.values(currentState.elements).forEach((arr) => {
+      if (Array.isArray(arr)) collectPinned(arr as Array<{ id: string; pinned?: boolean }>);
+    });
+    const movableIds = ids.filter((id) => !pinnedIds.has(id));
+    if (movableIds.length === 0) return;
+
     const currentClone = structuredClone(currentState.elements);
-    const idSet = new Set(ids);
+    const idSet = new Set(movableIds);
 
     // Ajuste automático de paredes conectadas (L-joins, T-joins e conexões Pilar ↔ Parede) caso disjoin seja false
     const { adjustedWalls, updatedDoors: connDoors, updatedWindows: connWins } =
       getConnectedWallAdjustments(
         currentState.elements.walls,
-        ids,
+        movableIds,
         delta,
         disjoin,
         currentState.elements.doors,
@@ -1408,11 +1438,22 @@ export const bimStore = {
     }
   },
 
-  // Remover múltiplos elementos em lote com histórico atômico e exclusão automática de cotas associadas (Revit)
+  // Remover múltiplos elementos em lote com histórico atômico e exclusão automática de cotas associadas (Revit; respeita pinned)
   removeElements: (ids: string[]) => {
     if (ids.length === 0) return;
+    const pinnedIds = new Set<string>();
+    Object.values(currentState.elements).forEach((arr) => {
+      if (Array.isArray(arr)) {
+        for (const it of arr as Array<{ id: string; pinned?: boolean }>) {
+          if (it.pinned) pinnedIds.add(it.id);
+        }
+      }
+    });
+    const removableIds = ids.filter((id) => !pinnedIds.has(id));
+    if (removableIds.length === 0) return;
+
     const currentClone = structuredClone(currentState.elements);
-    const idSet = new Set(ids);
+    const idSet = new Set(removableIds);
     const filterList = <T extends { id: string }>(list: T[]): T[] =>
       list.filter((item) => !idSet.has(item.id));
 
@@ -1481,6 +1522,750 @@ export const bimStore = {
   // Remover elemento pelo ID com histórico de desfazer
   removeElement: (id: string) => {
     bimStore.removeElements([id]);
+  },
+
+  // === FASE 9A: ABA MODIFICAR (COPIAR, ROTACIONAR, ESPELHAR, PIN, CLIPBOARD, CRIAR SIMILAR, VISIBILIDADE POR VISTA) ===
+
+  // Copiar elementos selecionados aplicando deslocamento (delta) e opcionalmente para outro pavimento
+  copyElements: (ids: string[], delta: Point2D, targetLevelId?: string): string[] => {
+    if (ids.length === 0) return [];
+    const currentClone = structuredClone(currentState.elements);
+    const idSet = new Set(ids);
+    const wallIdMap = new Map<string, string>();
+    const newIds: string[] = [];
+    let seq = 0;
+    const makeId = (prefix: string) => `${prefix}-${Date.now()}-${++seq}-${Math.random().toString(36).slice(2, 5)}`;
+
+    // 1. Clona paredes selecionadas primeiro para mapear wallId de portas/janelas hospedadas
+    const clonedWalls: WallElement[] = [];
+    currentState.elements.walls.forEach((w) => {
+      if (!idSet.has(w.id)) return;
+      const newId = makeId('wall');
+      wallIdMap.set(w.id, newId);
+      const c = translateElement(cloneElementWithNewId(w, newId, wallIdMap, targetLevelId), delta.x, delta.y);
+      clonedWalls.push(c);
+      newIds.push(newId);
+    });
+
+    // 2. Clona portas e janelas que estejam selecionadas OU hospedadas em paredes copiadas
+    const clonedDoors: DoorElement[] = [];
+    currentState.elements.doors.forEach((d) => {
+      if (!wallIdMap.has(d.wallId)) return;
+      const newId = makeId('door');
+      const c = cloneElementWithNewId(d, newId, wallIdMap, targetLevelId);
+      clonedDoors.push(c);
+      newIds.push(newId);
+    });
+
+    const clonedWindows: WindowElement[] = [];
+    currentState.elements.windows.forEach((w) => {
+      if (!wallIdMap.has(w.wallId)) return;
+      const newId = makeId('win');
+      const c = cloneElementWithNewId(w, newId, wallIdMap, targetLevelId);
+      clonedWindows.push(c);
+      newIds.push(newId);
+    });
+
+    const cloneList = <T extends BIMElement>(list: T[], prefix: string): T[] => {
+      const added: T[] = [];
+      list.forEach((item) => {
+        if (!idSet.has(item.id)) return;
+        const newId = makeId(prefix);
+        const c = translateElement(cloneElementWithNewId(item, newId, wallIdMap, targetLevelId), delta.x, delta.y);
+        added.push(c);
+        newIds.push(newId);
+      });
+      return added;
+    };
+
+    const nextElements = {
+      ...currentState.elements,
+      walls: [...currentState.elements.walls, ...clonedWalls],
+      doors: [...currentState.elements.doors, ...clonedDoors],
+      windows: [...currentState.elements.windows, ...clonedWindows],
+      floors: [...currentState.elements.floors, ...cloneList(currentState.elements.floors, 'floor')],
+      roofs: [...currentState.elements.roofs, ...cloneList(currentState.elements.roofs, 'roof')],
+      columns: [...currentState.elements.columns, ...cloneList(currentState.elements.columns, 'col')],
+      blocks: [...currentState.elements.blocks, ...cloneList(currentState.elements.blocks, 'blk')],
+      stairs: [...currentState.elements.stairs, ...cloneList(currentState.elements.stairs, 'stair')],
+      railings: [...currentState.elements.railings, ...cloneList(currentState.elements.railings, 'rail')],
+      rooms: [...currentState.elements.rooms, ...cloneList(currentState.elements.rooms, 'room')],
+      roomSeparators: [...currentState.elements.roomSeparators, ...cloneList(currentState.elements.roomSeparators, 'sep')],
+      dimensions: [...currentState.elements.dimensions, ...cloneList(currentState.elements.dimensions, 'dim')],
+      spotElevations: [...currentState.elements.spotElevations, ...cloneList(currentState.elements.spotElevations, 'spot')],
+      textNotes: [...currentState.elements.textNotes, ...cloneList(currentState.elements.textNotes, 'txt')],
+      detailLines: [...currentState.elements.detailLines, ...cloneList(currentState.elements.detailLines, 'dl')],
+      filledRegions: [...currentState.elements.filledRegions, ...cloneList(currentState.elements.filledRegions, 'fr')],
+      northArrows: [...currentState.elements.northArrows, ...cloneList(currentState.elements.northArrows, 'na')],
+      siteBoundaries: [...currentState.elements.siteBoundaries, ...cloneList(currentState.elements.siteBoundaries, 'site')],
+      sections: [...currentState.elements.sections, ...cloneList(currentState.elements.sections, 'sec')],
+    };
+
+    if (newIds.length === 0) return [];
+    currentState = {
+      ...currentState,
+      selectedElementIds: newIds,
+      elements: nextElements,
+      history: {
+        past: [...currentState.history.past, currentClone],
+        future: [],
+      },
+    };
+    emitChange();
+    return newIds;
+  },
+
+  // Rotacionar elementos selecionados em torno de um pivô (respeita pinned)
+  rotateElements: (ids: string[], pivot: Point2D, angleRad: number) => {
+    if (ids.length === 0 || Math.abs(angleRad) < 1e-5) return;
+    const idSet = new Set(ids);
+    const currentClone = structuredClone(currentState.elements);
+    let changed = false;
+
+    const mapRot = <T extends BIMElement>(list: T[]): T[] =>
+      list.map((item) => {
+        if (!idSet.has(item.id) || (item as any).pinned) return item;
+        changed = true;
+        return rotateElement(item, pivot, angleRad);
+      });
+
+    const nextWalls = mapRot(currentState.elements.walls);
+    const rawDims = mapRot(currentState.elements.dimensions);
+    const nextElements = {
+      ...currentState.elements,
+      walls: nextWalls,
+      floors: mapRot(currentState.elements.floors),
+      roofs: mapRot(currentState.elements.roofs),
+      columns: mapRot(currentState.elements.columns),
+      blocks: mapRot(currentState.elements.blocks),
+      stairs: mapRot(currentState.elements.stairs),
+      railings: mapRot(currentState.elements.railings),
+      rooms: mapRot(currentState.elements.rooms),
+      roomSeparators: mapRot(currentState.elements.roomSeparators),
+      dimensions: syncDimensionsWithWalls(rawDims, nextWalls),
+      spotElevations: mapRot(currentState.elements.spotElevations),
+      textNotes: mapRot(currentState.elements.textNotes),
+      detailLines: mapRot(currentState.elements.detailLines),
+      filledRegions: mapRot(currentState.elements.filledRegions),
+      northArrows: mapRot(currentState.elements.northArrows),
+      siteBoundaries: mapRot(currentState.elements.siteBoundaries),
+      sections: mapRot(currentState.elements.sections),
+    };
+
+    if (!changed) return;
+    currentState = {
+      ...currentState,
+      elements: nextElements,
+      history: {
+        past: [...currentState.history.past, currentClone],
+        future: [],
+      },
+    };
+    emitChange();
+  },
+
+  // Espelhar elementos selecionados por eixo (keepOriginal = true cria cópia espelhada; false move no lugar)
+  mirrorElements: (ids: string[], axisP1: Point2D, axisP2: Point2D, keepOriginal: boolean = true): string[] => {
+    if (ids.length === 0) return [];
+    if (Math.hypot(axisP2.x - axisP1.x, axisP2.y - axisP1.y) < 1e-4) return [];
+    const idSet = new Set(ids);
+    const currentClone = structuredClone(currentState.elements);
+
+    if (!keepOriginal) {
+      let changed = false;
+      const mirroredWallIds = new Set<string>();
+      const nextWalls = currentState.elements.walls.map((w) => {
+        if (!idSet.has(w.id) || w.pinned) return w;
+        changed = true;
+        mirroredWallIds.add(w.id);
+        return mirrorElement(w, axisP1, axisP2);
+      });
+      const nextDoors = currentState.elements.doors.map((d) => {
+        if (d.pinned) return d;
+        if (idSet.has(d.id) || mirroredWallIds.has(d.wallId)) {
+          changed = true;
+          return mirrorElement(d, axisP1, axisP2);
+        }
+        return d;
+      });
+      const mapMir = <T extends BIMElement>(list: T[]): T[] =>
+        list.map((item) => {
+          if (!idSet.has(item.id) || (item as any).pinned) return item;
+          changed = true;
+          return mirrorElement(item, axisP1, axisP2);
+        });
+      const rawDims = mapMir(currentState.elements.dimensions);
+      const nextElements = {
+        ...currentState.elements,
+        walls: nextWalls,
+        doors: nextDoors,
+        floors: mapMir(currentState.elements.floors),
+        roofs: mapMir(currentState.elements.roofs),
+        columns: mapMir(currentState.elements.columns),
+        blocks: mapMir(currentState.elements.blocks),
+        stairs: mapMir(currentState.elements.stairs),
+        railings: mapMir(currentState.elements.railings),
+        rooms: mapMir(currentState.elements.rooms),
+        roomSeparators: mapMir(currentState.elements.roomSeparators),
+        dimensions: syncDimensionsWithWalls(rawDims, nextWalls),
+        spotElevations: mapMir(currentState.elements.spotElevations),
+        textNotes: mapMir(currentState.elements.textNotes),
+        detailLines: mapMir(currentState.elements.detailLines),
+        filledRegions: mapMir(currentState.elements.filledRegions),
+        northArrows: mapMir(currentState.elements.northArrows),
+        siteBoundaries: mapMir(currentState.elements.siteBoundaries),
+        sections: mapMir(currentState.elements.sections),
+      };
+      if (!changed) return [];
+      currentState = {
+        ...currentState,
+        elements: nextElements,
+        history: { past: [...currentState.history.past, currentClone], future: [] },
+      };
+      emitChange();
+      return ids;
+    }
+
+    // Modo Copiar Espelhado (padrão Revit)
+    const wallIdMap = new Map<string, string>();
+    const newIds: string[] = [];
+    let seq = 0;
+    const makeId = (prefix: string) => `${prefix}-${Date.now()}-${++seq}-${Math.random().toString(36).slice(2, 5)}`;
+
+    const clonedWalls: WallElement[] = [];
+    currentState.elements.walls.forEach((w) => {
+      if (!idSet.has(w.id)) return;
+      const newId = makeId('wall');
+      wallIdMap.set(w.id, newId);
+      clonedWalls.push(mirrorElement(cloneElementWithNewId(w, newId, wallIdMap), axisP1, axisP2));
+      newIds.push(newId);
+    });
+
+    const clonedDoors: DoorElement[] = [];
+    currentState.elements.doors.forEach((d) => {
+      if (!wallIdMap.has(d.wallId)) return;
+      const newId = makeId('door');
+      clonedDoors.push(mirrorElement(cloneElementWithNewId(d, newId, wallIdMap), axisP1, axisP2));
+      newIds.push(newId);
+    });
+
+    const clonedWindows: WindowElement[] = [];
+    currentState.elements.windows.forEach((w) => {
+      if (!wallIdMap.has(w.wallId)) return;
+      const newId = makeId('win');
+      clonedWindows.push(mirrorElement(cloneElementWithNewId(w, newId, wallIdMap), axisP1, axisP2));
+      newIds.push(newId);
+    });
+
+    const cloneMir = <T extends BIMElement>(list: T[], prefix: string): T[] => {
+      const added: T[] = [];
+      list.forEach((item) => {
+        if (!idSet.has(item.id)) return;
+        const newId = makeId(prefix);
+        added.push(mirrorElement(cloneElementWithNewId(item, newId, wallIdMap), axisP1, axisP2));
+        newIds.push(newId);
+      });
+      return added;
+    };
+
+    const nextElements = {
+      ...currentState.elements,
+      walls: [...currentState.elements.walls, ...clonedWalls],
+      doors: [...currentState.elements.doors, ...clonedDoors],
+      windows: [...currentState.elements.windows, ...clonedWindows],
+      floors: [...currentState.elements.floors, ...cloneMir(currentState.elements.floors, 'floor')],
+      roofs: [...currentState.elements.roofs, ...cloneMir(currentState.elements.roofs, 'roof')],
+      columns: [...currentState.elements.columns, ...cloneMir(currentState.elements.columns, 'col')],
+      blocks: [...currentState.elements.blocks, ...cloneMir(currentState.elements.blocks, 'blk')],
+      stairs: [...currentState.elements.stairs, ...cloneMir(currentState.elements.stairs, 'stair')],
+      railings: [...currentState.elements.railings, ...cloneMir(currentState.elements.railings, 'rail')],
+      rooms: [...currentState.elements.rooms, ...cloneMir(currentState.elements.rooms, 'room')],
+      roomSeparators: [...currentState.elements.roomSeparators, ...cloneMir(currentState.elements.roomSeparators, 'sep')],
+      dimensions: [...currentState.elements.dimensions, ...cloneMir(currentState.elements.dimensions, 'dim')],
+      spotElevations: [...currentState.elements.spotElevations, ...cloneMir(currentState.elements.spotElevations, 'spot')],
+      textNotes: [...currentState.elements.textNotes, ...cloneMir(currentState.elements.textNotes, 'txt')],
+      detailLines: [...currentState.elements.detailLines, ...cloneMir(currentState.elements.detailLines, 'dl')],
+      filledRegions: [...currentState.elements.filledRegions, ...cloneMir(currentState.elements.filledRegions, 'fr')],
+      northArrows: [...currentState.elements.northArrows, ...cloneMir(currentState.elements.northArrows, 'na')],
+      siteBoundaries: [...currentState.elements.siteBoundaries, ...cloneMir(currentState.elements.siteBoundaries, 'site')],
+      sections: [...currentState.elements.sections, ...cloneMir(currentState.elements.sections, 'sec')],
+    };
+
+    if (newIds.length === 0) return [];
+    currentState = {
+      ...currentState,
+      selectedElementIds: newIds,
+      elements: nextElements,
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return newIds;
+  },
+
+  // Área de Transferência (Ctrl+C / Ctrl+X / Ctrl+V / Colar Alinhado a Outro Pavimento)
+  copyToClipboard: (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const collected: BIMElement[] = [];
+    const selectedWallIds = new Set<string>();
+    currentState.elements.walls.forEach((w) => {
+      if (idSet.has(w.id)) {
+        collected.push(structuredClone(w));
+        selectedWallIds.add(w.id);
+      }
+    });
+    currentState.elements.doors.forEach((d) => {
+      if (selectedWallIds.has(d.wallId)) collected.push(structuredClone(d));
+    });
+    currentState.elements.windows.forEach((w) => {
+      if (selectedWallIds.has(w.wallId)) collected.push(structuredClone(w));
+    });
+    const addFrom = (arr: BIMElement[]) => {
+      arr.forEach((it) => {
+        if (idSet.has(it.id)) collected.push(structuredClone(it));
+      });
+    };
+    addFrom(currentState.elements.floors);
+    addFrom(currentState.elements.roofs);
+    addFrom(currentState.elements.columns);
+    addFrom(currentState.elements.blocks);
+    addFrom(currentState.elements.stairs);
+    addFrom(currentState.elements.railings);
+    addFrom(currentState.elements.rooms);
+    addFrom(currentState.elements.roomSeparators);
+    addFrom(currentState.elements.dimensions);
+    addFrom(currentState.elements.spotElevations);
+    addFrom(currentState.elements.textNotes);
+    addFrom(currentState.elements.detailLines);
+    addFrom(currentState.elements.filledRegions);
+    addFrom(currentState.elements.northArrows);
+    addFrom(currentState.elements.siteBoundaries);
+    addFrom(currentState.elements.sections);
+
+    if (collected.length === 0) return;
+    const anchor = computeElementsCentroid(ids, currentState.elements) || { x: 0, y: 0 };
+    currentState = {
+      ...currentState,
+      clipboard: {
+        elements: collected,
+        anchor,
+        sourceLevelId: currentState.activeLevelId,
+      },
+    };
+    emitChange();
+  },
+
+  cutToClipboard: (ids: string[]) => {
+    if (ids.length === 0) return;
+    bimStore.copyToClipboard(ids);
+    bimStore.removeElements(ids);
+  },
+
+  pasteFromClipboard: (targetPoint?: Point2D, targetLevelId?: string): string[] => {
+    const clip = currentState.clipboard;
+    if (!clip || clip.elements.length === 0) return [];
+    const currentClone = structuredClone(currentState.elements);
+    const resolvedLevelId = targetLevelId || currentState.activeLevelId;
+    const dx = targetPoint ? targetPoint.x - clip.anchor.x : targetLevelId ? 0 : 0.6;
+    const dy = targetPoint ? targetPoint.y - clip.anchor.y : targetLevelId ? 0 : -0.6;
+
+    const wallIdMap = new Map<string, string>();
+    const newIds: string[] = [];
+    let seq = 0;
+    const makeId = (prefix: string) => `${prefix}-${Date.now()}-${++seq}-${Math.random().toString(36).slice(2, 5)}`;
+
+    const nextElements = structuredClone(currentState.elements);
+
+    // 1. Paredes primeiro para mapear wallId
+    clip.elements
+      .filter((el): el is WallElement => el.type === 'wall')
+      .forEach((w) => {
+        const newId = makeId('wall');
+        wallIdMap.set(w.id, newId);
+        nextElements.walls.push(
+          translateElement(cloneElementWithNewId(w, newId, wallIdMap, resolvedLevelId), dx, dy)
+        );
+        newIds.push(newId);
+      });
+
+    // 2. Demais elementos
+    clip.elements
+      .filter((el) => el.type !== 'wall')
+      .forEach((el) => {
+        if ((el.type === 'door' || el.type === 'window') && !wallIdMap.has(el.wallId)) return;
+        const newId = makeId(el.type);
+        const cloned = translateElement(cloneElementWithNewId(el, newId, wallIdMap, resolvedLevelId), dx, dy);
+        newIds.push(newId);
+        switch (cloned.type) {
+          case 'door': nextElements.doors.push(cloned); break;
+          case 'window': nextElements.windows.push(cloned); break;
+          case 'floor': nextElements.floors.push(cloned); break;
+          case 'roof': nextElements.roofs.push(cloned); break;
+          case 'column': nextElements.columns.push(cloned); break;
+          case 'block': nextElements.blocks.push(cloned); break;
+          case 'stair': nextElements.stairs.push(cloned); break;
+          case 'railing': nextElements.railings.push(cloned); break;
+          case 'room': nextElements.rooms.push(cloned); break;
+          case 'roomSeparator': nextElements.roomSeparators.push(cloned); break;
+          case 'dimension': nextElements.dimensions.push(cloned); break;
+          case 'spotElevation': nextElements.spotElevations.push(cloned); break;
+          case 'textNote': nextElements.textNotes.push(cloned); break;
+          case 'detailLine': nextElements.detailLines.push(cloned); break;
+          case 'filledRegion': nextElements.filledRegions.push(cloned); break;
+          case 'northArrow': nextElements.northArrows.push(cloned); break;
+          case 'siteBoundary': nextElements.siteBoundaries.push(cloned); break;
+          case 'section': nextElements.sections.push(cloned); break;
+        }
+      });
+
+    if (newIds.length === 0) return [];
+    currentState = {
+      ...currentState,
+      selectedElementIds: newIds,
+      elements: nextElements,
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return newIds;
+  },
+
+  pasteAlignedToLevel: (targetLevelId: string): string[] => {
+    return bimStore.pasteFromClipboard(undefined, targetLevelId);
+  },
+
+  // Fixar / Desafixar elementos (Pin / Unpin estilo Revit)
+  togglePinElements: (ids: string[], forcePinned?: boolean) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const currentClone = structuredClone(currentState.elements);
+
+    // Se forcePinned não informado, fixa se houver pelo menos 1 não-fixado; senão desafixa todos
+    let anyUnpinned = false;
+    Object.values(currentState.elements).forEach((arr) => {
+      if (Array.isArray(arr)) {
+        for (const it of arr as Array<{ id: string; pinned?: boolean }>) {
+          if (idSet.has(it.id) && !it.pinned) anyUnpinned = true;
+        }
+      }
+    });
+    const nextPinned = forcePinned !== undefined ? forcePinned : anyUnpinned;
+
+    const mapPin = <T extends { id: string; pinned?: boolean }>(arr: T[]): T[] =>
+      arr.map((it) => (idSet.has(it.id) ? { ...it, pinned: nextPinned } : it));
+
+    currentState = {
+      ...currentState,
+      elements: {
+        walls: mapPin(currentState.elements.walls),
+        doors: mapPin(currentState.elements.doors),
+        windows: mapPin(currentState.elements.windows),
+        floors: mapPin(currentState.elements.floors),
+        roofs: mapPin(currentState.elements.roofs),
+        columns: mapPin(currentState.elements.columns),
+        blocks: mapPin(currentState.elements.blocks),
+        stairs: mapPin(currentState.elements.stairs),
+        railings: mapPin(currentState.elements.railings),
+        rooms: mapPin(currentState.elements.rooms),
+        roomSeparators: mapPin(currentState.elements.roomSeparators),
+        dimensions: mapPin(currentState.elements.dimensions),
+        spotElevations: mapPin(currentState.elements.spotElevations),
+        textNotes: mapPin(currentState.elements.textNotes),
+        detailLines: mapPin(currentState.elements.detailLines),
+        filledRegions: mapPin(currentState.elements.filledRegions),
+        northArrows: mapPin(currentState.elements.northArrows),
+        siteBoundaries: mapPin(currentState.elements.siteBoundaries),
+        sections: mapPin(currentState.elements.sections),
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  // Criar Similar (CS — estilo Revit: copia propriedades do elemento para defaults e ativa sua ferramenta)
+  createSimilar: (elementId: string) => {
+    const el = Object.values(currentState.elements)
+      .flat()
+      .find((item: any) => item.id === elementId) as BIMElement | undefined;
+    if (!el) return;
+
+    const nextDefaults = structuredClone(currentState.defaults);
+    let nextTool: ToolType = 'select';
+
+    switch (el.type) {
+      case 'wall':
+        nextDefaults.wall = {
+          ...nextDefaults.wall,
+          thickness: el.thickness,
+          height: el.height,
+          baseOffset: el.baseOffset ?? 0,
+          topLevelId: el.topLevelId ?? null,
+          topOffset: el.topOffset ?? 0,
+        };
+        nextTool = 'wall';
+        break;
+      case 'door':
+        nextDefaults.door = {
+          ...nextDefaults.door,
+          width: el.width,
+          height: el.height,
+          category: el.category || 'Giro',
+        };
+        nextTool = 'door';
+        break;
+      case 'window':
+        nextDefaults.window = {
+          ...nextDefaults.window,
+          width: el.width,
+          height: el.height,
+          sillHeight: el.sillHeight,
+          category: el.category || 'Correr',
+        };
+        nextTool = 'window';
+        break;
+      case 'floor':
+        nextDefaults.floor = {
+          ...nextDefaults.floor,
+          thickness: el.thickness,
+          hatchPattern: el.hatchPattern || 'none',
+          hatchSpacing: el.hatchSpacing || 0.45,
+          surfaceKind: el.surfaceKind || 'indoor',
+        };
+        nextTool = 'floor';
+        break;
+      case 'roof':
+        nextDefaults.roof = {
+          ...nextDefaults.roof,
+          pitch: el.pitch,
+          overhang: el.overhang,
+          roofStyle: el.roofStyle || 'hip',
+          slopeDirectionDeg: el.slopeDirectionDeg ?? 0,
+          baseOffset: el.baseOffset,
+        };
+        nextTool = 'roof';
+        break;
+      case 'column':
+        nextDefaults.column = {
+          ...nextDefaults.column,
+          shape: el.shape,
+          width: el.width,
+          depth: el.depth,
+          height: el.height,
+          baseOffset: el.baseOffset ?? 0,
+          topLevelId: el.topLevelId ?? null,
+          topOffset: el.topOffset ?? 0,
+        };
+        nextTool = 'column';
+        break;
+      case 'block':
+        nextDefaults.block = { blockType: el.blockType, rotation: el.rotation || 0 };
+        nextTool = 'block';
+        break;
+      case 'stair':
+        nextDefaults.stair = {
+          ...nextDefaults.stair,
+          width: el.width,
+          riserHeight: el.riserHeight,
+          treadDepth: el.treadDepth,
+          layout: el.layout || 'straight',
+          turnDirection: el.turnDirection || 'right',
+          hasRailing: el.hasRailing !== false,
+        };
+        nextTool = 'stair';
+        break;
+      case 'railing':
+        nextDefaults.railing = {
+          ...nextDefaults.railing,
+          height: el.height,
+          style: el.style,
+          postSpacing: el.postSpacing,
+          thickness: el.thickness || 0.1,
+          baseOffset: el.baseOffset ?? 0,
+        };
+        nextTool = 'railing';
+        break;
+      case 'room': nextTool = 'room'; break;
+      case 'roomSeparator': nextTool = 'roomSeparator'; break;
+      case 'dimension': nextTool = 'dimension'; break;
+      case 'spotElevation': nextTool = 'spotElevation'; break;
+      case 'textNote':
+        nextDefaults.textNote = { text: el.text, fontSize: el.fontSize, color: el.color || '#f8fafc' };
+        nextTool = 'textNote';
+        break;
+      case 'detailLine':
+        nextDefaults.detailLine = {
+          lineStyle: el.lineStyle,
+          color: el.color || '#94a3b8',
+          lineWidth: el.lineWidth || 1.5,
+        };
+        nextTool = 'detailLine';
+        break;
+      case 'filledRegion':
+        nextDefaults.filledRegion = {
+          pattern: el.pattern,
+          spacing: el.spacing,
+          color: el.color || '#38bdf8',
+          surfaceKind: el.surfaceKind || 'indoor',
+        };
+        nextTool = 'filledRegion';
+        break;
+      case 'northArrow': nextTool = 'northArrow'; break;
+      case 'siteBoundary': nextTool = 'siteBoundary'; break;
+      case 'section': nextTool = 'section'; break;
+    }
+
+    currentState = {
+      ...currentState,
+      defaults: nextDefaults,
+      activeTool: nextTool,
+      selectedElementIds: [],
+    };
+    emitChange();
+  },
+
+  // Selecionar Todas as Instâncias (SA — na vista ativa ou no projeto inteiro)
+  selectAllInstances: (elementId: string, scope: 'view' | 'project' = 'view'): string[] => {
+    const allLists: BIMElement[][] = [
+      currentState.elements.walls,
+      currentState.elements.doors,
+      currentState.elements.windows,
+      currentState.elements.floors,
+      currentState.elements.roofs,
+      currentState.elements.columns,
+      currentState.elements.blocks,
+      currentState.elements.stairs,
+      currentState.elements.railings,
+      currentState.elements.rooms,
+      currentState.elements.roomSeparators,
+      currentState.elements.dimensions,
+      currentState.elements.spotElevations,
+      currentState.elements.textNotes,
+      currentState.elements.detailLines,
+      currentState.elements.filledRegions,
+      currentState.elements.northArrows,
+      currentState.elements.siteBoundaries,
+      currentState.elements.sections,
+    ];
+    let targetList: BIMElement[] | null = null;
+    let targetEl: BIMElement | null = null;
+    for (const list of allLists) {
+      const found = list.find((it) => it.id === elementId);
+      if (found) {
+        targetList = list;
+        targetEl = found;
+        break;
+      }
+    }
+    if (!targetList || !targetEl) return [];
+
+    const isSameSignature = (a: BIMElement, b: BIMElement): boolean => {
+      if (a.type !== b.type) return false;
+      if (a.type === 'wall' && b.type === 'wall') return Math.abs(a.thickness - b.thickness) < 0.005;
+      if (a.type === 'door' && b.type === 'door') {
+        return Math.abs(a.width - b.width) < 0.01 && Math.abs(a.height - b.height) < 0.01 && (a.category || 'Giro') === (b.category || 'Giro');
+      }
+      if (a.type === 'window' && b.type === 'window') {
+        return Math.abs(a.width - b.width) < 0.01 && Math.abs(a.height - b.height) < 0.01 && Math.abs(a.sillHeight - b.sillHeight) < 0.01;
+      }
+      if (a.type === 'block' && b.type === 'block') return a.blockType === b.blockType;
+      if (a.type === 'column' && b.type === 'column') {
+        return a.shape === b.shape && Math.abs(a.width - b.width) < 0.01 && Math.abs(a.depth - b.depth) < 0.01;
+      }
+      if (a.type === 'roof' && b.type === 'roof') return (a.roofStyle || 'hip') === (b.roofStyle || 'hip');
+      return true;
+    };
+
+    const matchedIds = targetList
+      .filter((item) => {
+        if (!isSameSignature(targetEl!, item)) return false;
+        if (scope === 'view' && currentState.activeView === 'plan') {
+          return item.levelId === currentState.activeLevelId;
+        }
+        return true;
+      })
+      .map((item) => item.id);
+
+    currentState = {
+      ...currentState,
+      selectedElementIds: matchedIds,
+    };
+    emitChange();
+    return matchedIds;
+  },
+
+  // Visibilidade por Vista (Ocultar nesta Vista / Mostrar em Outra Vista / Lâmpada Revelar Ocultos)
+  hideInView: (viewKey: string, ids: string[]) => {
+    if (!viewKey || ids.length === 0) return;
+    const prev = currentState.viewVisibility[viewKey] || { hiddenIds: [], shownIds: [] };
+    const nextHidden = Array.from(new Set([...prev.hiddenIds, ...ids]));
+    const idSet = new Set(ids);
+    const nextShown = prev.shownIds.filter((id) => !idSet.has(id));
+    currentState = {
+      ...currentState,
+      selectedElementIds: currentState.selectedElementIds.filter((id) => !idSet.has(id)),
+      viewVisibility: {
+        ...currentState.viewVisibility,
+        [viewKey]: { hiddenIds: nextHidden, shownIds: nextShown },
+      },
+    };
+    emitChange();
+  },
+
+  unhideInView: (viewKey: string, ids: string[]) => {
+    if (!viewKey || ids.length === 0) return;
+    const prev = currentState.viewVisibility[viewKey];
+    if (!prev) return;
+    const idSet = new Set(ids);
+    const nextHidden = prev.hiddenIds.filter((id) => !idSet.has(id));
+    currentState = {
+      ...currentState,
+      viewVisibility: {
+        ...currentState.viewVisibility,
+        [viewKey]: { hiddenIds: nextHidden, shownIds: prev.shownIds },
+      },
+    };
+    emitChange();
+  },
+
+  showInView: (viewKey: string, ids: string[]) => {
+    if (!viewKey || ids.length === 0) return;
+    const prev = currentState.viewVisibility[viewKey] || { hiddenIds: [], shownIds: [] };
+    const idSet = new Set(ids);
+    const nextShown = Array.from(new Set([...prev.shownIds, ...ids]));
+    const nextHidden = prev.hiddenIds.filter((id) => !idSet.has(id));
+    currentState = {
+      ...currentState,
+      viewVisibility: {
+        ...currentState.viewVisibility,
+        [viewKey]: { hiddenIds: nextHidden, shownIds: nextShown },
+      },
+    };
+    emitChange();
+  },
+
+  removeShownOverrideInView: (viewKey: string, ids: string[]) => {
+    if (!viewKey || ids.length === 0) return;
+    const prev = currentState.viewVisibility[viewKey];
+    if (!prev) return;
+    const idSet = new Set(ids);
+    currentState = {
+      ...currentState,
+      viewVisibility: {
+        ...currentState.viewVisibility,
+        [viewKey]: {
+          hiddenIds: prev.hiddenIds,
+          shownIds: prev.shownIds.filter((id) => !idSet.has(id)),
+        },
+      },
+    };
+    emitChange();
+  },
+
+  toggleRevealHidden: (force?: boolean) => {
+    currentState = {
+      ...currentState,
+      revealHiddenMode: force !== undefined ? force : !currentState.revealHiddenMode,
+    };
+    emitChange();
   },
 
   // Adição de Parede com Histórico (Undo)
@@ -2083,6 +2868,9 @@ export const bimStore = {
       sheets: normalizedSheets,
       projectInfo: loadedProjectInfo,
       viewSettings: bimData.viewSettings && typeof bimData.viewSettings === 'object' ? bimData.viewSettings : {},
+      viewVisibility: bimData.viewVisibility && typeof bimData.viewVisibility === 'object' ? bimData.viewVisibility : {},
+      revealHiddenMode: false,
+      clipboard: null,
       openViewTabs: [initialTab],
       activeTabId: initialTab.id,
       elements: {

@@ -1,7 +1,9 @@
 import type {
+  BIMLevel,
   DoorElement,
   HatchPattern,
   Point2D,
+  RoofElement,
   SectionElement,
   Sheet,
   WallElement,
@@ -652,4 +654,56 @@ export function computeRoofSlopeSymbolPaper(
     pdfAngleDeg: -svgRotateDeg,
     label,
   };
+}
+
+/**
+ * Blocos de infraestrutura de terreno/cobertura exibidos exclusivamente na Planta de Situação e Cobertura
+ * (além de Cortes e 3D), mantendo as Plantas Baixas de Piso limpas conforme ABNT NBR 6492.
+ */
+export const SITE_ONLY_BLOCK_TYPES = new Set([
+  'water_tank',
+  'septic_tank',
+  'anaerobic_filter',
+  'soakaway',
+]);
+
+/**
+ * Regra de visibilidade de blocos em Planta Baixa de Piso (ABNT NBR 6492 / Revit View Range ~1.20m):
+ * Oculta blocos exclusivos da Situação/Cobertura (caixa d'água, fossa, filtro, sumidouro) e elementos
+ * com elevação >= 1.80m acima do piso ativo.
+ */
+export function isBlockVisibleInFloorPlan(block: {
+  blockType?: string;
+  elevationOffset?: number;
+}): boolean {
+  if (block.blockType && SITE_ONLY_BLOCK_TYPES.has(block.blockType)) return false;
+  if ((block.elevationOffset ?? 0) >= 1.8) return false;
+  return true;
+}
+
+/**
+ * Retorna os telhados de pavimentos inferiores visíveis em vista superior na Planta Baixa
+ * do pavimento alvo (ex.: telhados das varandas do 1º pavimento vistos no 2º pavimento).
+ * Regra geral: o telhado pertence a um nível abaixo e sua base fica abaixo do plano de corte (+1.25m).
+ */
+export function getLowerLevelRoofsVisibleInPlan(
+  roofs: RoofElement[],
+  levels: BIMLevel[],
+  targetLevelId?: string
+): RoofElement[] {
+  if (!targetLevelId || !roofs || roofs.length === 0) return [];
+  const targetLevel = levels.find((l) => l.id === targetLevelId);
+  if (!targetLevel) return [];
+
+  const getElev = (lvlId?: string) => levels.find((l) => l.id === lvlId)?.elevation ?? 0;
+
+  return roofs
+    .filter((rf) => {
+      if (rf.polygon.length < 3 || rf.levelId === targetLevel.id) return false;
+      const hostElev = getElev(rf.levelId);
+      if (hostElev >= targetLevel.elevation - 0.05) return false;
+      const roofBaseZ = hostElev + (rf.baseOffset || 0);
+      return roofBaseZ <= targetLevel.elevation + 1.25;
+    })
+    .sort((a, b) => getElev(a.levelId) + (a.baseOffset || 0) - (getElev(b.levelId) + (b.baseOffset || 0)));
 }

@@ -57,7 +57,11 @@ export type ToolType =
   | 'filledRegion'
   | 'northArrow'
   | 'siteBoundary'
-  | 'section';
+  | 'section'
+  | 'move'
+  | 'copy'
+  | 'rotate'
+  | 'mirror';
 
 export type DrawMode = 'line' | 'rectangle';
 export type RoofStyle = 'flat' | 'shed' | 'gable' | 'hip';
@@ -170,6 +174,7 @@ export interface WallElement {
   topLevelId?: string | null; // restrição superior (Top Constraint)
   topOffset?: number; // deslocamento relativo ao nível superior
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -188,6 +193,7 @@ export interface DoorElement {
   showTag?: boolean;
   tagOffset?: Point2D; // deslocamento manual em metros aplicado pelo usuário ao arrastar a tag
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -205,6 +211,7 @@ export interface WindowElement {
   showTag?: boolean;
   tagOffset?: Point2D; // deslocamento manual em metros aplicado pelo usuário ao arrastar a tag
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -219,6 +226,7 @@ export interface FloorElement {
   hatchSpacing?: number; // espaçamento em m (ex: 0.45m)
   surfaceKind?: SurfaceKind; // indoor (construída) | paved (pavimentada) | permeable (permeável/grama)
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -234,6 +242,7 @@ export interface RoofElement {
   baseOffset?: number; // altura de base relativa ao nível (se omitido usa o pé-direito do nível)
   thickness?: number; // espessura da estrutura/telha (m)
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -251,6 +260,7 @@ export interface ColumnElement {
   topLevelId?: string | null;
   topOffset?: number;
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -272,6 +282,7 @@ export interface StairElement {
   landingDepth?: number; // profundidade do patamar (m)
   hasRailing?: boolean; // guarda-corpo integrado na escada
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -286,6 +297,7 @@ export interface RailingElement {
   thickness?: number; // ex: 0.05m metálico ou 0.12m mureta
   baseOffset?: number;
   levelId: string;
+  pinned?: boolean;
   typeName?: string;
   material?: string;
 }
@@ -297,6 +309,7 @@ export interface RoomElement {
   polygon: Point2D[];
   areaM2: number;
   levelId: string;
+  pinned?: boolean;
   number?: string;
   finishFloor?: string;
   finishWall?: string;
@@ -308,6 +321,7 @@ export interface RoomSeparatorElement {
   start: Point2D;
   end: Point2D;
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface DimensionReference {
@@ -324,10 +338,11 @@ export interface DimensionElement {
   end: Point2D;
   offset: number;
   levelId: string;
-  view?: 'plan' | 'section';
+  view?: 'plan' | 'section' | 'sitePlan';
   sectionId?: string;
   startRef?: DimensionReference;
   endRef?: DimensionReference;
+  pinned?: boolean;
 }
 
 export interface SectionElement {
@@ -339,6 +354,7 @@ export interface SectionElement {
   farClipDepth: number; // profundidade do corte em metros
   direction?: 1 | -1; // 1 = +normal, -1 = -normal
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface BlockElement {
@@ -353,6 +369,7 @@ export interface BlockElement {
   elevationOffset?: number; // deslocamento vertical relativo ao nível (ex: 2.95m p/ caixa d'água)
   label?: string;
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface SpotElevationElement {
@@ -363,8 +380,9 @@ export interface SpotElevationElement {
   autoCompute?: boolean;
   label?: string;
   levelId: string;
-  view?: 'plan' | 'section';
+  view?: 'plan' | 'section' | 'sitePlan';
   sectionId?: string;
+  pinned?: boolean;
 }
 
 export interface TextNoteElement {
@@ -376,6 +394,8 @@ export interface TextNoteElement {
   color?: string;
   rotation?: number;
   levelId: string;
+  view?: 'plan' | 'sitePlan';
+  pinned?: boolean;
 }
 
 export interface DetailLineElement {
@@ -387,6 +407,7 @@ export interface DetailLineElement {
   color?: string;
   lineWidth?: number;
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface FilledRegionElement {
@@ -399,6 +420,7 @@ export interface FilledRegionElement {
   opacity?: number;
   surfaceKind?: SurfaceKind; // indoor | paved | permeable (alimenta Quadro de Áreas)
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface NorthArrowElement {
@@ -408,6 +430,7 @@ export interface NorthArrowElement {
   rotation: number; // graus (0 = Norte para cima/+Y)
   scale?: number;
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface SiteBoundaryElement {
@@ -421,7 +444,10 @@ export interface SiteBoundaryElement {
   backNeighbor?: string; // ex: "FUNDOS"
   lotNumber?: string; // ex: "LOTE 4"
   blockNumber?: string; // ex: "QUADRA 530"
+  /** Customizações de cotas automáticas (divisas/recuos) editadas ou ocultadas na Planta de Situação */
+  autoDimOverrides?: Record<string, { offset?: number; hidden?: boolean }>;
   levelId: string;
+  pinned?: boolean;
 }
 
 export interface SanitationUnitSpec {
@@ -488,6 +514,15 @@ export type VisualStyle = 'wireframe' | 'hiddenLine' | 'shaded' | 'consistentCol
 export interface ViewSettings {
   scale: ViewportScale;
   visualStyle: VisualStyle;
+}
+
+/**
+ * Sobreposições de visibilidade por vista (estilo Autodesk Revit: Ocultar na Vista / Mostrar em Outra Vista).
+ * Persistidas por chave de vista ("plan:<levelId>", "sitePlan", "section:<sectionId>").
+ */
+export interface ViewVisibilityOverride {
+  hiddenIds: string[];
+  shownIds: string[];
 }
 
 export interface SheetViewport {
