@@ -24,6 +24,7 @@ import type {
   NorthArrowElement,
   SiteBoundaryElement,
   SectionElement,
+  CropBox2D,
 } from '../../cad-core/types';
 import { computePolygonAreaM2 } from '../../cad-core/geometry/urbanMetrics';
 import { findNearestHostWall } from '../../cad-core/geometry/wallGeometry';
@@ -63,6 +64,9 @@ import {
   getViewVisibilityKey,
   isElementHiddenInView,
   isElementForceShownInView,
+  isCategoryVisibleInView,
+  getAnnotationCropBox,
+  normalizeCropBox,
 } from '../../cad-core/geometry/viewDisplay';
 import {
   computeElementsCentroid,
@@ -215,6 +219,16 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     activeTool === 'block' && Boolean(defaults.block?.blockType && SITE_ONLY_BLOCK_TYPES.has(defaults.block.blockType));
   const showRoofsInPlan = activeTool === 'roof';
 
+  const showCatBlocks = isCategoryVisibleInView(planViewCfg, 'blocks');
+  const showCatDims = isCategoryVisibleInView(planViewCfg, 'dimensions');
+  const showCatOpeningTags = showOpeningTags && isCategoryVisibleInView(planViewCfg, 'openingTags');
+  const showCatSpots = isCategoryVisibleInView(planViewCfg, 'spotElevations');
+  const showCatRooms = isCategoryVisibleInView(planViewCfg, 'rooms');
+  const showCatHatches = isCategoryVisibleInView(planViewCfg, 'hatches');
+  const showCatSections = isCategoryVisibleInView(planViewCfg, 'sections');
+  const showCatLowerRoofs = isCategoryVisibleInView(planViewCfg, 'lowerRoofs');
+  const showCatTextNotes = isCategoryVisibleInView(planViewCfg, 'textNotes');
+
   const levelWalls = elements.walls.filter((w) => keepInPlanView(w.id, w.levelId === activeLevelId));
   const levelDoors = elements.doors.filter((d) => keepInPlanView(d.id, d.levelId === activeLevelId));
   const levelWindows = elements.windows.filter((w) => keepInPlanView(w.id, w.levelId === activeLevelId));
@@ -223,35 +237,50 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     keepInPlanView(r.id, r.levelId === activeLevelId && (showRoofsInPlan || selectedElementIds.includes(r.id)))
   );
   // Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso vista no 2º piso)
-  const lowerLevelRoofs = getLowerLevelRoofsVisibleInPlan(elements.roofs, levels, activeLevelId).filter(
-    (rf) => !isElementHiddenInView(rf.id, planVisKey, viewVisibility) || revealHiddenMode
-  );
+  const lowerLevelRoofs = showCatLowerRoofs
+    ? getLowerLevelRoofsVisibleInPlan(elements.roofs, levels, activeLevelId).filter(
+        (rf) => !isElementHiddenInView(rf.id, planVisKey, viewVisibility) || revealHiddenMode
+      )
+    : [];
   const levelColumns = elements.columns.filter((c) => keepInPlanView(c.id, c.levelId === activeLevelId));
-  const levelBlocks = elements.blocks.filter((b) =>
-    keepInPlanView(
-      b.id,
-      b.levelId === activeLevelId &&
-        (showSiteOnlyBlocks || isBlockVisibleInFloorPlan(b) || selectedElementIds.includes(b.id))
-    )
-  );
+  const levelBlocks = showCatBlocks
+    ? elements.blocks.filter((b) =>
+        keepInPlanView(
+          b.id,
+          b.levelId === activeLevelId &&
+            (showSiteOnlyBlocks || isBlockVisibleInFloorPlan(b) || selectedElementIds.includes(b.id))
+        )
+      )
+    : [];
   // Escadas aparecem no pavimento de saída (SOBE) e também no pavimento de chegada (DESCE)
   const levelStairs = elements.stairs.filter((s) =>
     keepInPlanView(s.id, s.levelId === activeLevelId || s.topLevelId === activeLevelId)
   );
   const levelRailings = elements.railings.filter((r) => keepInPlanView(r.id, r.levelId === activeLevelId));
-  const levelRooms = elements.rooms.filter((rm) => keepInPlanView(rm.id, rm.levelId === activeLevelId));
+  const levelRooms = showCatRooms
+    ? elements.rooms.filter((rm) => keepInPlanView(rm.id, rm.levelId === activeLevelId))
+    : [];
   const levelSeparators = elements.roomSeparators.filter((s) => keepInPlanView(s.id, s.levelId === activeLevelId));
-  const levelDimensions = elements.dimensions.filter((d) =>
-    keepInPlanView(d.id, (!d.view || d.view === 'plan') && d.levelId === activeLevelId)
-  );
-  const levelSpotElevations = elements.spotElevations.filter((sp) =>
-    keepInPlanView(sp.id, (!sp.view || sp.view === 'plan') && sp.levelId === activeLevelId)
-  );
-  const levelTextNotes = elements.textNotes.filter((tn) =>
-    keepInPlanView(tn.id, (!tn.view || tn.view === 'plan') && tn.levelId === activeLevelId)
-  );
+  const levelDimensions = showCatDims
+    ? elements.dimensions.filter((d) =>
+        keepInPlanView(d.id, (!d.view || d.view === 'plan') && d.levelId === activeLevelId)
+      )
+    : [];
+  const levelSpotElevations = showCatSpots
+    ? elements.spotElevations.filter((sp) =>
+        keepInPlanView(sp.id, (!sp.view || sp.view === 'plan') && sp.levelId === activeLevelId)
+      )
+    : [];
+  const levelTextNotes = showCatTextNotes
+    ? elements.textNotes.filter((tn) =>
+        keepInPlanView(tn.id, (!tn.view || tn.view === 'plan') && tn.levelId === activeLevelId)
+      )
+    : [];
   const levelDetailLines = elements.detailLines.filter((dl) => keepInPlanView(dl.id, dl.levelId === activeLevelId));
-  const levelFilledRegions = elements.filledRegions.filter((fr) => keepInPlanView(fr.id, fr.levelId === activeLevelId));
+  const levelFilledRegions = showCatHatches
+    ? elements.filledRegions.filter((fr) => keepInPlanView(fr.id, fr.levelId === activeLevelId))
+    : [];
+  const visibleSections = showCatSections ? elements.sections : [];
   // Rosa dos Ventos e Terreno/Rua são exclusivos da Planta de Situação (exceto edição ou "Mostrar nesta Vista")
   const levelNorthArrows = elements.northArrows.filter((na) =>
     keepInPlanView(na.id, na.levelId === activeLevelId && (activeTool === 'northArrow' || selectedElementIds.includes(na.id)))
@@ -362,6 +391,24 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const hoveredTabIndexRef = useRef<number>(0);
   const [hoveredCursorKind, setHoveredCursorKind] = useState<'none' | 'element' | 'tag'>('none');
 
+  // Arraste das 4 alças azuis da Região de Recorte (Crop Region)
+  const cropDragRef = useRef<{
+    edge: 'left' | 'right' | 'top' | 'bottom';
+    currentBox: CropBox2D;
+  } | null>(null);
+  const [hoveredCropEdge, setHoveredCropEdge] = useState<'left' | 'right' | 'top' | 'bottom' | null>(null);
+
+  const getPlanCropHandlesScreen = (box: CropBox2D) => {
+    const midX = (box.minX + box.maxX) / 2;
+    const midY = (box.minY + box.maxY) / 2;
+    return [
+      { edge: 'left' as const, pt: worldToScreen(box.minX, midY) },
+      { edge: 'right' as const, pt: worldToScreen(box.maxX, midY) },
+      { edge: 'top' as const, pt: worldToScreen(midX, box.maxY) },
+      { edge: 'bottom' as const, pt: worldToScreen(midX, box.minY) },
+    ];
+  };
+
   const buildPlanHitContext = () => ({
     levelWalls,
     levelDoors,
@@ -376,14 +423,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     levelSeparators,
     levelStairs,
     levelDimensions,
-    sections: elements.sections,
+    sections: visibleSections,
     levelRooms,
     levelFilledRegions,
     levelFloors,
     levelRoofs,
     allSiteBoundaries,
     levels,
-    showOpeningTags,
+    showOpeningTags: showCatOpeningTags,
     zoom: zoomRef.current,
     pxPerMm: paperMmToPx(1, planViewCfg.scale, zoomRef.current),
     worldToScreen,
@@ -605,13 +652,37 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const pxPerMm = paperMmToPx(1, planViewCfg.scale, zoom);
 
       // ==========================================
-      // I. ELEMENTOS BIM EXISTENTES (2D NBR)
+      // I. ELEMENTOS BIM EXISTENTES (2D NBR) — com Região de Recorte (Modelo vs Anotação)
       // ==========================================
+      const activeCropBox = planViewCfg.cropBox;
+      const isCropActive = Boolean(planViewCfg.cropEnabled && activeCropBox);
+      const activeAnnotCropBox =
+        activeCropBox
+          ? getAnnotationCropBox(
+              activeCropBox,
+              planViewCfg.scale,
+              planViewCfg.annotationCrop,
+              planViewCfg.annotationCropOffsetM
+            )
+          : null;
+
+      const applyWorldBoxClip = (box: CropBox2D) => {
+        const tl = worldToScreen(box.minX, box.maxY);
+        const br = worldToScreen(box.maxX, box.minY);
+        ctx.beginPath();
+        ctx.rect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+        ctx.clip();
+      };
+
+      if (isCropActive && activeCropBox) {
+        ctx.save();
+        applyWorldBoxClip(activeCropBox);
+      }
 
       // A. Pisos Existentes (Hachura 45°/90°/Grama opcional + Preenchimento Sutil - Filtrado por Nível)
       levelFloors.forEach((fl) => {
         if (fl.polygon.length < 3) return;
-        if (!isWirePlan && fl.hatchPattern && fl.hatchPattern !== 'none') {
+        if (!isWirePlan && showCatHatches && fl.hatchPattern && fl.hatchPattern !== 'none') {
           drawHatchPolygon2D(
             ctx,
             fl.polygon,
@@ -1155,7 +1226,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
 
         // Tag automática NBR em fração vertical (ex: 90 / 2.10) — dentro do arco da porta, sem P1/P2 e arrastável
-        if (showOpeningTags && door.showTag !== false) {
+        if (showCatOpeningTags && door.showTag !== false) {
           const baseTagWorld = computeDoorTagWorldPos(door, host);
           if (baseTagWorld) {
             const isDraggingThisTag =
@@ -1245,7 +1316,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.restore();
 
         // Tag automática NBR em fração vertical + Peitoril ao lado — sem J1/J2 e arrastável
-        if (showOpeningTags && win.showTag !== false) {
+        if (showCatOpeningTags && win.showTag !== false) {
           const baseTagWorld = computeWindowTagWorldPos(win, host);
           if (baseTagWorld) {
             const isDraggingThisTag =
@@ -1369,6 +1440,15 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
         ctx.restore();
       });
+
+      // Encerra o recorte rígido de Modelo e inicia o recorte de Anotação (que pode ter margem extra p/ cotas!)
+      if (isCropActive && activeCropBox) {
+        ctx.restore();
+      }
+      if (isCropActive && activeAnnotCropBox) {
+        ctx.save();
+        applyWorldBoxClip(activeAnnotCropBox);
+      }
 
       // G. Ambientes 2D Existentes (Tags com Nome e m² em ponto garantidamente interno - suporta L/U!)
       levelRooms.forEach((room) => {
@@ -1600,7 +1680,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
       // I. Linhas de Corte Existentes (Sections NBR)
-      elements.sections.forEach((sec) => {
+      visibleSections.forEach((sec) => {
         const dx = sec.end.x - sec.start.x;
         const dy = sec.end.y - sec.start.y;
         const len = Math.sqrt(dx * dx + dy * dy);
@@ -1711,6 +1791,52 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
         ctx.restore();
       });
+
+      // Encerra o recorte de Anotação para desenhar moldura de recorte, seleções e UI de controle sem cortes
+      if (isCropActive && activeAnnotCropBox) {
+        ctx.restore();
+      }
+
+      // Moldura da Região de Recorte (Crop Region Visible) + 4 alças azuis arrastáveis (Topo/Base/Esq/Dir)
+      if (planViewCfg.cropVisible && activeCropBox) {
+        const tl = worldToScreen(activeCropBox.minX, activeCropBox.maxY);
+        const br = worldToScreen(activeCropBox.maxX, activeCropBox.minY);
+        ctx.save();
+        // Borda tracejada externa do Recorte de Anotação (estilo Autodesk Revit)
+        if (planViewCfg.annotationCrop && activeAnnotCropBox) {
+          const atl = worldToScreen(activeAnnotCropBox.minX, activeAnnotCropBox.maxY);
+          const abr = worldToScreen(activeAnnotCropBox.maxX, activeAnnotCropBox.minY);
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = isMonoPlan ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.55)';
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(atl.x, atl.y, abr.x - atl.x, abr.y - atl.y);
+          ctx.setLineDash([]);
+        }
+
+        // Borda principal da Região de Recorte
+        const isInteractingCrop = Boolean(cropDragRef.current || hoveredCropEdge);
+        ctx.strokeStyle = isInteractingCrop
+          ? '#0284c7'
+          : isMonoPlan
+            ? '#0f172a'
+            : '#38bdf8';
+        ctx.lineWidth = isInteractingCrop ? 2.0 : 1.4;
+        ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+
+        // 4 Alças azuis arrastáveis no centro de cada aresta (Esq / Dir / Topo / Base)
+        const handles = getPlanCropHandlesScreen(activeCropBox);
+        handles.forEach((h) => {
+          const isHot = hoveredCropEdge === h.edge || cropDragRef.current?.edge === h.edge;
+          ctx.fillStyle = isHot ? '#38bdf8' : '#2563eb';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(h.pt.x, h.pt.y, isHot ? 6.2 : 4.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        });
+        ctx.restore();
+      }
 
       // ==========================================
       // I.B DESTAQUE REAL DE SELEÇÃO + PRÉ-SELEÇÃO HOVER/TAB (ESTILO AUTODESK REVIT)
@@ -4499,6 +4625,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     showOpeningTags,
     planViewCfg.scale,
     planViewCfg.visualStyle,
+    planViewCfg.cropEnabled,
+    planViewCfg.cropVisible,
+    planViewCfg.cropBox,
+    planViewCfg.annotationCrop,
+    planViewCfg.annotationCropOffsetM,
+    planViewCfg.categoryVisibility,
+    hoveredCropEdge,
     state.sheets,
     viewVisibility,
     revealHiddenMode,
@@ -4951,6 +5084,24 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       const screenClick = { x: e.clientX - rect.left, y: e.clientY - rect.top };
       const rawWorld = screenToWorld(e.clientX, e.clientY);
       rawWorldMouseRef.current = rawWorld;
+
+      // 00. Arraste das 4 alças azuis da Região de Recorte (Crop Region — estilo Revit)
+      if (planViewCfg.cropVisible && planViewCfg.cropBox) {
+        const handles = getPlanCropHandlesScreen(planViewCfg.cropBox);
+        for (const h of handles) {
+          if (Math.hypot(screenClick.x - h.pt.x, screenClick.y - h.pt.y) <= 11) {
+            e.preventDefault();
+            cropDragRef.current = {
+              edge: h.edge,
+              currentBox: { ...planViewCfg.cropBox },
+            };
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            return;
+          }
+        }
+      }
 
       // 0A. FERRAMENTAS DE TRANSFORMAÇÃO DA ABA MODIFICAR (MV / CO / RO / MM)
       if (activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') {
@@ -5952,6 +6103,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     }
 
     // Atualização de Ação de Arrasto (Move / Stretch / Slide)
+    if (cropDragRef.current) {
+      const cd = cropDragRef.current;
+      const minSpan = 1.0;
+      const nextBox: CropBox2D = { ...cd.currentBox };
+      if (cd.edge === 'left') nextBox.minX = Math.min(nextBox.maxX - minSpan, rawWorld.x);
+      else if (cd.edge === 'right') nextBox.maxX = Math.max(nextBox.minX + minSpan, rawWorld.x);
+      else if (cd.edge === 'top') nextBox.maxY = Math.max(nextBox.minY + minSpan, rawWorld.y);
+      else if (cd.edge === 'bottom') nextBox.minY = Math.min(nextBox.maxY - minSpan, rawWorld.y);
+      const norm = normalizeCropBox(nextBox, minSpan);
+      cropDragRef.current = { edge: cd.edge, currentBox: norm };
+      bimStore.updateViewSettings('plan', activeLevelId, { cropBox: norm }, false);
+      triggerRender();
+      return;
+    }
+
     if (dragActionRef.current) {
       let targetWorld = rawWorld;
       let guideAxis: { start: Point2D; end: Point2D; label: string } | undefined;
@@ -5989,6 +6155,24 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       setDragAction({ ...dragActionRef.current });
       triggerRender();
       return;
+    }
+
+    // Hover sobre as 4 alças azuis da Região de Recorte (Crop Region)
+    if (planViewCfg.cropVisible && planViewCfg.cropBox) {
+      const handles = getPlanCropHandlesScreen(planViewCfg.cropBox);
+      let foundEdge: 'left' | 'right' | 'top' | 'bottom' | null = null;
+      for (const h of handles) {
+        if (Math.hypot(screenPos.x - h.pt.x, screenPos.y - h.pt.y) <= 11) {
+          foundEdge = h.edge;
+          break;
+        }
+      }
+      if (foundEdge !== hoveredCropEdge) {
+        setHoveredCropEdge(foundEdge);
+        triggerRender();
+      }
+    } else if (hoveredCropEdge !== null) {
+      setHoveredCropEdge(null);
     }
 
     // Hover sobre controles interativos de Cotas Temporárias no modo Selecionar
@@ -6060,6 +6244,17 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (cropDragRef.current) {
+      const finalBox = cropDragRef.current.currentBox;
+      cropDragRef.current = null;
+      bimStore.updateViewSettings('plan', activeLevelId, { cropBox: finalBox }, true);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+      triggerRender();
+      return;
+    }
+
     if (isPanningRef.current) {
       isPanningRef.current = false;
       setIsPanning(false);
@@ -6376,6 +6571,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           display: 'block',
           cursor: isPanning
             ? 'grabbing'
+            : cropDragRef.current
+            ? cropDragRef.current.edge === 'left' || cropDragRef.current.edge === 'right'
+              ? 'ew-resize'
+              : 'ns-resize'
+            : hoveredCropEdge === 'left' || hoveredCropEdge === 'right'
+            ? 'ew-resize'
+            : hoveredCropEdge === 'top' || hoveredCropEdge === 'bottom'
+            ? 'ns-resize'
             : dragAction
             ? 'grabbing'
             : isHoveringTempControl

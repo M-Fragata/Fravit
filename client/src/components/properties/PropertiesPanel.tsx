@@ -35,7 +35,18 @@ import type {
   NorthArrowElement,
   SiteBoundaryElement,
   SectionElement,
+  ViewportScale,
+  ViewportType,
+  VisualStyle,
 } from '../../cad-core/types';
+import {
+  VIEW_SCALE_OPTIONS,
+  VISUAL_STYLE_OPTIONS,
+  VIEW_CATEGORY_OPTIONS,
+  resolveViewSettings,
+  isCategoryVisibleInView,
+  getDefaultAnnotationCropOffsetM,
+} from '../../cad-core/geometry/viewDisplay';
 import { computePolygonAreaM2 } from '../../cad-core/geometry/urbanMetrics';
 import { getVerticalBounds, getLevelAbove } from '../../cad-core/geometry/levelUtils';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
@@ -96,6 +107,10 @@ function getCommonString<T>(items: T[], getter: (item: T) => string | undefined)
 export const PropertiesPanel: React.FC = () => {
   const {
     activeTool,
+    activeView,
+    activeSectionId,
+    activeElevationDir,
+    viewSettings,
     drawMode,
     defaults,
     levels,
@@ -973,42 +988,381 @@ export const PropertiesPanel: React.FC = () => {
             </select>
           </div>
 
-          {/* Subjacência (Underlay) — Propriedade da Vista de Planta no Padrão Revit */}
-          {currentCategory === 'select' && (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-sm)',
-                background: 'rgba(56, 189, 248, 0.05)',
-                border: '1px solid rgba(56, 189, 248, 0.22)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-              }}
-            >
-              <label style={{ fontSize: '11px', color: 'var(--cad-cyan)', fontWeight: 600 }}>
-                Subjacência (Underlay — Piso Inferior)
-              </label>
-              <select
-                value={underlayLevelId}
-                onChange={(e) => bimStore.setUnderlayLevelId(e.target.value)}
-                style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
-              >
-                <option value="auto">Automático (Pavimento Abaixo)</option>
-                <option value="none">Nenhum (Ocultar outros pisos)</option>
-                {levels
-                  .filter((l) => l.id !== activeLevelId)
-                  .map((lvl) => (
-                    <option key={lvl.id} value={lvl.id}>
-                      Referência: {lvl.name} (+{lvl.elevation.toFixed(2)}m)
-                    </option>
-                  ))}
-              </select>
-              <span style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.35 }}>
-                Exibe o pavimento de referência em cinza translúcido como guia ao desenhar pavimentos superiores.
-              </span>
-            </div>
-          )}
+          {/* ============================================================== */}
+          {/* PROPRIEDADES DA VISTA ATIVA (ESTILO AUTODESK REVIT)            */}
+          {/* ============================================================== */}
+          {currentCategory === 'select' && activeView !== 'sheet' && (() => {
+            const viewType: ViewportType =
+              activeView === 'plan' ||
+              activeView === 'section' ||
+              activeView === 'elevation' ||
+              activeView === 'sitePlan' ||
+              activeView === '3d'
+                ? activeView
+                : 'plan';
+            const viewTargetId =
+              viewType === 'plan'
+                ? activeLevelId
+                : viewType === 'section'
+                  ? activeSectionId || elements.sections[0]?.id
+                  : viewType === 'elevation'
+                    ? activeElevationDir
+                    : undefined;
+            const viewCfg = resolveViewSettings(viewSettings, viewType, viewTargetId);
+            const is2DView = viewType !== '3d';
+            const activeLvl = levels.find((l) => l.id === activeLevelId);
+            const activeSec = elements.sections.find((s) => s.id === viewTargetId);
+            const elevNames: Record<string, string> = {
+              south: 'Frontal (Sul)',
+              north: 'Posterior (Norte)',
+              east: 'Lateral Dir. (Leste)',
+              west: 'Lateral Esq. (Oeste)',
+            };
+            const defaultViewTitle =
+              viewType === 'plan'
+                ? `Planta Baixa — ${activeLvl?.name || '1º Pavimento'}`
+                : viewType === 'section'
+                  ? activeSec?.name || 'Corte'
+                  : viewType === 'elevation'
+                    ? `Fachada ${elevNames[activeElevationDir] || activeElevationDir}`
+                    : viewType === 'sitePlan'
+                      ? 'Situação e Cobertura'
+                      : 'Vista 3D';
+            const applicableCategories = VIEW_CATEGORY_OPTIONS.filter((c) => c.views.includes(viewType));
+            const hiddenCatCount = applicableCategories.filter((c) => !isCategoryVisibleInView(viewCfg, c.key)).length;
+            const cropW = viewCfg.cropBox ? (viewCfg.cropBox.maxX - viewCfg.cropBox.minX).toFixed(2) : null;
+            const cropH = viewCfg.cropBox ? (viewCfg.cropBox.maxY - viewCfg.cropBox.minY).toFixed(2) : null;
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {/* 1. GRÁFICOS (ESCALA + ESTILO VISUAL) */}
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(15, 23, 42, 0.45)',
+                    border: '1px solid var(--border-color)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                    Gráficos — {defaultViewTitle}
+                  </div>
+
+                  {is2DView && (
+                    <div>
+                      <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                        Escala da Vista
+                      </label>
+                      <select
+                        value={viewCfg.scale}
+                        onChange={(e) => bimStore.setViewScale(viewType, viewTargetId, e.target.value as ViewportScale)}
+                        style={{ width: '100%', fontSize: '11px', padding: '5px 8px', fontFamily: 'var(--font-mono)' }}
+                      >
+                        {VIEW_SCALE_OPTIONS.map((sc) => (
+                          <option key={sc} value={sc}>
+                            Escala {sc}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Estilo Visual
+                    </label>
+                    <select
+                      value={viewCfg.visualStyle}
+                      onChange={(e) => bimStore.setViewVisualStyle(viewType, viewTargetId, e.target.value as VisualStyle)}
+                      style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                    >
+                      {VISUAL_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* 2. SUBJACÊNCIA (UNDERLAY — SOMENTE EM PLANTA BAIXA) */}
+                {viewType === 'plan' && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'rgba(56, 189, 248, 0.05)',
+                      border: '1px solid rgba(56, 189, 248, 0.22)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <label style={{ fontSize: '11px', color: 'var(--cad-cyan)', fontWeight: 600 }}>
+                      Subjacência (Underlay — Piso Inferior)
+                    </label>
+                    <select
+                      value={underlayLevelId}
+                      onChange={(e) => bimStore.setUnderlayLevelId(e.target.value)}
+                      style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                    >
+                      <option value="auto">Automático (Pavimento Abaixo)</option>
+                      <option value="none">Nenhum (Ocultar outros pisos)</option>
+                      {levels
+                        .filter((l) => l.id !== activeLevelId)
+                        .map((lvl) => (
+                          <option key={lvl.id} value={lvl.id}>
+                            Referência: {lvl.name} (+{lvl.elevation.toFixed(2)}m)
+                          </option>
+                        ))}
+                    </select>
+                    <span style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.35 }}>
+                      Exibe o pavimento de referência em cinza translúcido como guia ao desenhar pavimentos superiores.
+                    </span>
+                  </div>
+                )}
+
+                {/* 3. EXTENSÕES — REGIÃO DE RECORTE (CROP REGION ESTILO REVIT) */}
+                {is2DView && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'rgba(2, 132, 199, 0.07)',
+                      border: `1px solid ${viewCfg.cropEnabled || viewCfg.cropVisible ? 'rgba(56, 189, 248, 0.5)' : 'var(--border-color)'}`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                        Extensões (Recorte)
+                      </span>
+                      {cropW && cropH && (viewCfg.cropEnabled || viewCfg.cropVisible) && (
+                        <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                          {cropW}×{cropH}m
+                        </span>
+                      )}
+                    </div>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: '11px', color: 'var(--text-main)', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(viewCfg.cropEnabled)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          const box = viewCfg.cropBox || bimStore.computeNaturalViewCropBox(viewType, viewTargetId);
+                          bimStore.updateViewSettings(viewType, viewTargetId, {
+                            cropEnabled: checked,
+                            cropBox: box,
+                            cropVisible: checked ? (viewCfg.cropVisible ?? true) : viewCfg.cropVisible,
+                          });
+                        }}
+                      />
+                      <span>Recortar vista (reflete na Folha/PDF)</span>
+                    </label>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: '11px', color: 'var(--text-main)', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(viewCfg.cropVisible)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          const box = viewCfg.cropBox || bimStore.computeNaturalViewCropBox(viewType, viewTargetId);
+                          bimStore.updateViewSettings(
+                            viewType,
+                            viewTargetId,
+                            {
+                              cropVisible: checked,
+                              cropBox: box,
+                            },
+                            false
+                          );
+                        }}
+                      />
+                      <span>Região de recorte visível (4 alças)</span>
+                    </label>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: '11px', color: 'var(--text-main)', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(viewCfg.annotationCrop)}
+                        disabled={!viewCfg.cropEnabled && !viewCfg.cropVisible}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          bimStore.updateViewSettings(viewType, viewTargetId, {
+                            annotationCrop: checked,
+                            annotationCropOffsetM:
+                              viewCfg.annotationCropOffsetM ?? getDefaultAnnotationCropOffsetM(viewCfg.scale),
+                          });
+                        }}
+                      />
+                      <span style={{ opacity: !viewCfg.cropEnabled && !viewCfg.cropVisible ? 0.55 : 1 }}>
+                        Recorte de anotação (margem p/ cotas)
+                      </span>
+                    </label>
+
+                    {viewCfg.annotationCrop && (viewCfg.cropEnabled || viewCfg.cropVisible) && (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingLeft: 20 }}>
+                        <span style={{ fontSize: '10px', color: 'var(--text-dim)' }}>Margem cotas (m):</span>
+                        <input
+                          type="number"
+                          step="0.25"
+                          min="0.2"
+                          max="8"
+                          value={viewCfg.annotationCropOffsetM ?? getDefaultAnnotationCropOffsetM(viewCfg.scale)}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (isNaN(v) || v < 0.1) return;
+                            bimStore.updateViewSettings(viewType, viewTargetId, { annotationCropOffsetM: v });
+                          }}
+                          style={{ width: 68, fontSize: '11px', fontFamily: 'var(--font-mono)', padding: '2px 6px' }}
+                        />
+                      </div>
+                    )}
+
+                    {(viewCfg.cropEnabled || viewCfg.cropVisible) && (
+                      <button
+                        type="button"
+                        onClick={() => bimStore.resetViewCropBox(viewType, viewTargetId)}
+                        style={{
+                          marginTop: 2,
+                          padding: '5px 8px',
+                          fontSize: '10.5px',
+                          fontWeight: 600,
+                          borderRadius: 5,
+                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                          background: 'rgba(56, 189, 248, 0.1)',
+                          color: '#7dd3fc',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Ajustar Recorte ao Projeto
+                      </button>
+                    )}
+
+                    <span style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.35 }}>
+                      Arraste as 4 alças azuis na vista para escolher exatamente qual parte do projeto aparece na Folha e no PDF.
+                    </span>
+                  </div>
+                )}
+
+                {/* 4. VISIBILIDADE POR CATEGORIA (VG / VV — ESPECÍFICA DESTA VISTA) */}
+                {applicableCategories.length > 0 && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'rgba(15, 23, 42, 0.45)',
+                      border: '1px solid var(--border-color)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                        Visibilidade (VG)
+                      </span>
+                      {hiddenCatCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const resetCats: Record<string, boolean> = {};
+                            applicableCategories.forEach((c) => {
+                              resetCats[c.key] = true;
+                            });
+                            bimStore.updateViewSettings(viewType, viewTargetId, { categoryVisibility: resetCats }, false);
+                          }}
+                          style={{
+                            fontSize: '10px',
+                            color: '#38bdf8',
+                            background: 'transparent',
+                            border: 'none',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          Mostrar todas
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 8px' }}>
+                      {applicableCategories.map((cat) => {
+                        const checked = isCategoryVisibleInView(viewCfg, cat.key);
+                        return (
+                          <label
+                            key={cat.key}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              fontSize: '10.5px',
+                              color: checked ? 'var(--text-main)' : 'var(--text-dim)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                bimStore.toggleViewCategoryVisibility(viewType, viewTargetId, cat.key, e.target.checked)
+                              }
+                            />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {cat.label}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 5. DADOS DE IDENTIDADE — TÍTULO NA FOLHA */}
+                {is2DView && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'rgba(15, 23, 42, 0.45)',
+                      border: '1px solid var(--border-color)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <span style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                      Dados de Identidade
+                    </span>
+                    <div>
+                      <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                        Título na Folha (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={defaultViewTitle.toUpperCase()}
+                        value={viewCfg.titleOnSheet || ''}
+                        onChange={(e) =>
+                          bimStore.updateViewSettings(
+                            viewType,
+                            viewTargetId,
+                            { titleOnSheet: e.target.value },
+                            false
+                          )
+                        }
+                        style={{ width: '100%', fontSize: '11px', padding: '5px 8px' }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Restrições Verticais Reais (Base Offset + Top Constraint + Top Offset) para Parede e Pilar */}
           {(currentCategory === 'wall' || currentCategory === 'column') && (() => {

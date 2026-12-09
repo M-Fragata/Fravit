@@ -1,4 +1,12 @@
-import type { ViewportScale, ViewportType, ViewSettings, ViewVisibilityOverride, VisualStyle } from '../types';
+import type {
+  CropBox2D,
+  ViewCategoryKey,
+  ViewportScale,
+  ViewportType,
+  ViewSettings,
+  ViewVisibilityOverride,
+  VisualStyle,
+} from '../types';
 
 export interface VisualStyleOption {
   id: VisualStyle;
@@ -42,6 +50,109 @@ export const VISUAL_STYLE_OPTIONS: VisualStyleOption[] = [
 
 export const VIEW_SCALE_OPTIONS: ViewportScale[] = ['1:25', '1:50', '1:100', '1:200'];
 
+export interface ViewCategoryOption {
+  key: ViewCategoryKey;
+  label: string;
+  views: ViewportType[];
+}
+
+export const VIEW_CATEGORY_OPTIONS: ViewCategoryOption[] = [
+  { key: 'blocks', label: 'Mobiliário / Blocos', views: ['plan', 'sitePlan'] },
+  { key: 'dimensions', label: 'Cotas', views: ['plan', 'section', 'sitePlan'] },
+  { key: 'openingTags', label: 'Tags de Esquadrias', views: ['plan'] },
+  { key: 'spotElevations', label: 'Cotas de Nível', views: ['plan', 'section'] },
+  { key: 'rooms', label: 'Ambientes (Nomes/m²)', views: ['plan', 'section'] },
+  { key: 'hatches', label: 'Hachuras', views: ['plan'] },
+  { key: 'sections', label: 'Linhas de Corte', views: ['plan'] },
+  { key: 'lowerRoofs', label: 'Telhados Inferiores', views: ['plan'] },
+  { key: 'textNotes', label: 'Textos Livres', views: ['plan', 'sitePlan'] },
+];
+
+export function isCategoryVisibleInView(
+  cfg: ViewSettings | undefined,
+  category: ViewCategoryKey
+): boolean {
+  if (!cfg?.categoryVisibility) return true;
+  return cfg.categoryVisibility[category] !== false;
+}
+
+export function getDefaultAnnotationCropOffsetM(scale: ViewportScale): number {
+  switch (scale) {
+    case '1:25':
+      return 0.75;
+    case '1:50':
+      return 1.25;
+    case '1:100':
+      return 2.1;
+    case '1:200':
+      return 3.6;
+    default:
+      return 1.25;
+  }
+}
+
+export function getAnnotationCropBox(
+  cropBox: CropBox2D,
+  scale: ViewportScale,
+  annotationCrop?: boolean,
+  offsetM?: number
+): CropBox2D {
+  if (!annotationCrop) return cropBox;
+  const pad = Math.max(0.1, offsetM ?? getDefaultAnnotationCropOffsetM(scale));
+  return {
+    minX: cropBox.minX - pad,
+    maxX: cropBox.maxX + pad,
+    minY: cropBox.minY - pad,
+    maxY: cropBox.maxY + pad,
+  };
+}
+
+export function normalizeCropBox(box: CropBox2D, minSpan = 1.0): CropBox2D {
+  let minX = Math.min(box.minX, box.maxX);
+  let maxX = Math.max(box.minX, box.maxX);
+  let minY = Math.min(box.minY, box.maxY);
+  let maxY = Math.max(box.minY, box.maxY);
+  if (maxX - minX < minSpan) {
+    const cx = (minX + maxX) / 2;
+    minX = cx - minSpan / 2;
+    maxX = cx + minSpan / 2;
+  }
+  if (maxY - minY < minSpan) {
+    const cy = (minY + maxY) / 2;
+    minY = cy - minSpan / 2;
+    maxY = cy + minSpan / 2;
+  }
+  return {
+    minX: Number(minX.toFixed(3)),
+    maxX: Number(maxX.toFixed(3)),
+    minY: Number(minY.toFixed(3)),
+    maxY: Number(maxY.toFixed(3)),
+  };
+}
+
+export function resolveCroppedBounds<
+  T extends { minX: number; maxX: number; minY: number; maxY: number; widthM: number; heightM: number; cx: number; cy: number }
+>(naturalBounds: T, cfg: ViewSettings | undefined): T {
+  if (!cfg?.cropEnabled || !cfg.cropBox) return naturalBounds;
+  const b = normalizeCropBox(cfg.cropBox, 0.5);
+  const eff = cfg.annotationCrop
+    ? getAnnotationCropBox(b, cfg.scale, true, cfg.annotationCropOffsetM)
+    : b;
+  const widthM = Math.max(0.5, eff.maxX - eff.minX);
+  const heightM = Math.max(0.5, eff.maxY - eff.minY);
+  return {
+    ...naturalBounds,
+    minX: eff.minX,
+    maxX: eff.maxX,
+    minY: eff.minY,
+    maxY: eff.maxY,
+    widthM,
+    heightM,
+    cx: (eff.minX + eff.maxX) / 2,
+    cy: (eff.minY + eff.maxY) / 2,
+  };
+}
+
 export function getViewKey(type: ViewportType, targetId?: string): string {
   if (type === '3d') return '3d';
   if (type === 'sitePlan') return 'sitePlan';
@@ -69,6 +180,7 @@ export function resolveViewSettings(
   const found = viewSettings?.[key];
   if (!found) return defaults;
   return {
+    ...found,
     scale: found.scale || defaults.scale,
     visualStyle: found.visualStyle || defaults.visualStyle,
   };

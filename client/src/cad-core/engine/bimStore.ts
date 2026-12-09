@@ -60,7 +60,13 @@ import {
 } from '../geometry/wallConnections';
 import { syncDimensionsWithWalls } from '../geometry/associativeDimensions';
 import { DEFAULT_PROJECT_INFO } from '../geometry/urbanMetrics';
-import { getViewKey, resolveViewSettings } from '../geometry/viewDisplay';
+import {
+  getViewKey,
+  resolveViewSettings,
+  resolveCroppedBounds,
+  normalizeCropBox,
+} from '../geometry/viewDisplay';
+import type { CropBox2D, ViewCategoryKey } from '../types';
 import {
   translateElement,
   rotateElement,
@@ -556,56 +562,136 @@ export const bimStore = {
   },
 
   /**
-   * Altera a escala de uma vista (Planta, Corte, Fachada ou Situação) e sincroniza bidirecionalmente
-   * todas as viewports dessa vista já inseridas nas Pranchas (atualizando escala + tamanho proporcional).
+   * Calcula o retângulo natural (CropBox2D em metros) envolvendo todo o conteúdo de uma vista 2D,
+   * usado ao ligar "Recortar vista" / "Região de recorte visível" pela primeira vez ou ao clicar "Ajustar ao Projeto".
    */
-  setViewScale: (type: ViewportType, targetId: string | undefined, scale: ViewportScale) => {
-    const key = getViewKey(type, targetId);
-    const prev = resolveViewSettings(currentState.viewSettings, type, targetId);
+  computeNaturalViewCropBox: (type: ViewportType, targetId?: string): CropBox2D => {
+    const resolvedTarget = type === 'plan' ? targetId || currentState.levels[0]?.id : targetId;
+    if (type === 'plan') {
+      const b = computePlanBounds(currentState.elements, resolvedTarget, currentState.levels);
+      return normalizeCropBox({ minX: b.minX - 0.6, maxX: b.maxX + 0.6, minY: b.minY - 0.6, maxY: b.maxY + 0.6 });
+    }
+    if (type === 'section' || type === 'elevation') {
+      const p = computeOrthoViewProjection(type, resolvedTarget, currentState.elements, currentState.levels);
+      return normalizeCropBox({
+        minX: p.bounds.minU - 0.8,
+        maxX: p.bounds.maxU + 0.8,
+        minY: p.bounds.minZ - 0.6,
+        maxY: p.bounds.maxZ + 0.8,
+      });
+    }
+    if (type === 'sitePlan') {
+      const sp = computeSitePlanData(
+        currentState.elements,
+        currentState.levels,
+        currentState.viewVisibility,
+        false
+      );
+      return normalizeCropBox({
+        minX: sp.bounds.minX - 1.2,
+        maxX: sp.bounds.maxX + 1.2,
+        minY: sp.bounds.minY - 1.2,
+        maxY: sp.bounds.maxY + 1.2,
+      });
+    }
+    return { minX: -8, maxX: 8, minY: -6, maxY: 6 };
+  },
+
+  /**
+   * Atualiza configurações de uma vista (escala, estilo visual, Região de Recorte, VG por categoria, Título na Folha)
+   * e sincroniza automaticamente o tamanho das viewports correspondentes nas Pranchas.
+   */
+  updateViewSettings: (
+    type: ViewportType,
+    targetId: string | undefined,
+    patch: Partial<ViewSettings>,
+    syncSheetViewports = true
+  ) => {
+    const resolvedTarget = type === 'plan' ? targetId || currentState.levels[0]?.id : targetId;
+    const key = getViewKey(type, resolvedTarget);
+    const prev = resolveViewSettings(currentState.viewSettings, type, resolvedTarget);
+    const merged: ViewSettings = {
+      ...prev,
+      ...patch,
+      categoryVisibility: patch.categoryVisibility
+        ? { ...(prev.categoryVisibility || {}), ...patch.categoryVisibility }
+        : prev.categoryVisibility,
+    };
+    if (merged.cropBox) {
+      merged.cropBox = normalizeCropBox(merged.cropBox, 1.0);
+    }
+
     const nextViewSettings: Record<string, ViewSettings> = {
       ...currentState.viewSettings,
-      [key]: { ...prev, scale },
+      [key]: merged,
     };
 
-    // Sincronizar automaticamente todas as viewports nas Pranchas ligadas a esta vista
-    const nextSheets = currentState.sheets.map((sheet) => {
-      let changed = false;
-      const nextViewports = (sheet.viewports || []).map((vp) => {
-        const vpTarget = vp.type === 'plan' ? vp.targetId || currentState.levels[0]?.id : vp.targetId;
-        const resolvedTarget = type === 'plan' ? targetId || currentState.levels[0]?.id : targetId;
-        if (vp.type === type && getViewKey(vp.type, vpTarget) === getViewKey(type, resolvedTarget)) {
-          changed = true;
-          let widthM = 12;
-          let heightM = 8;
-          if (vp.type === 'plan') {
-            const b = computePlanBounds(currentState.elements, vpTarget, currentState.levels);
-            widthM = b.widthM;
-            heightM = b.heightM;
-          } else if (vp.type === 'section' || vp.type === 'elevation') {
-            const p = computeOrthoViewProjection(vp.type, vpTarget, currentState.elements, currentState.levels);
-            widthM = p.bounds.widthM;
-            heightM = p.bounds.heightM;
-          } else if (vp.type === 'sitePlan') {
-            const sp = computeSitePlanData(currentState.elements, currentState.levels);
-            widthM = sp.bounds.widthM;
-            heightM = sp.bounds.heightM;
-          }
-          const { width: nextW, height: nextH } = computeViewportSizeMm(widthM, heightM, scale, 16);
-          const cx = vp.x + vp.width / 2;
-          const cy = vp.y + vp.height / 2;
-          return {
-            ...vp,
-            scale,
-            width: nextW,
-            height: nextH,
-            x: Math.max(2, Math.round(cx - nextW / 2)),
-            y: Math.max(2, Math.round(cy - nextH / 2)),
-          };
-        }
-        return vp;
-      });
-      return changed ? { ...sheet, viewports: nextViewports } : sheet;
-    });
+    const shouldSyncSheets =
+      syncSheetViewports &&
+      (patch.scale !== undefined ||
+        patch.cropEnabled !== undefined ||
+        patch.cropBox !== undefined ||
+        patch.annotationCrop !== undefined ||
+        patch.annotationCropOffsetM !== undefined);
+
+    const nextSheets = shouldSyncSheets
+      ? currentState.sheets.map((sheet) => {
+          let changed = false;
+          const nextViewports = (sheet.viewports || []).map((vp) => {
+            const vpTarget = vp.type === 'plan' ? vp.targetId || currentState.levels[0]?.id : vp.targetId;
+            if (vp.type === type && getViewKey(vp.type, vpTarget) === key) {
+              changed = true;
+              let widthM = 12;
+              let heightM = 8;
+              if (vp.type === 'plan') {
+                const nat = computePlanBounds(currentState.elements, vpTarget, currentState.levels);
+                const eff = resolveCroppedBounds(nat, merged);
+                widthM = eff.widthM;
+                heightM = eff.heightM;
+              } else if (vp.type === 'section' || vp.type === 'elevation') {
+                const p = computeOrthoViewProjection(vp.type, vpTarget, currentState.elements, currentState.levels);
+                const nat = {
+                  minX: p.bounds.minU,
+                  maxX: p.bounds.maxU,
+                  minY: p.bounds.minZ,
+                  maxY: p.bounds.maxZ,
+                  widthM: p.bounds.widthM,
+                  heightM: p.bounds.heightM,
+                  cx: (p.bounds.minU + p.bounds.maxU) / 2,
+                  cy: (p.bounds.minZ + p.bounds.maxZ) / 2,
+                };
+                const eff = resolveCroppedBounds(nat, merged);
+                widthM = eff.widthM;
+                heightM = eff.heightM;
+              } else if (vp.type === 'sitePlan') {
+                const sp = computeSitePlanData(
+                  currentState.elements,
+                  currentState.levels,
+                  currentState.viewVisibility,
+                  false
+                );
+                const eff = resolveCroppedBounds(sp.bounds, merged);
+                widthM = eff.widthM;
+                heightM = eff.heightM;
+              }
+              const padMm = merged.cropEnabled ? 4 : 16;
+              const { width: nextW, height: nextH } = computeViewportSizeMm(widthM, heightM, merged.scale, padMm);
+              const cx = vp.x + vp.width / 2;
+              const cy = vp.y + vp.height / 2;
+              return {
+                ...vp,
+                scale: merged.scale,
+                width: nextW,
+                height: nextH,
+                x: Math.max(2, Math.round(cx - nextW / 2)),
+                y: Math.max(2, Math.round(cy - nextH / 2)),
+              };
+            }
+            return vp;
+          });
+          return changed ? { ...sheet, viewports: nextViewports } : sheet;
+        })
+      : currentState.sheets;
 
     currentState = {
       ...currentState,
@@ -615,21 +701,34 @@ export const bimStore = {
     emitChange();
   },
 
+  toggleViewCategoryVisibility: (
+    type: ViewportType,
+    targetId: string | undefined,
+    category: ViewCategoryKey,
+    visible: boolean
+  ) => {
+    bimStore.updateViewSettings(type, targetId, { categoryVisibility: { [category]: visible } }, false);
+  },
+
+  resetViewCropBox: (type: ViewportType, targetId?: string) => {
+    const box = bimStore.computeNaturalViewCropBox(type, targetId);
+    bimStore.updateViewSettings(type, targetId, { cropBox: box }, true);
+  },
+
+  /**
+   * Altera a escala de uma vista (Planta, Corte, Fachada ou Situação) e sincroniza bidirecionalmente
+   * todas as viewports dessa vista já inseridas nas Pranchas (atualizando escala + tamanho proporcional).
+   */
+  setViewScale: (type: ViewportType, targetId: string | undefined, scale: ViewportScale) => {
+    bimStore.updateViewSettings(type, targetId, { scale }, true);
+  },
+
   /**
    * Altera o Estilo Visual (Revit: Estrutura de Arame, Linha Oculta, Sombreado, Cores Consistentes, Realista)
    * de uma vista específica — refletindo imediatamente na vista, na Prancha e no PDF 1:1.
    */
   setViewVisualStyle: (type: ViewportType, targetId: string | undefined, visualStyle: VisualStyle) => {
-    const key = getViewKey(type, targetId);
-    const prev = resolveViewSettings(currentState.viewSettings, type, targetId);
-    currentState = {
-      ...currentState,
-      viewSettings: {
-        ...currentState.viewSettings,
-        [key]: { ...prev, visualStyle },
-      },
-    };
-    emitChange();
+    bimStore.updateViewSettings(type, targetId, { visualStyle }, false);
   },
 
   updateProjectInfo: (patch: Partial<ProjectInfo>, syncToSheets = true) => {

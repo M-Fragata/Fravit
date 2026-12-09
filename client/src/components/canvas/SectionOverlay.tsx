@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
-import type { Point2D, DimensionElement, SpotElevationElement } from '../../cad-core/types';
+import type { Point2D, DimensionElement, SpotElevationElement, CropBox2D } from '../../cad-core/types';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
 import { drawSpotElevation2D, formatElevationNBR } from '../../cad-core/geometry/annotations2D';
 import { computeOrthoViewProjection } from '../../cad-core/geometry/sheetProjection';
@@ -8,6 +8,9 @@ import {
   resolveViewSettings,
   PAPER_MM_SPEC,
   paperMmToPx,
+  isCategoryVisibleInView,
+  getAnnotationCropBox,
+  normalizeCropBox,
 } from '../../cad-core/geometry/viewDisplay';
 
 interface SectionOverlayProps {
@@ -69,11 +72,16 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
     label?: string;
   } | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [hoveredCropEdge, setHoveredCropEdge] = useState<'left' | 'right' | 'top' | 'bottom' | null>(null);
 
   const rawMousePosRef = useRef<{ x: number; y: number }>({ x: -100, y: -100 });
   const isDraggingPanRef = useRef<boolean>(false);
   const startDragMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lastMiddleClickRef = useRef<number>(0);
+  const cropDragRef = useRef<{
+    edge: 'left' | 'right' | 'top' | 'bottom';
+    currentBox: CropBox2D;
+  } | null>(null);
 
   // 1. Manter dimensões do Canvas sincronizadas com o container
   useEffect(() => {
@@ -218,13 +226,31 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
       // Escala real de papel no Corte (padrão Revit): cresce no zoom in e encolhe no zoom out junto com a edificação!
       const pxPerMm = paperMmToPx(1, secViewCfg.scale, zoomRef.current);
 
+      const showSecRooms = isCategoryVisibleInView(secViewCfg, 'rooms');
+      const showSecSpots = isCategoryVisibleInView(secViewCfg, 'spotElevations');
+      const showSecDims = isCategoryVisibleInView(secViewCfg, 'dimensions');
+      const cropBox = secViewCfg.cropBox;
+      const isCropActive = Boolean(secViewCfg.cropEnabled && cropBox);
+      const annotBox = cropBox
+        ? getAnnotationCropBox(cropBox, secViewCfg.scale, secViewCfg.annotationCrop, secViewCfg.annotationCropOffsetM)
+        : null;
+
+      if (isCropActive && annotBox) {
+        const tl = sectionToScreen(annotBox.minX, annotBox.maxY);
+        const br = sectionToScreen(annotBox.maxX, annotBox.minY);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+        ctx.clip();
+      }
+
       // ==========================================
       // A0. Tags de Ambientes cortados pela Linha de Corte (texto limpo sem caixinha)
       // ==========================================
       const titleFs = PAPER_MM_SPEC.sectionRoomTitleFont * pxPerMm;
       const areaFs = PAPER_MM_SPEC.sectionRoomAreaFont * pxPerMm;
       const lineGap = PAPER_MM_SPEC.sectionRoomLineGap * pxPerMm;
-      if (titleFs >= 1.8) {
+      if (showSecRooms && titleFs >= 1.8) {
         sectionAnnotations.roomTags.forEach((rt) => {
           const sc = sectionToScreen(rt.u, rt.z);
           const title = rt.name.toUpperCase();
@@ -247,21 +273,25 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
       // ==========================================
       // A1. Cotas de Nível no Corte (Spot Elevations NBR 6492 — escala real de papel)
       // ==========================================
-      sectionAnnotations.spotElevations.forEach((sp) => {
-        drawSpotElevation2D(ctx, { x: sp.u, y: sp.z }, sp.elevation, sectionToScreen, {
-          selected: selectedElementIds.includes(sp.id),
-          label: sp.label,
-          pxPerMm,
-          paperMode: secIsMono,
+      if (showSecSpots) {
+        sectionAnnotations.spotElevations.forEach((sp) => {
+          drawSpotElevation2D(ctx, { x: sp.u, y: sp.z }, sp.elevation, sectionToScreen, {
+            selected: selectedElementIds.includes(sp.id),
+            label: sp.label,
+            pxPerMm,
+            paperMode: secIsMono,
+          });
         });
-      });
+      }
 
       // ==========================================
       // A2. Cotas Técnicas do Corte Salvas (verticais, horizontais e inclinadas — escala real de papel!)
       // ==========================================
-      const secDimensions = elements.dimensions.filter(
-        (d) => d.view === 'section' && (!d.sectionId || d.sectionId === currentSection.id)
-      );
+      const secDimensions = showSecDims
+        ? elements.dimensions.filter(
+            (d) => d.view === 'section' && (!d.sectionId || d.sectionId === currentSection.id)
+          )
+        : [];
 
       secDimensions.forEach((dim, dimIdx) => {
         const p1Screen = sectionToScreen(dim.start.x, dim.start.y);
@@ -287,6 +317,50 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           staggerIndex: dimIdx,
         });
       });
+
+      if (isCropActive && annotBox) {
+        ctx.restore();
+      }
+
+      // Moldura da Região de Recorte no Corte + 4 alças azuis arrastáveis
+      if (secViewCfg.cropVisible && cropBox) {
+        const tl = sectionToScreen(cropBox.minX, cropBox.maxY);
+        const br = sectionToScreen(cropBox.maxX, cropBox.minY);
+        ctx.save();
+        if (secViewCfg.annotationCrop && annotBox) {
+          const atl = sectionToScreen(annotBox.minX, annotBox.maxY);
+          const abr = sectionToScreen(annotBox.maxX, annotBox.minY);
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = secIsMono ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.55)';
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(atl.x, atl.y, abr.x - atl.x, abr.y - atl.y);
+          ctx.setLineDash([]);
+        }
+        const isInteracting = Boolean(cropDragRef.current || hoveredCropEdge);
+        ctx.strokeStyle = isInteracting ? '#0284c7' : secIsMono ? '#0f172a' : '#38bdf8';
+        ctx.lineWidth = isInteracting ? 2.0 : 1.4;
+        ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+
+        const midU = (cropBox.minX + cropBox.maxX) / 2;
+        const midZ = (cropBox.minY + cropBox.maxY) / 2;
+        const handles = [
+          { edge: 'left' as const, pt: sectionToScreen(cropBox.minX, midZ) },
+          { edge: 'right' as const, pt: sectionToScreen(cropBox.maxX, midZ) },
+          { edge: 'top' as const, pt: sectionToScreen(midU, cropBox.maxY) },
+          { edge: 'bottom' as const, pt: sectionToScreen(midU, cropBox.minY) },
+        ];
+        handles.forEach((h) => {
+          const isHot = hoveredCropEdge === h.edge || cropDragRef.current?.edge === h.edge;
+          ctx.fillStyle = isHot ? '#38bdf8' : '#2563eb';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(h.pt.x, h.pt.y, isHot ? 6.2 : 4.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        });
+        ctx.restore();
+      }
 
       // ==========================================
       // B. Preview Interativo da Ferramenta Cota (DI) ou Cota de Nível (EL)
@@ -416,6 +490,13 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
     selectedElementIds,
     secViewCfg.scale,
     secIsMono,
+    secViewCfg.cropEnabled,
+    secViewCfg.cropVisible,
+    secViewCfg.cropBox,
+    secViewCfg.annotationCrop,
+    secViewCfg.annotationCropOffsetM,
+    secViewCfg.categoryVisibility,
+    hoveredCropEdge,
     activeTool,
     secDimP1,
     secDimP2,
@@ -458,6 +539,47 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
     }
 
     const { u, z } = screenToSection(sx, sy);
+
+    // Arraste das 4 alças azuis da Região de Recorte no Corte
+    if (cropDragRef.current && currentSection) {
+      const cd = cropDragRef.current;
+      const minSpan = 1.0;
+      const nextBox: CropBox2D = { ...cd.currentBox };
+      if (cd.edge === 'left') nextBox.minX = Math.min(nextBox.maxX - minSpan, u);
+      else if (cd.edge === 'right') nextBox.maxX = Math.max(nextBox.minX + minSpan, u);
+      else if (cd.edge === 'top') nextBox.maxY = Math.max(nextBox.minY + minSpan, z);
+      else if (cd.edge === 'bottom') nextBox.minY = Math.min(nextBox.maxY - minSpan, z);
+      const norm = normalizeCropBox(nextBox, minSpan);
+      cropDragRef.current = { edge: cd.edge, currentBox: norm };
+      bimStore.updateViewSettings('section', currentSection.id, { cropBox: norm }, false);
+      triggerRender();
+      return;
+    }
+
+    if (secViewCfg.cropVisible && secViewCfg.cropBox) {
+      const cb = secViewCfg.cropBox;
+      const midU = (cb.minX + cb.maxX) / 2;
+      const midZ = (cb.minY + cb.maxY) / 2;
+      const handles = [
+        { edge: 'left' as const, pt: sectionToScreen(cb.minX, midZ) },
+        { edge: 'right' as const, pt: sectionToScreen(cb.maxX, midZ) },
+        { edge: 'top' as const, pt: sectionToScreen(midU, cb.maxY) },
+        { edge: 'bottom' as const, pt: sectionToScreen(midU, cb.minY) },
+      ];
+      let foundEdge: 'left' | 'right' | 'top' | 'bottom' | null = null;
+      for (const h of handles) {
+        if (Math.hypot(sx - h.pt.x, sy - h.pt.y) <= 11) {
+          foundEdge = h.edge;
+          break;
+        }
+      }
+      if (foundEdge !== hoveredCropEdge) {
+        setHoveredCropEdge(foundEdge);
+      }
+    } else if (hoveredCropEdge !== null) {
+      setHoveredCropEdge(null);
+    }
+
     if (onCursorMove) {
       onCursorMove({ x: u, y: z });
     }
@@ -535,8 +657,33 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
       return;
     }
 
-    // 3. Clique Esquerdo (0): Cota de Nível (EL), Cotagem (DI) ou Seleção de Anotações e Elementos 3D
+    // 3. Clique Esquerdo (0): Alças da Região de Recorte, Cota de Nível (EL), Cotagem (DI) ou Seleção
     if (e.button === 0) {
+      if (secViewCfg.cropVisible && secViewCfg.cropBox && canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        const cb = secViewCfg.cropBox;
+        const midU = (cb.minX + cb.maxX) / 2;
+        const midZ = (cb.minY + cb.maxY) / 2;
+        const handles = [
+          { edge: 'left' as const, pt: sectionToScreen(cb.minX, midZ) },
+          { edge: 'right' as const, pt: sectionToScreen(cb.maxX, midZ) },
+          { edge: 'top' as const, pt: sectionToScreen(midU, cb.maxY) },
+          { edge: 'bottom' as const, pt: sectionToScreen(midU, cb.minY) },
+        ];
+        for (const h of handles) {
+          if (Math.hypot(cx - h.pt.x, cy - h.pt.y) <= 11) {
+            e.preventDefault();
+            cropDragRef.current = { edge: h.edge, currentBox: { ...cb } };
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            return;
+          }
+        }
+      }
+
       if (activeTool === 'spotElevation' && currentSection) {
         const snapped = currentSectionSnap?.point;
         if (!snapped) return;
@@ -661,6 +808,16 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.stopPropagation();
+    if (cropDragRef.current && currentSection) {
+      const finalBox = cropDragRef.current.currentBox;
+      cropDragRef.current = null;
+      bimStore.updateViewSettings('section', currentSection.id, { cropBox: finalBox }, true);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+      triggerRender();
+      return;
+    }
     stopPan();
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -695,9 +852,13 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
         pointerEvents: 'auto',
         cursor: isPanning
           ? 'grabbing'
-          : activeTool === 'dimension' || activeTool === 'spotElevation'
-            ? 'crosshair'
-            : 'default',
+          : hoveredCropEdge === 'left' || hoveredCropEdge === 'right'
+            ? 'ew-resize'
+            : hoveredCropEdge === 'top' || hoveredCropEdge === 'bottom'
+              ? 'ns-resize'
+              : activeTool === 'dimension' || activeTool === 'spotElevation'
+                ? 'crosshair'
+                : 'default',
       }}
       onContextMenu={(e) => {
         e.preventDefault();

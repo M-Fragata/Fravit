@@ -54,6 +54,9 @@ import {
   getViewVisibilityKey,
   resolveElementViewVisibility,
   isElementForceShownInView,
+  isCategoryVisibleInView,
+  getAnnotationCropBox,
+  resolveCroppedBounds,
 } from '../cad-core/geometry/viewDisplay';
 
 const PDF_DOOR_CAT_LABELS: Record<string, string> = {
@@ -336,34 +339,59 @@ export const pdfExportService = {
       const vpH = vp.height || 220;
       const mmPerMeter = SCALE_RATIOS[vp.scale] || 20;
       const normalizedTarget = vp.type === 'plan' ? vp.targetId || levels[0]?.id : vp.targetId;
-      const vpStyle = resolveViewSettings(viewSettings, vp.type, normalizedTarget).visualStyle;
+      const vpCfg = resolveViewSettings(viewSettings, vp.type, normalizedTarget);
+      const vpStyle = vpCfg.visualStyle;
       const isWire = vpStyle === 'wireframe';
       const isHidden = vpStyle === 'hiddenLine';
       const isColored = !isWire && !isHidden;
+      const vpCropBox = vpCfg.cropBox;
+      const vpCropActive = Boolean(vpCfg.cropEnabled && vpCropBox);
+      const vpAnnotCropBox = vpCropBox
+        ? getAnnotationCropBox(vpCropBox, vpCfg.scale, vpCfg.annotationCrop, vpCfg.annotationCropOffsetM)
+        : null;
 
-      // Moldura da Viewport (tracejado fino de referência)
-      doc.setDrawColor(210, 215, 220);
-      doc.setLineWidth(0.15);
-      doc.setLineDashPattern([2, 2], 0);
-      doc.rect(vpX, vpY, vpW, vpH);
-      doc.setLineDashPattern([], 0);
+      const pushPdfBoxClip = (origX: number, origY: number, box: { minX: number; maxX: number; minY: number; maxY: number }) => {
+        doc.saveGraphicsState();
+        doc.rect(
+          origX + box.minX * mmPerMeter,
+          origY - box.maxY * mmPerMeter,
+          Math.max(0.5, (box.maxX - box.minX) * mmPerMeter),
+          Math.max(0.5, (box.maxY - box.minY) * mmPerMeter),
+          null as any
+        );
+        doc.clip();
+        doc.discardPath();
+      };
 
-      // Recorte (clip) fiel ao crop da viewport no PDF
+      let vpCropOrigin: { x: number; y: number } | null = null;
+
+      // Recorte (clip) fiel ao crop da viewport no PDF (sem moldura quando Região de recorte visível estiver desmarcada)
       doc.saveGraphicsState();
       doc.rect(vpX, vpY, vpW, vpH, null as any);
       doc.clip();
       doc.discardPath();
 
-      // Desenho dos Elementos da Planta Baixa na Escala (Auto-centralizado no bounding box real do nível)
+      // Desenho dos Elementos da Planta Baixa na Escala (Auto-centralizado no bounding box real ou recortado)
       if (vp.type === 'plan') {
         const vpLevelId = vp.targetId || levels[0]?.id;
-        const planBounds = computePlanBounds(elements, vpLevelId, levels);
+        const planBounds = resolveCroppedBounds(computePlanBounds(elements, vpLevelId, levels), vpCfg);
         const centerX = vpX + vpW / 2 - planBounds.cx * mmPerMeter;
         const centerY = vpY + vpH / 2 + planBounds.cy * mmPerMeter;
+        vpCropOrigin = { x: centerX, y: centerY };
         const planVisKey = getViewVisibilityKey('plan', vpLevelId);
         const keepInVp = (id: string, defVis: boolean) =>
           resolveElementViewVisibility(id, planVisKey, viewVisibility, defVis);
         const matchLvl = (lvlId?: string) => !vpLevelId || !lvlId || lvlId === vpLevelId;
+        const showVpBlocks = isCategoryVisibleInView(vpCfg, 'blocks');
+        const showVpDims = isCategoryVisibleInView(vpCfg, 'dimensions');
+        const showVpOpeningTags = showOpeningTags && isCategoryVisibleInView(vpCfg, 'openingTags');
+        const showVpSpots = isCategoryVisibleInView(vpCfg, 'spotElevations');
+        const showVpRooms = isCategoryVisibleInView(vpCfg, 'rooms');
+        const showVpHatches = isCategoryVisibleInView(vpCfg, 'hatches');
+        const showVpSections = isCategoryVisibleInView(vpCfg, 'sections');
+        const showVpLowerRoofs = isCategoryVisibleInView(vpCfg, 'lowerRoofs');
+        const showVpTextNotes = isCategoryVisibleInView(vpCfg, 'textNotes');
+
         const vpWalls = elements.walls.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
         const vpDoors = elements.doors.filter((d) => keepInVp(d.id, matchLvl(d.levelId)));
         const vpWindows = elements.windows.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
@@ -373,30 +401,46 @@ export const pdfExportService = {
         const vpStairs = (elements.stairs || []).filter((s) =>
           keepInVp(s.id, matchLvl(s.levelId) || (Boolean(vpLevelId) && s.topLevelId === vpLevelId))
         );
-        const vpDims = elements.dimensions.filter((d) =>
-          keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
-        );
-        const vpRooms = elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)));
-        const vpBlocks = (elements.blocks || []).filter((b) =>
-          keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
-        );
-        const vpFilledRegions = (elements.filledRegions || []).filter((fr) => keepInVp(fr.id, matchLvl(fr.levelId)));
+        const vpDims = showVpDims
+          ? elements.dimensions.filter((d) =>
+              keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
+            )
+          : [];
+        const vpRooms = showVpRooms
+          ? elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)))
+          : [];
+        const vpBlocks = showVpBlocks
+          ? (elements.blocks || []).filter((b) =>
+              keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
+            )
+          : [];
+        const vpFilledRegions = showVpHatches
+          ? (elements.filledRegions || []).filter((fr) => keepInVp(fr.id, matchLvl(fr.levelId)))
+          : [];
         const vpDetailLines = (elements.detailLines || []).filter((dl) => keepInVp(dl.id, matchLvl(dl.levelId)));
-        const vpSpotElevations = (elements.spotElevations || []).filter((sp) =>
-          keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
-        );
-        const vpTextNotes = (elements.textNotes || []).filter((tn) =>
-          keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
-        );
+        const vpSpotElevations = showVpSpots
+          ? (elements.spotElevations || []).filter((sp) =>
+              keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
+            )
+          : [];
+        const vpTextNotes = showVpTextNotes
+          ? (elements.textNotes || []).filter((tn) =>
+              keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
+            )
+          : [];
         const defaultLowerRoofIds = new Set(
           getLowerLevelRoofsVisibleInPlan(elements.roofs || [], levels, vpLevelId).map((r) => r.id)
         );
-        const vpLowerRoofs = (elements.roofs || []).filter((rf) =>
-          keepInVp(rf.id, defaultLowerRoofIds.has(rf.id))
-        );
+        const vpLowerRoofs = showVpLowerRoofs
+          ? (elements.roofs || []).filter((rf) => keepInVp(rf.id, defaultLowerRoofIds.has(rf.id)))
+          : [];
         const vpForcedNorthArrows = (elements.northArrows || []).filter((na) =>
           isElementForceShownInView(na.id, planVisKey, viewVisibility)
         );
+
+        if (vpCropActive && vpCropBox) {
+          pushPdfBoxClip(centerX, centerY, vpCropBox);
+        }
 
         // Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso no 2º piso)
         vpLowerRoofs.forEach((rf) => {
@@ -449,7 +493,7 @@ export const pdfExportService = {
         // Hachuras Vetoriais reais em Pisos e Regiões Preenchidas (recortadas ao polígono)
         if (!isWire) {
           vpFloors.forEach((fl) => {
-            if (fl.polygon.length < 3 || !fl.hatchPattern || fl.hatchPattern === 'none') return;
+            if (!showVpHatches || fl.polygon.length < 3 || !fl.hatchPattern || fl.hatchPattern === 'none') return;
             const segs = generateClippedHatchSegments(fl.polygon, fl.hatchPattern, fl.hatchSpacing || 0.45, 260);
             if (isColored && fl.hatchPattern === 'grass') doc.setDrawColor(34, 150, 70);
             else doc.setDrawColor(145, 155, 168);
@@ -775,7 +819,7 @@ export const pdfExportService = {
             );
           }
 
-          if (showOpeningTags && door.showTag !== false) {
+          if (showVpOpeningTags && door.showTag !== false) {
             const frac = formatOpeningFractionTag(door.width, door.height, undefined, undefined);
             const tagWorld = computeDoorTagWorldPos(door, host) ?? {
               x: doorCx + nx * facing * (door.width * 0.44),
@@ -840,7 +884,7 @@ export const pdfExportService = {
           doc.line(p1X, p1Y, p2X, p2Y);
           doc.setLineDashPattern([], 0);
 
-          if (showOpeningTags && win.showTag !== false) {
+          if (showVpOpeningTags && win.showTag !== false) {
             const frac = formatOpeningFractionTag(
               win.width,
               win.height,
@@ -880,6 +924,14 @@ export const pdfExportService = {
             }
           }
         });
+
+        // Fecha recorte de Modelo e abre recorte de Anotação para Cotas, Ambientes, Cotas de Nível, Textos e Cortes
+        if (vpCropActive && vpCropBox) {
+          doc.restoreGraphicsState();
+        }
+        if (vpCropActive && vpAnnotCropBox) {
+          pushPdfBoxClip(centerX, centerY, vpAnnotCropBox);
+        }
 
         // Cotas no Padrão Revit (calibração ABNT NBR: 2.0mm + linhas de chamada + ticks 45° + anti-sobreposição em 0.15)
         vpDims.forEach((dim, dIdx) => {
@@ -1026,7 +1078,7 @@ export const pdfExportService = {
         });
 
         // Linhas de Corte Normativas NBR / Revit com referência da Prancha (r=3.5mm)
-        (elements.sections || []).forEach((sec) => {
+        (showVpSections ? elements.sections || [] : []).forEach((sec) => {
           const dx = sec.end.x - sec.start.x;
           const dy = sec.end.y - sec.start.y;
           const sLen = Math.hypot(dx, dy);
@@ -1086,12 +1138,36 @@ export const pdfExportService = {
             doc.text(secRef.bottom, pt.x, pt.y + 2.1, { align: 'center' });
           });
         });
+
+        if (vpCropActive && vpAnnotCropBox) {
+          doc.restoreGraphicsState();
+        }
       } else if (vp.type === 'section' || vp.type === 'elevation') {
         // Projeção Vetorial Ortográfica 2D Real para Cortes e Fachadas
         const proj = computeOrthoViewProjection(vp.type, vp.targetId, elements, levels);
-        const { cu, cz, minU, maxU } = proj.bounds;
-        const originX = vpX + vpW / 2 - cu * mmPerMeter;
-        const originY = vpY + vpH / 2 + cz * mmPerMeter;
+        const natSecBounds = {
+          minX: proj.bounds.minU,
+          maxX: proj.bounds.maxU,
+          minY: proj.bounds.minZ,
+          maxY: proj.bounds.maxZ,
+          widthM: proj.bounds.widthM,
+          heightM: proj.bounds.heightM,
+          cx: proj.bounds.cu,
+          cy: proj.bounds.cz,
+        };
+        const effSecBounds = resolveCroppedBounds(natSecBounds, vpCfg);
+        const minU = effSecBounds.minX;
+        const maxU = effSecBounds.maxX;
+        const originX = vpX + vpW / 2 - effSecBounds.cx * mmPerMeter;
+        const originY = vpY + vpH / 2 + effSecBounds.cy * mmPerMeter;
+        vpCropOrigin = { x: originX, y: originY };
+        const showSecRooms = isCategoryVisibleInView(vpCfg, 'rooms');
+        const showSecSpots = isCategoryVisibleInView(vpCfg, 'spotElevations');
+        const showSecDims = isCategoryVisibleInView(vpCfg, 'dimensions');
+
+        if (vpCropActive && vpAnnotCropBox) {
+          pushPdfBoxClip(originX, originY, vpAnnotCropBox);
+        }
 
         // Linhas de Nível NBR
         proj.levelLines.forEach((lvl) => {
@@ -1108,6 +1184,13 @@ export const pdfExportService = {
           doc.setTextColor(51, 65, 85);
           doc.text(lvl.elevText, xR + 1.2, y + 0.8);
         });
+
+        if (vpCropActive && vpAnnotCropBox) {
+          doc.restoreGraphicsState();
+        }
+        if (vpCropActive && vpCropBox) {
+          pushPdfBoxClip(originX, originY, vpCropBox);
+        }
 
         // Polígonos projetados (paredes cortadas/em vista, lajes, telhados inclinados, aberturas, blocos)
         const parseHex = (hex: string): [number, number, number] => {
@@ -1160,8 +1243,15 @@ export const pdfExportService = {
           );
         });
 
+        if (vpCropActive && vpCropBox) {
+          doc.restoreGraphicsState();
+        }
+        if (vpCropActive && vpAnnotCropBox) {
+          pushPdfBoxClip(originX, originY, vpAnnotCropBox);
+        }
+
         // Tags de Ambientes cortados pela Linha de Corte (calibração única ABNT NBR)
-        proj.roomTags.forEach((rt) => {
+        (showSecRooms ? proj.roomTags : []).forEach((rt) => {
           const rx = originX + rt.u * mmPerMeter;
           const ry = originY - rt.z * mmPerMeter;
           doc.setFont('helvetica', 'bold');
@@ -1176,7 +1266,7 @@ export const pdfExportService = {
         });
 
         // Cotas de Nível no Corte (NBR 6492 — calibração única)
-        proj.spotElevations.forEach((sp) => {
+        (showSecSpots ? proj.spotElevations : []).forEach((sp) => {
           const sx = originX + sp.u * mmPerMeter;
           const sy = originY - sp.z * mmPerMeter;
           const r = PAPER_MM_SPEC.spotRadius;
@@ -1192,7 +1282,7 @@ export const pdfExportService = {
         });
 
         // Cotas do Corte (suportando cotas verticais, horizontais e inclinadas + anti-sobreposição!)
-        proj.dimensions.forEach((d, dIdx) => {
+        (showSecDims ? proj.dimensions : []).forEach((d, dIdx) => {
           const du = d.end.x - d.start.x;
           const dz = d.end.y - d.start.y;
           const len = Math.hypot(du, dz);
@@ -1251,11 +1341,24 @@ export const pdfExportService = {
           const degCCW = -((layout.angleRad * 180) / Math.PI);
           doc.text(labelStr, layout.textX, layout.textY, { align: 'center', angle: degCCW });
         });
+
+        if (vpCropActive && vpAnnotCropBox) {
+          doc.restoreGraphicsState();
+        }
       } else if (vp.type === 'sitePlan') {
         // Projeção Vetorial 1:1 da Planta de Situação e Cobertura
         const siteData = computeSitePlanData(elements, levels, viewVisibility);
-        const sOriginX = vpX + vpW / 2 - siteData.bounds.cx * mmPerMeter;
-        const sOriginY = vpY + vpH / 2 + siteData.bounds.cy * mmPerMeter;
+        const effSiteBounds = resolveCroppedBounds(siteData.bounds, vpCfg);
+        const sOriginX = vpX + vpW / 2 - effSiteBounds.cx * mmPerMeter;
+        const sOriginY = vpY + vpH / 2 + effSiteBounds.cy * mmPerMeter;
+        vpCropOrigin = { x: sOriginX, y: sOriginY };
+        const showSpBlocks = isCategoryVisibleInView(vpCfg, 'blocks');
+        const showSpDims = isCategoryVisibleInView(vpCfg, 'dimensions');
+        const showSpTexts = isCategoryVisibleInView(vpCfg, 'textNotes');
+
+        if (vpCropActive && vpCropBox) {
+          pushPdfBoxClip(sOriginX, sOriginY, vpCropBox);
+        }
 
         // Divisas do lote + rua + vizinhos (posicionados por fora das cotas externas das divisas)
         const maxEdgeOffM = siteData.autoDimensions
@@ -1364,7 +1467,7 @@ export const pdfExportService = {
         });
 
         // Infraestrutura externa (F.S, F.A, SUM., CX.1000L)
-        siteData.infraBlocks.forEach((b) => {
+        (showSpBlocks ? siteData.infraBlocks : []).forEach((b) => {
           const cx = sOriginX + b.position.x * mmPerMeter;
           const cy = sOriginY - b.position.y * mmPerMeter;
           const r = Math.max(1.6, (b.width / 2) * mmPerMeter);
@@ -1393,21 +1496,30 @@ export const pdfExportService = {
           }
         });
 
+        if (vpCropActive && vpCropBox) {
+          doc.restoreGraphicsState();
+        }
+        if (vpCropActive && vpAnnotCropBox) {
+          pushPdfBoxClip(sOriginX, sOriginY, vpAnnotCropBox);
+        }
+
         // Cotas técnicas completas da Situação (Automáticas de Divisas/Recuos + Manuais)
-        const allSiteDims = [
-          ...siteData.autoDimensions.map((ad) => ({
-            start: ad.start,
-            end: ad.end,
-            offset: ad.offset,
-            isSetback: ad.kind === 'setback',
-          })),
-          ...siteData.manualDimensions.map((md) => ({
-            start: md.start,
-            end: md.end,
-            offset: md.offset,
-            isSetback: true,
-          })),
-        ];
+        const allSiteDims = showSpDims
+          ? [
+              ...siteData.autoDimensions.map((ad) => ({
+                start: ad.start,
+                end: ad.end,
+                offset: ad.offset,
+                isSetback: ad.kind === 'setback',
+              })),
+              ...siteData.manualDimensions.map((md) => ({
+                start: md.start,
+                end: md.end,
+                offset: md.offset,
+                isSetback: true,
+              })),
+            ]
+          : [];
         allSiteDims.forEach((d, dIdx) => {
           const dx = d.end.x - d.start.x;
           const dy = d.end.y - d.start.y;
@@ -1480,7 +1592,7 @@ export const pdfExportService = {
         });
 
         // Textos livres da Situação (view === 'sitePlan')
-        siteData.siteTextNotes.forEach((tn) => {
+        (showSpTexts ? siteData.siteTextNotes : []).forEach((tn) => {
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12)));
           doc.setTextColor(15, 23, 42);
@@ -1513,13 +1625,34 @@ export const pdfExportService = {
         doc.setFontSize(paperMmToPdfPt(PAPER_MM_SPEC.siteNorthFont));
         doc.setTextColor(15, 23, 42);
         doc.text('N', nxPos + Math.sin(nRad) * (nr + 2.8), nyPos - Math.cos(nRad) * (nr + 2.8) + 0.8, { align: 'center' });
+        if (vpCropActive && vpAnnotCropBox) {
+          doc.restoreGraphicsState();
+        }
       }
 
       doc.restoreGraphicsState();
 
+      // Contorno da Região de Recorte somente se "Região de recorte visível" estiver marcada na vista
+      if (vpCfg.cropVisible) {
+        doc.setDrawColor(51, 65, 85);
+        doc.setLineWidth(0.22);
+        doc.setLineDashPattern([], 0);
+        if (vpCropBox && vpCropOrigin) {
+          doc.rect(
+            vpCropOrigin.x + vpCropBox.minX * mmPerMeter,
+            vpCropOrigin.y - vpCropBox.maxY * mmPerMeter,
+            Math.max(0.5, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter),
+            Math.max(0.5, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)
+          );
+        } else {
+          doc.rect(vpX, vpY, vpW, vpH);
+        }
+      }
+
       // Rótulo Técnico Inferior da Viewport (NBR 6492)
       const labelY = vpY + vpH + 7;
       const numStr = String(vpIndex + 1).padStart(2, '0');
+      const displayVpTitle = (vpCfg.titleOnSheet?.trim() || vp.name).toUpperCase();
 
       doc.setLineWidth(0.35);
       doc.setDrawColor(30, 30, 30);
@@ -1531,10 +1664,10 @@ export const pdfExportService = {
       doc.text(numStr, vpX + 4, labelY + 1, { align: 'center' });
 
       doc.setFontSize(9);
-      doc.text(vp.name.toUpperCase(), vpX + 11, labelY - 0.5);
+      doc.text(displayVpTitle, vpX + 11, labelY - 0.5);
 
       // Linha horizontal de extensão do título
-      const titleWidth = doc.getTextWidth(vp.name.toUpperCase());
+      const titleWidth = doc.getTextWidth(displayVpTitle);
       const lineEndX = Math.min(vpX + vpW, vpX + 11 + titleWidth + 40);
       doc.setLineWidth(0.3);
       doc.line(vpX + 11, labelY + 1.2, lineEndX, labelY + 1.2);

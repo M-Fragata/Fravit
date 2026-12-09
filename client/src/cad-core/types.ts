@@ -512,9 +512,37 @@ export type ViewportScale = '1:25' | '1:50' | '1:100' | '1:200';
 export type ViewportType = 'plan' | 'section' | 'elevation' | 'sitePlan' | '3d';
 export type VisualStyle = 'wireframe' | 'hiddenLine' | 'shaded' | 'consistentColors' | 'realistic';
 
+export interface CropBox2D {
+  minX: number; // metros (Plan/SitePlan: X mundial; Section/Elevation: U horizontal)
+  maxX: number;
+  minY: number; // metros (Plan/SitePlan: Y mundial; Section/Elevation: Z elevação)
+  maxY: number;
+}
+
+export type ViewCategoryKey =
+  | 'blocks'
+  | 'dimensions'
+  | 'openingTags'
+  | 'spotElevations'
+  | 'rooms'
+  | 'hatches'
+  | 'sections'
+  | 'lowerRoofs'
+  | 'textNotes';
+
 export interface ViewSettings {
   scale: ViewportScale;
   visualStyle: VisualStyle;
+  /** Extensões — Região de Recorte (Crop Region estilo Autodesk Revit) */
+  cropEnabled?: boolean;
+  cropVisible?: boolean;
+  cropBox?: CropBox2D;
+  annotationCrop?: boolean;
+  annotationCropOffsetM?: number;
+  /** Visibilidade por Categoria (VG / VV) específica desta vista (false = oculto só nesta vista) */
+  categoryVisibility?: Partial<Record<ViewCategoryKey, boolean>>;
+  /** Dados de Identidade — Título personalizado exibido na Folha e no PDF */
+  titleOnSheet?: string;
 }
 
 /**

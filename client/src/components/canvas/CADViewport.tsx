@@ -688,7 +688,6 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         group.add(lvlLine);
       });
     } else if (rendererRef.current) {
-      rendererRef.current.clippingPlanes = [];
       sectionClipPlaneRef.current = null;
     }
 
@@ -1544,6 +1543,86 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     currentVisualStyle,
     viewVisibility,
     revealHiddenMode,
+  ]);
+
+  // 2A. Planos de Recorte Dinâmicos (Região de Recorte / Crop Region em Planta, Corte e Fachada — 60fps sem reconstruir geometria)
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+
+    const planes: THREE.Plane[] = [];
+    const cropActive = Boolean(currentViewConfig.cropEnabled && currentViewConfig.cropBox);
+    const cb = currentViewConfig.cropBox;
+
+    if (activeView === 'section') {
+      const currentSection = elements.sections.find((s) => s.id === activeSectionId) || elements.sections[0];
+      if (currentSection) {
+        const sDx = currentSection.end.x - currentSection.start.x;
+        const sDy = currentSection.end.y - currentSection.start.y;
+        const sLen = Math.sqrt(sDx * sDx + sDy * sDy) || 1;
+        const sNx = -sDy / sLen;
+        const sNy = sDx / sLen;
+        const sMidX = (currentSection.start.x + currentSection.end.x) / 2;
+        const sMidY = (currentSection.start.y + currentSection.end.y) / 2;
+        const dir = currentSection.direction ?? 1;
+        const lookNx = sNx * dir;
+        const lookNy = sNy * dir;
+
+        const secPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+          new THREE.Vector3(lookNx, lookNy, 0),
+          new THREE.Vector3(sMidX, sMidY, 0)
+        );
+        sectionClipPlaneRef.current = secPlane;
+        planes.push(secPlane);
+
+        if (cropActive && cb) {
+          const rightX = lookNy;
+          const rightY = -lookNx;
+          const midDotRight = sMidX * rightX + sMidY * rightY;
+          planes.push(
+            new THREE.Plane(new THREE.Vector3(rightX, rightY, 0), -(midDotRight + cb.minX)),
+            new THREE.Plane(new THREE.Vector3(-rightX, -rightY, 0), midDotRight + cb.maxX),
+            new THREE.Plane(new THREE.Vector3(0, 0, 1), -cb.minY),
+            new THREE.Plane(new THREE.Vector3(0, 0, -1), cb.maxY)
+          );
+        }
+      }
+    } else if (activeView === 'plan' && cropActive && cb) {
+      planes.push(
+        new THREE.Plane(new THREE.Vector3(1, 0, 0), -cb.minX),
+        new THREE.Plane(new THREE.Vector3(-1, 0, 0), cb.maxX),
+        new THREE.Plane(new THREE.Vector3(0, 1, 0), -cb.minY),
+        new THREE.Plane(new THREE.Vector3(0, -1, 0), cb.maxY)
+      );
+    } else if (activeView === 'elevation' && cropActive && cb) {
+      let rx = 1;
+      let ry = 0;
+      if (activeElevationDir === 'north') {
+        rx = -1;
+        ry = 0;
+      } else if (activeElevationDir === 'east') {
+        rx = 0;
+        ry = 1;
+      } else if (activeElevationDir === 'west') {
+        rx = 0;
+        ry = -1;
+      }
+      planes.push(
+        new THREE.Plane(new THREE.Vector3(rx, ry, 0), -cb.minX),
+        new THREE.Plane(new THREE.Vector3(-rx, -ry, 0), cb.maxX),
+        new THREE.Plane(new THREE.Vector3(0, 0, 1), -cb.minY),
+        new THREE.Plane(new THREE.Vector3(0, 0, -1), cb.maxY)
+      );
+    }
+
+    renderer.clippingPlanes = planes;
+  }, [
+    activeView,
+    activeSectionId,
+    activeElevationDir,
+    elements.sections,
+    currentViewConfig.cropEnabled,
+    currentViewConfig.cropBox,
   ]);
 
   // 2B. Destaque Visual Instantâneo de Seleção em 3D / Corte / Fachada (sem reconstruir geometria)

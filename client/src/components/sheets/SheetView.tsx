@@ -56,6 +56,9 @@ import {
   getViewVisibilityKey,
   resolveElementViewVisibility,
   isElementForceShownInView,
+  isCategoryVisibleInView,
+  getAnnotationCropBox,
+  resolveCroppedBounds,
 } from '../../cad-core/geometry/viewDisplay';
 import type { VisualStyle } from '../../cad-core/types';
 
@@ -398,21 +401,35 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
   // Calcula dimensões reais em metros de qualquer vista para auto-dimensionar a viewport pela escala
   const getViewModelDimensionsM = useCallback(
     (type: SheetViewport['type'], targetId?: string): { widthM: number; heightM: number } => {
+      const normalizedTarget = type === 'plan' ? targetId || levels[0]?.id : targetId;
+      const cfg = resolveViewSettings(viewSettings, type, normalizedTarget);
       if (type === 'plan') {
-        const b = computePlanBounds(elements, targetId || levels[0]?.id, levels);
+        const b = resolveCroppedBounds(computePlanBounds(elements, normalizedTarget, levels), cfg);
         return { widthM: b.widthM, heightM: b.heightM };
       }
       if (type === 'section' || type === 'elevation') {
         const proj = computeOrthoViewProjection(type, targetId, elements, levels);
-        return { widthM: proj.bounds.widthM, heightM: proj.bounds.heightM };
+        const nat = {
+          minX: proj.bounds.minU,
+          maxX: proj.bounds.maxU,
+          minY: proj.bounds.minZ,
+          maxY: proj.bounds.maxZ,
+          widthM: proj.bounds.widthM,
+          heightM: proj.bounds.heightM,
+          cx: proj.bounds.cu,
+          cy: proj.bounds.cz,
+        };
+        const b = resolveCroppedBounds(nat, cfg);
+        return { widthM: b.widthM, heightM: b.heightM };
       }
       if (type === 'sitePlan') {
         const sp = computeSitePlanData(elements, levels, viewVisibility);
-        return { widthM: sp.bounds.widthM, heightM: sp.bounds.heightM };
+        const b = resolveCroppedBounds(sp.bounds, cfg);
+        return { widthM: b.widthM, heightM: b.heightM };
       }
       return { widthM: 12, heightM: 8 };
     },
-    [elements, levels]
+    [elements, levels, viewSettings, viewVisibility]
   );
 
   // Inserir Viewport (via Drag & Drop ou botão "Inserir Vista") herdando a Escala configurada na Vista de origem
@@ -428,7 +445,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
       const { widthM, heightM } = getViewModelDimensionsM(type, normalizedTarget);
       const viewCfg = resolveViewSettings(viewSettings, type, normalizedTarget);
       const defaultScale: ViewportScale = viewCfg.scale;
-      const { width, height } = computeViewportSizeMm(widthM, heightM, defaultScale, 16);
+      const { width, height } = computeViewportSizeMm(widthM, heightM, defaultScale, viewCfg.cropEnabled ? 4 : 16);
 
       const defaultX = 16 + (sheetViewports.length % 3) * 24;
       const defaultY = 16 + (sheetViewports.length % 3) * 24;
@@ -1275,8 +1292,12 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                   top: `${vpYMm * PX_PER_MM}px`,
                   width: `${vpWMm * PX_PER_MM}px`,
                   height: `${vpHMm * PX_PER_MM}px`,
-                  border: isSelected ? '2px dashed #0284c7' : '1px solid rgba(148, 163, 184, 0.3)',
-                  background: 'rgba(255, 255, 255, 0.96)',
+                  border: isSelected
+                    ? '2px dashed #0284c7'
+                    : vpViewCfg.cropVisible && !vpViewCfg.cropBox
+                      ? '1px solid #334155'
+                      : 'none',
+                  background: 'transparent',
                   cursor: draggingVpId === vp.id ? 'grabbing' : 'grab',
                   boxShadow: isSelected ? '0 0 0 4px rgba(2, 132, 199, 0.14)' : 'none',
                 }}
@@ -1396,10 +1417,27 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
 
                 {/* Conteúdo Gráfico Técnico 2D em Escala Vetorial (Planta Baixa, Corte, Fachada ou Situação/Cobertura) */}
                 {(() => {
+                  const vpCropBox = vpViewCfg.cropBox;
+                  const vpCropActive = Boolean(vpViewCfg.cropEnabled && vpCropBox);
+                  const vpAnnotCropBox = vpCropBox
+                    ? getAnnotationCropBox(
+                        vpCropBox,
+                        vpViewCfg.scale,
+                        vpViewCfg.annotationCrop,
+                        vpViewCfg.annotationCropOffsetM
+                      )
+                    : null;
+                  const modelClipId = `vp-crop-model-${vp.id}`;
+                  const annotClipId = `vp-crop-annot-${vp.id}`;
+
                   if (vp.type === 'sitePlan') {
                     const siteData = computeSitePlanData(elements, levels, viewVisibility);
-                    const spTx = vpWMm / 2 - siteData.bounds.cx * mmPerMeter;
-                    const spTy = vpHMm / 2 + siteData.bounds.cy * mmPerMeter;
+                    const effSiteBounds = resolveCroppedBounds(siteData.bounds, vpViewCfg);
+                    const spTx = vpWMm / 2 - effSiteBounds.cx * mmPerMeter;
+                    const spTy = vpHMm / 2 + effSiteBounds.cy * mmPerMeter;
+                    const showSpBlocks = isCategoryVisibleInView(vpViewCfg, 'blocks');
+                    const showSpDims = isCategoryVisibleInView(vpViewCfg, 'dimensions');
+                    const showSpTexts = isCategoryVisibleInView(vpViewCfg, 'textNotes');
 
                     return (
                       <svg
@@ -1407,6 +1445,27 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                       >
                         <g transform={`translate(${spTx}, ${spTy})`}>
+                          {vpCropActive && vpCropBox && vpAnnotCropBox && (
+                            <defs>
+                              <clipPath id={modelClipId}>
+                                <rect
+                                  x={vpCropBox.minX * mmPerMeter}
+                                  y={-vpCropBox.maxY * mmPerMeter}
+                                  width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                                  height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                                />
+                              </clipPath>
+                              <clipPath id={annotClipId}>
+                                <rect
+                                  x={vpAnnotCropBox.minX * mmPerMeter}
+                                  y={-vpAnnotCropBox.maxY * mmPerMeter}
+                                  width={Math.max(1, (vpAnnotCropBox.maxX - vpAnnotCropBox.minX) * mmPerMeter)}
+                                  height={Math.max(1, (vpAnnotCropBox.maxY - vpAnnotCropBox.minY) * mmPerMeter)}
+                                />
+                              </clipPath>
+                            </defs>
+                          )}
+                          <g clipPath={vpCropActive ? `url(#${modelClipId})` : undefined}>
                           {/* Lotes / Divisas (Rua e Vizinhos posicionados por fora das cotas externas das divisas) */}
                           {(() => {
                             const maxEdgeOffM = siteData.autoDimensions
@@ -1550,7 +1609,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                           ))}
 
                           {/* Infraestrutura externa (F.S, F.A, SUM., CX.1000L) */}
-                          {siteData.infraBlocks.map((b) => {
+                          {(showSpBlocks ? siteData.infraBlocks : []).map((b) => {
                             const cat = getBlockCatalogItem(b.blockType);
                             const r = Math.max(1.6, (b.width / 2) * mmPerMeter);
                             const rawTag = b.label || cat.shortTag || '';
@@ -1587,24 +1646,29 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               </g>
                             );
                           })}
+                          </g>
 
+                          <g clipPath={vpCropActive ? `url(#${annotClipId})` : undefined}>
                           {/* Cotas técnicas completas da Situação (Automáticas de Divisas/Recuos + Manuais) */}
-                          {[
-                            ...siteData.autoDimensions.map((ad) => ({
-                              id: `auto-${ad.lotId}-${ad.key}`,
-                              start: ad.start,
-                              end: ad.end,
-                              offset: ad.offset,
-                              color: isColored ? (ad.kind === 'lotEdge' ? '#0f172a' : '#0369a1') : '#0f172a',
-                            })),
-                            ...siteData.manualDimensions.map((md) => ({
-                              id: md.id,
-                              start: md.start,
-                              end: md.end,
-                              offset: md.offset,
-                              color: isColored ? '#0369a1' : '#0f172a',
-                            })),
-                          ].map((d, dIdx) => {
+                          {(showSpDims
+                            ? [
+                                ...siteData.autoDimensions.map((ad) => ({
+                                  id: `auto-${ad.lotId}-${ad.key}`,
+                                  start: ad.start,
+                                  end: ad.end,
+                                  offset: ad.offset,
+                                  color: isColored ? (ad.kind === 'lotEdge' ? '#0f172a' : '#0369a1') : '#0f172a',
+                                })),
+                                ...siteData.manualDimensions.map((md) => ({
+                                  id: md.id,
+                                  start: md.start,
+                                  end: md.end,
+                                  offset: md.offset,
+                                  color: isColored ? '#0369a1' : '#0f172a',
+                                })),
+                              ]
+                            : []
+                          ).map((d, dIdx) => {
                             const dx = d.end.x - d.start.x;
                             const dy = d.end.y - d.start.y;
                             const len = Math.hypot(dx, dy);
@@ -1703,7 +1767,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                           })}
 
                           {/* Textos livres da Situação (view === 'sitePlan') */}
-                          {siteData.siteTextNotes.map((tn) => (
+                          {(showSpTexts ? siteData.siteTextNotes : []).map((tn) => (
                             <text
                               key={tn.id}
                               x={tn.position.x * mmPerMeter}
@@ -1734,6 +1798,18 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               </g>
                             );
                           })()}
+                          </g>
+                          {vpViewCfg.cropVisible && vpCropBox && (
+                            <rect
+                              x={vpCropBox.minX * mmPerMeter}
+                              y={-vpCropBox.maxY * mmPerMeter}
+                              width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                              height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                              fill="none"
+                              stroke="#334155"
+                              strokeWidth={0.28}
+                            />
+                          )}
                         </g>
                       </svg>
                     );
@@ -1741,9 +1817,24 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
 
                   if (vp.type === 'section' || vp.type === 'elevation') {
                     const proj = computeOrthoViewProjection(vp.type, vp.targetId, elements, levels);
-                    const { cu, cz, minU, maxU } = proj.bounds;
-                    const tx = vpWMm / 2 - cu * mmPerMeter;
-                    const ty = vpHMm / 2 + cz * mmPerMeter;
+                    const natSecBounds = {
+                      minX: proj.bounds.minU,
+                      maxX: proj.bounds.maxU,
+                      minY: proj.bounds.minZ,
+                      maxY: proj.bounds.maxZ,
+                      widthM: proj.bounds.widthM,
+                      heightM: proj.bounds.heightM,
+                      cx: proj.bounds.cu,
+                      cy: proj.bounds.cz,
+                    };
+                    const effSecBounds = resolveCroppedBounds(natSecBounds, vpViewCfg);
+                    const minU = effSecBounds.minX;
+                    const maxU = effSecBounds.maxX;
+                    const tx = vpWMm / 2 - effSecBounds.cx * mmPerMeter;
+                    const ty = vpHMm / 2 + effSecBounds.cy * mmPerMeter;
+                    const showSecRooms = isCategoryVisibleInView(vpViewCfg, 'rooms');
+                    const showSecSpots = isCategoryVisibleInView(vpViewCfg, 'spotElevations');
+                    const showSecDims = isCategoryVisibleInView(vpViewCfg, 'dimensions');
 
                     return (
                       <svg
@@ -1751,6 +1842,27 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                       >
                         <g transform={`translate(${tx}, ${ty})`}>
+                          {vpCropActive && vpCropBox && vpAnnotCropBox && (
+                            <defs>
+                              <clipPath id={modelClipId}>
+                                <rect
+                                  x={vpCropBox.minX * mmPerMeter}
+                                  y={-vpCropBox.maxY * mmPerMeter}
+                                  width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                                  height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                                />
+                              </clipPath>
+                              <clipPath id={annotClipId}>
+                                <rect
+                                  x={vpAnnotCropBox.minX * mmPerMeter}
+                                  y={-vpAnnotCropBox.maxY * mmPerMeter}
+                                  width={Math.max(1, (vpAnnotCropBox.maxX - vpAnnotCropBox.minX) * mmPerMeter)}
+                                  height={Math.max(1, (vpAnnotCropBox.maxY - vpAnnotCropBox.minY) * mmPerMeter)}
+                                />
+                              </clipPath>
+                            </defs>
+                          )}
+                          <g clipPath={vpCropActive ? `url(#${annotClipId})` : undefined}>
                           {/* Linhas de Nível NBR 6492 */}
                           {proj.levelLines.map((lvl, li) => {
                             const y = -lvl.z * mmPerMeter;
@@ -1780,7 +1892,9 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               </g>
                             );
                           })}
+                          </g>
 
+                          <g clipPath={vpCropActive ? `url(#${modelClipId})` : undefined}>
                           {/* Polígonos projetados (aplicando Estilo Visual Revit da vista) */}
                           {proj.polygons.map((poly, pi) => {
                             const polyFill = isWire
@@ -1818,9 +1932,11 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               strokeDasharray={ln.dashed ? '1.8,1.2' : undefined}
                             />
                           ))}
+                          </g>
 
+                          <g clipPath={vpCropActive ? `url(#${annotClipId})` : undefined}>
                           {/* Tags de Ambientes cortados pela Linha de Corte (calibração única ABNT NBR) */}
-                          {proj.roomTags.map((rt) => (
+                          {(showSecRooms ? proj.roomTags : []).map((rt) => (
                             <g key={rt.id} transform={`translate(${rt.u * mmPerMeter}, ${-rt.z * mmPerMeter})`}>
                               <text
                                 textAnchor="middle"
@@ -1846,7 +1962,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                           ))}
 
                           {/* Cotas de Nível no Corte (Spot Elevations NBR 6492) */}
-                          {proj.spotElevations.map((sp) => {
+                          {(showSecSpots ? proj.spotElevations : []).map((sp) => {
                             const sx = sp.u * mmPerMeter;
                             const sy = -sp.z * mmPerMeter;
                             const r = PAPER_MM_SPEC.spotRadius;
@@ -1871,7 +1987,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                           })}
 
                           {/* Cotas técnicas do Corte (verticais, horizontais e inclinadas + anti-sobreposição em trechos curtos) */}
-                          {proj.dimensions.map((dim, dIdx) => {
+                          {(showSecDims ? proj.dimensions : []).map((dim, dIdx) => {
                             const du = dim.end.x - dim.start.x;
                             const dz = dim.end.y - dim.start.y;
                             const len = Math.hypot(du, dz);
@@ -1954,17 +2070,42 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               </g>
                             );
                           })}
+                          </g>
+                          {vpViewCfg.cropVisible && vpCropBox && (
+                            <rect
+                              x={vpCropBox.minX * mmPerMeter}
+                              y={-vpCropBox.maxY * mmPerMeter}
+                              width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                              height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                              fill="none"
+                              stroke="#334155"
+                              strokeWidth={0.28}
+                            />
+                          )}
                         </g>
                       </svg>
                     );
                   }
 
                   const vpLevelId = vp.targetId || levels[0]?.id;
-                  const planBounds = computePlanBounds(elements, vpLevelId, levels);
+                  const planBounds = resolveCroppedBounds(
+                    computePlanBounds(elements, vpLevelId, levels),
+                    vpViewCfg
+                  );
                   const planVisKey = getViewVisibilityKey('plan', vpLevelId);
                   const keepInVp = (id: string, defVis: boolean) =>
                     resolveElementViewVisibility(id, planVisKey, viewVisibility, defVis);
                   const matchLvl = (lvlId?: string) => !vpLevelId || !lvlId || lvlId === vpLevelId;
+                  const showVpBlocks = isCategoryVisibleInView(vpViewCfg, 'blocks');
+                  const showVpDims = isCategoryVisibleInView(vpViewCfg, 'dimensions');
+                  const showVpOpeningTags = state.showOpeningTags && isCategoryVisibleInView(vpViewCfg, 'openingTags');
+                  const showVpSpots = isCategoryVisibleInView(vpViewCfg, 'spotElevations');
+                  const showVpRooms = isCategoryVisibleInView(vpViewCfg, 'rooms');
+                  const showVpHatches = isCategoryVisibleInView(vpViewCfg, 'hatches');
+                  const showVpSections = isCategoryVisibleInView(vpViewCfg, 'sections');
+                  const showVpLowerRoofs = isCategoryVisibleInView(vpViewCfg, 'lowerRoofs');
+                  const showVpTextNotes = isCategoryVisibleInView(vpViewCfg, 'textNotes');
+
                   const vpWalls = elements.walls.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
                   const vpWindows = elements.windows.filter((w) => keepInVp(w.id, matchLvl(w.levelId)));
                   const vpDoors = elements.doors.filter((d) => keepInVp(d.id, matchLvl(d.levelId)));
@@ -1974,34 +2115,44 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                   const vpStairs = elements.stairs.filter((s) =>
                     keepInVp(s.id, matchLvl(s.levelId) || (Boolean(vpLevelId) && s.topLevelId === vpLevelId))
                   );
-                  const vpRooms = elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)));
-                  const vpBlocks = (elements.blocks || []).filter((b) =>
-                    keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
-                  );
-                  const vpFilledRegions = (elements.filledRegions || []).filter((fr) =>
-                    keepInVp(fr.id, matchLvl(fr.levelId))
-                  );
+                  const vpRooms = showVpRooms
+                    ? elements.rooms.filter((rm) => keepInVp(rm.id, matchLvl(rm.levelId)))
+                    : [];
+                  const vpBlocks = showVpBlocks
+                    ? (elements.blocks || []).filter((b) =>
+                        keepInVp(b.id, matchLvl(b.levelId) && isBlockVisibleInFloorPlan(b))
+                      )
+                    : [];
+                  const vpFilledRegions = showVpHatches
+                    ? (elements.filledRegions || []).filter((fr) => keepInVp(fr.id, matchLvl(fr.levelId)))
+                    : [];
                   const vpDetailLines = (elements.detailLines || []).filter((dl) =>
                     keepInVp(dl.id, matchLvl(dl.levelId))
                   );
-                  const vpSpotElevations = (elements.spotElevations || []).filter((sp) =>
-                    keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
-                  );
-                  const vpTextNotes = (elements.textNotes || []).filter((tn) =>
-                    keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
-                  );
+                  const vpSpotElevations = showVpSpots
+                    ? (elements.spotElevations || []).filter((sp) =>
+                        keepInVp(sp.id, (!sp.view || sp.view === 'plan') && matchLvl(sp.levelId))
+                      )
+                    : [];
+                  const vpTextNotes = showVpTextNotes
+                    ? (elements.textNotes || []).filter((tn) =>
+                        keepInVp(tn.id, (!tn.view || tn.view === 'plan') && matchLvl(tn.levelId))
+                      )
+                    : [];
                   const defaultLowerRoofIds = new Set(
                     getLowerLevelRoofsVisibleInPlan(elements.roofs || [], levels, vpLevelId).map((r) => r.id)
                   );
-                  const vpLowerRoofs = (elements.roofs || []).filter((rf) =>
-                    keepInVp(rf.id, defaultLowerRoofIds.has(rf.id))
-                  );
+                  const vpLowerRoofs = showVpLowerRoofs
+                    ? (elements.roofs || []).filter((rf) => keepInVp(rf.id, defaultLowerRoofIds.has(rf.id)))
+                    : [];
                   const vpForcedNorthArrows = (elements.northArrows || []).filter((na) =>
                     isElementForceShownInView(na.id, planVisKey, viewVisibility)
                   );
-                  const vpDims = (elements.dimensions || []).filter((d) =>
-                    keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
-                  );
+                  const vpDims = showVpDims
+                    ? (elements.dimensions || []).filter((d) =>
+                        keepInVp(d.id, (!d.view || d.view === 'plan') && matchLvl(d.levelId))
+                      )
+                    : [];
                   const planTx = vpWMm / 2 - planBounds.cx * mmPerMeter;
                   const planTy = vpHMm / 2 + planBounds.cy * mmPerMeter;
                   const winStrokeColor = isColored ? '#0284c7' : '#0f172a';
@@ -2017,6 +2168,27 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                   viewBox={`0 0 ${vpWMm} ${vpHMm}`}
                 >
                   <g transform={`translate(${planTx}, ${planTy})`}>
+                    {vpCropActive && vpCropBox && vpAnnotCropBox && (
+                      <defs>
+                        <clipPath id={modelClipId}>
+                          <rect
+                            x={vpCropBox.minX * mmPerMeter}
+                            y={-vpCropBox.maxY * mmPerMeter}
+                            width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                            height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                          />
+                        </clipPath>
+                        <clipPath id={annotClipId}>
+                          <rect
+                            x={vpAnnotCropBox.minX * mmPerMeter}
+                            y={-vpAnnotCropBox.maxY * mmPerMeter}
+                            width={Math.max(1, (vpAnnotCropBox.maxX - vpAnnotCropBox.minX) * mmPerMeter)}
+                            height={Math.max(1, (vpAnnotCropBox.maxY - vpAnnotCropBox.minY) * mmPerMeter)}
+                          />
+                        </clipPath>
+                      </defs>
+                    )}
+                    <g clipPath={vpCropActive ? `url(#${modelClipId})` : undefined}>
                     {/* Telhados de pavimentos inferiores vistos de cima (ex.: cobertura das varandas do 1º piso no 2º piso) */}
                     {vpLowerRoofs.map((rf) => {
                       const ov = computeRoofOverlay2D(rf);
@@ -2075,7 +2247,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                     {/* Hachuras Vetoriais de Pisos (Cerâmica 45°/90°, Grama, Concreto — recortadas ao polígono) */}
                     {!isWire &&
                       vpFloors.map((fl) => {
-                        if (fl.polygon.length < 3 || !fl.hatchPattern || fl.hatchPattern === 'none') return null;
+                        if (!showVpHatches || fl.polygon.length < 3 || !fl.hatchPattern || fl.hatchPattern === 'none') return null;
                         const segs = generateClippedHatchSegments(fl.polygon, fl.hatchPattern, fl.hatchSpacing || 0.45, 280);
                         const hStroke = isHidden
                           ? '#94a3b8'
@@ -2445,7 +2617,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                             strokeWidth={1.3}
                             strokeDasharray={win.category === 'Basculante' ? '2,1' : undefined}
                           />
-                          {state.showOpeningTags && win.showTag !== false && (
+                          {showVpOpeningTags && win.showTag !== false && (
                             <g transform={`translate(${tagX}, ${tagY})`}>
                               {/* Fração vertical padrão Prefeitura / ABNT NBR */}
                               {frac.code && (
@@ -2635,7 +2807,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               );
                             })()
                           )}
-                          {state.showOpeningTags && door.showTag !== false && (
+                          {showVpOpeningTags && door.showTag !== false && (
                             <g transform={`translate(${tagX}, ${tagY})`}>
                               {frac.code && (
                                 <text
@@ -2685,7 +2857,9 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         </g>
                       );
                     })}
+                    </g>
 
+                    <g clipPath={vpCropActive ? `url(#${annotClipId})` : undefined}>
                     {/* Ambientes com Nome e m² (calibração ABNT NBR: 2.4 mm título / 2.0 mm área) */}
                     {vpRooms.map((room) => {
                       if (room.polygon.length < 3) return null;
@@ -2838,7 +3012,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                     })}
 
                     {/* Linhas de Corte Normativas NBR / Revit com referência da Prancha (ex: 4 / A101, 5 / A101) */}
-                    {(elements.sections || []).map((sec) => {
+                    {(showVpSections ? elements.sections || [] : []).map((sec) => {
                       const dx = sec.end.x - sec.start.x;
                       const dy = sec.end.y - sec.start.y;
                       const sLen = Math.hypot(dx, dy);
@@ -2978,6 +3152,18 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         </g>
                       );
                     })}
+                    </g>
+                    {vpViewCfg.cropVisible && vpCropBox && (
+                      <rect
+                        x={vpCropBox.minX * mmPerMeter}
+                        y={-vpCropBox.maxY * mmPerMeter}
+                        width={Math.max(1, (vpCropBox.maxX - vpCropBox.minX) * mmPerMeter)}
+                        height={Math.max(1, (vpCropBox.maxY - vpCropBox.minY) * mmPerMeter)}
+                        fill="none"
+                        stroke="#334155"
+                        strokeWidth={0.28}
+                      />
+                    )}
                   </g>
                 </svg>
                   );
@@ -3022,7 +3208,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                         paddingBottom: 2,
                       }}
                     >
-                      {vp.name}
+                      {vpViewCfg.titleOnSheet?.trim() || vp.name}
                     </div>
                     <div style={{ fontSize: '11px', color: '#334155', marginTop: 2 }}>
                       {vp.scale}

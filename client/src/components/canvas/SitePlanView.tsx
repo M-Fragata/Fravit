@@ -12,6 +12,9 @@ import {
   countHiddenInView,
   isElementHiddenInView,
   resolveViewSettings,
+  isCategoryVisibleInView,
+  getAnnotationCropBox,
+  normalizeCropBox,
 } from '../../cad-core/geometry/viewDisplay';
 import { computeElementsCentroid } from '../../cad-core/geometry/modifyTransforms';
 import {
@@ -20,7 +23,7 @@ import {
   isPointInPolygon2D,
 } from '../../cad-core/geometry/selectionHitTest';
 import { ContextMenu, type ContextMenuState } from './ContextMenu';
-import type { Point2D, DimensionElement, VisualStyle } from '../../cad-core/types';
+import type { Point2D, DimensionElement, VisualStyle, CropBox2D } from '../../cad-core/types';
 
 type SiteHoverCandidate =
   | { key: string; kind: 'auto_dim'; lotId: string; dimKey: string; dim: SitePlanAutoDim; label: string }
@@ -55,6 +58,11 @@ type SiteDragState =
       startWorld: Point2D;
       initialPos: Point2D;
       currentPos: Point2D;
+    }
+  | {
+      mode: 'drag_crop_edge';
+      edge: 'left' | 'right' | 'top' | 'bottom';
+      currentBox: CropBox2D;
     };
 
 let siteIdCounter = 0;
@@ -858,7 +866,19 @@ export const SitePlanView: React.FC = () => {
 
     if (dragStateRef.current) {
       const ds = dragStateRef.current;
-      if (ds.mode === 'drag_auto_dim' || ds.mode === 'drag_manual_dim') {
+      if (ds.mode === 'drag_crop_edge') {
+        const minSpan = 1.5;
+        const nextBox: CropBox2D = { ...ds.currentBox };
+        if (ds.edge === 'left') nextBox.minX = Math.min(nextBox.maxX - minSpan, raw.x);
+        else if (ds.edge === 'right') nextBox.maxX = Math.max(nextBox.minX + minSpan, raw.x);
+        else if (ds.edge === 'top') nextBox.maxY = Math.max(nextBox.minY + minSpan, raw.y);
+        else if (ds.edge === 'bottom') nextBox.minY = Math.min(nextBox.maxY - minSpan, raw.y);
+        const norm = normalizeCropBox(nextBox, minSpan);
+        const updated: SiteDragState = { mode: 'drag_crop_edge', edge: ds.edge, currentBox: norm };
+        dragStateRef.current = updated;
+        setDragState(updated);
+        bimStore.updateViewSettings('sitePlan', undefined, { cropBox: norm }, false);
+      } else if (ds.mode === 'drag_auto_dim' || ds.mode === 'drag_manual_dim') {
         const nextOff = Number(computeSignedPerpOffset(ds.start, ds.end, raw).toFixed(3));
         const updated = { ...ds, currentOffset: nextOff };
         dragStateRef.current = updated;
@@ -966,7 +986,9 @@ export const SitePlanView: React.FC = () => {
     const ds = dragStateRef.current;
     if (!ds) return;
 
-    if (ds.mode === 'drag_auto_dim') {
+    if (ds.mode === 'drag_crop_edge') {
+      bimStore.updateViewSettings('sitePlan', undefined, { cropBox: ds.currentBox }, true);
+    } else if (ds.mode === 'drag_auto_dim') {
       if (Math.abs(ds.currentOffset - ds.initialOffset) > 0.02) {
         updateAutoDimOverride(ds.lotId, ds.key, { offset: ds.currentOffset });
       }
@@ -1334,6 +1356,19 @@ export const SitePlanView: React.FC = () => {
           }, 1.05);
         const outerLabelOffPx = (maxEdgeOffM + 1.25) * zoom;
 
+        const showSiteBlocks = isCategoryVisibleInView(siteViewCfg, 'blocks');
+        const showSiteDims = isCategoryVisibleInView(siteViewCfg, 'dimensions');
+        const showSiteTexts = isCategoryVisibleInView(siteViewCfg, 'textNotes');
+        const cropBox = siteViewCfg.cropBox;
+        const isCropActive = Boolean(siteViewCfg.cropEnabled && cropBox);
+        const annotBox = cropBox
+          ? getAnnotationCropBox(cropBox, siteViewCfg.scale, siteViewCfg.annotationCrop, siteViewCfg.annotationCropOffsetM)
+          : null;
+        const cropTL = cropBox ? toScreen(cropBox.minX, cropBox.maxY) : null;
+        const cropBR = cropBox ? toScreen(cropBox.maxX, cropBox.minY) : null;
+        const annotTL = annotBox ? toScreen(annotBox.minX, annotBox.maxY) : null;
+        const annotBR = annotBox ? toScreen(annotBox.maxX, annotBox.minY) : null;
+
         return (
           <svg
             style={{ width: '100%', height: '100%', display: 'block' }}
@@ -1408,6 +1443,17 @@ export const SitePlanView: React.FC = () => {
             }}
           >
             {/* Terrenos / Divisas (clicável para editar nome da rua e vizinhos no Painel de Propriedades) */}
+            {isCropActive && cropTL && cropBR && annotTL && annotBR && (
+              <defs>
+                <clipPath id="site-model-crop">
+                  <rect x={cropTL.sx} y={cropTL.sy} width={Math.max(1, cropBR.sx - cropTL.sx)} height={Math.max(1, cropBR.sy - cropTL.sy)} />
+                </clipPath>
+                <clipPath id="site-annot-crop">
+                  <rect x={annotTL.sx} y={annotTL.sy} width={Math.max(1, annotBR.sx - annotTL.sx)} height={Math.max(1, annotBR.sy - annotTL.sy)} />
+                </clipPath>
+              </defs>
+            )}
+            <g clipPath={isCropActive ? 'url(#site-model-crop)' : undefined}>
             {siteData.lots.map((lot) => {
               const isLotSel = selectedElementIds.includes(lot.id);
               const isLotHover = !isLotSel && activeHover?.kind === 'lot' && activeHover.id === lot.id;
@@ -1624,7 +1670,7 @@ export const SitePlanView: React.FC = () => {
             })}
 
             {/* Blocos externos arrastáveis (Caixa d'Água, Fossa, Filtro, Sumidouro) */}
-            {siteData.infraBlocks.map((b) => {
+            {(showSiteBlocks ? siteData.infraBlocks : []).map((b) => {
               const isDragging = dragState?.mode === 'drag_block' && dragState.elementId === b.id;
               const pos = isDragging ? dragState.currentPos : b.position;
               const isSel = selectedElementIds.includes(b.id);
@@ -1712,9 +1758,12 @@ export const SitePlanView: React.FC = () => {
                 </g>
               );
             })}
+            </g>
 
+            {/* Camada de Anotações da Situação (com suporte a Recorte de Anotação + VG) */}
+            <g clipPath={isCropActive ? 'url(#site-annot-crop)' : undefined}>
             {/* Cotas Automáticas (Divisas do Lote + Recuos) com visual completo de cota técnica — clicáveis e arrastáveis! */}
-            {siteData.autoDimensions.map((ad: SitePlanAutoDim, idx: number) => {
+            {(showSiteDims ? siteData.autoDimensions : []).map((ad: SitePlanAutoDim, idx: number) => {
               const isDragging =
                 dragState?.mode === 'drag_auto_dim' && dragState.lotId === ad.lotId && dragState.key === ad.key;
               const effOffset = isDragging ? dragState.currentOffset : ad.offset;
@@ -1756,7 +1805,7 @@ export const SitePlanView: React.FC = () => {
             })}
 
             {/* Cotas Manuais da Situação (view === 'sitePlan') — clicáveis, arrastáveis e deletáveis */}
-            {siteData.manualDimensions.map((dim, idx) => {
+            {(showSiteDims ? siteData.manualDimensions : []).map((dim, idx) => {
               const isDragging = dragState?.mode === 'drag_manual_dim' && dragState.dimId === dim.id;
               const effOffset = isDragging ? dragState.currentOffset : dim.offset;
               const isSel = selectedElementIds.includes(dim.id);
@@ -1821,7 +1870,7 @@ export const SitePlanView: React.FC = () => {
               )}
 
             {/* Textos Livres da Situação (view === 'sitePlan') — arrastáveis */}
-            {siteData.siteTextNotes.map((tn) => {
+            {(showSiteTexts ? siteData.siteTextNotes : []).map((tn) => {
               const isDragging = dragState?.mode === 'drag_text' && dragState.elementId === tn.id;
               const pos = isDragging ? dragState.currentPos : tn.position;
               const isSel = selectedElementIds.includes(tn.id);
@@ -1921,6 +1970,62 @@ export const SitePlanView: React.FC = () => {
                 </g>
               );
             })()}
+            </g>
+
+            {/* Moldura da Região de Recorte + 4 Alças Azuis Arrastáveis (Topo/Base/Esq/Dir) */}
+            {siteViewCfg.cropVisible && cropBox && cropTL && cropBR && (
+              <g>
+                {siteViewCfg.annotationCrop && annotTL && annotBR && (
+                  <rect
+                    x={annotTL.sx}
+                    y={annotTL.sy}
+                    width={Math.max(1, annotBR.sx - annotTL.sx)}
+                    height={Math.max(1, annotBR.sy - annotTL.sy)}
+                    fill="none"
+                    stroke={isPaper ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.55)'}
+                    strokeWidth={1.1}
+                    strokeDasharray="6,4"
+                    style={{ pointerEvents: 'none' }}
+                  />
+                )}
+                <rect
+                  x={cropTL.sx}
+                  y={cropTL.sy}
+                  width={Math.max(1, cropBR.sx - cropTL.sx)}
+                  height={Math.max(1, cropBR.sy - cropTL.sy)}
+                  fill="none"
+                  stroke={dragState?.mode === 'drag_crop_edge' ? '#0284c7' : isPaper ? '#0f172a' : '#38bdf8'}
+                  strokeWidth={dragState?.mode === 'drag_crop_edge' ? 2.0 : 1.4}
+                  style={{ pointerEvents: 'none' }}
+                />
+                {([
+                  { edge: 'left' as const, cx: cropTL.sx, cy: (cropTL.sy + cropBR.sy) / 2, cursor: 'ew-resize' },
+                  { edge: 'right' as const, cx: cropBR.sx, cy: (cropTL.sy + cropBR.sy) / 2, cursor: 'ew-resize' },
+                  { edge: 'top' as const, cx: (cropTL.sx + cropBR.sx) / 2, cy: cropTL.sy, cursor: 'ns-resize' },
+                  { edge: 'bottom' as const, cx: (cropTL.sx + cropBR.sx) / 2, cy: cropBR.sy, cursor: 'ns-resize' },
+                ]).map((h) => (
+                  <circle
+                    key={h.edge}
+                    cx={h.cx}
+                    cy={h.cy}
+                    r={dragState?.mode === 'drag_crop_edge' && dragState.edge === h.edge ? 6.5 : 5.2}
+                    fill="#2563eb"
+                    stroke="#ffffff"
+                    strokeWidth={1.6}
+                    style={{ cursor: h.cursor }}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      startDrag({
+                        mode: 'drag_crop_edge',
+                        edge: h.edge,
+                        currentBox: { ...cropBox },
+                      });
+                    }}
+                  />
+                ))}
+              </g>
+            )}
 
             {/* Indicador visual de Snap ao criar cota / bloco / norte */}
             {snappedPt && (activeTool === 'dimension' || activeTool === 'block' || activeTool === 'northArrow') && (() => {
