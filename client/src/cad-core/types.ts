@@ -61,7 +61,31 @@ export type ToolType =
   | 'move'
   | 'copy'
   | 'rotate'
-  | 'mirror';
+  | 'mirror'
+  | 'trimExtend'
+  | 'split'
+  | 'offset'
+  | 'align'
+  | 'matchProperties'
+  | 'array';
+
+export type SketchTargetKind =
+  | 'floor'
+  | 'roof'
+  | 'room'
+  | 'filledRegion'
+  | 'siteBoundary'
+  | 'railing';
+
+export interface SketchEditState {
+  elementId: string;
+  elementKind: SketchTargetKind;
+  elementLabel: string;
+  points: Point2D[];
+  closed: boolean;
+  redrawMode: boolean;
+  selectedVertexIndex: number | null;
+}
 
 export type DrawMode = 'line' | 'rectangle';
 export type RoofStyle = 'flat' | 'shed' | 'gable' | 'hip';
@@ -314,6 +338,8 @@ export interface RoomElement {
   number?: string;
   finishFloor?: string;
   finishWall?: string;
+  /** Deslocamento manual em metros da etiqueta (nome + m²) do ambiente ao arrastar o texto */
+  labelOffset?: Point2D;
 }
 
 export interface RoomSeparatorElement {
@@ -330,6 +356,8 @@ export interface DimensionReference {
   face: 'wall_ext' | 'wall_int' | 'wall_center';
   anchorKind: 'start' | 'end' | 'face';
   alongRatio: number;
+  /** Deslocamento longitudinal exato em metros além de start/end (ex.: -0.075m na quina externa de canto em L) */
+  alongOffsetM?: number;
 }
 
 export interface DimensionElement {
@@ -601,5 +629,6 @@ export interface OpenViewTab {
   type: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet';
   targetId?: string;
   label: string;
+  pinned?: boolean;
 }
 

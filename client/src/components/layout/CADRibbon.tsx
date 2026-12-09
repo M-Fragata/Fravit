@@ -50,6 +50,13 @@ import {
   ClipboardPaste,
   ChevronUp,
   ChevronDown,
+  Check,
+  X,
+  Paintbrush,
+  Rows3,
+  Edit3,
+  RefreshCw,
+  FlipVertical2,
 } from 'lucide-react';
 
 type RibbonTabId = 'architecture' | 'annotate' | 'site' | 'view' | 'modify';
@@ -73,6 +80,7 @@ interface RibbonToolDef {
   disabled?: boolean;
   upcoming?: boolean;
   danger?: boolean;
+  variant?: 'contextual' | 'sketch-confirm' | 'sketch-cancel';
   onClick?: () => void;
 }
 
@@ -107,6 +115,12 @@ const TOOL_LABELS: Record<ToolType, string> = {
   copy: 'Copiar (CO)',
   rotate: 'Rotacionar (RO)',
   mirror: 'Espelhar (MM)',
+  trimExtend: 'Aparar / Estender (TR)',
+  split: 'Dividir Elemento (SL)',
+  offset: 'Deslocar / Offset (OF)',
+  align: 'Alinhar (AL)',
+  matchProperties: 'Igualar Propriedades (MA)',
+  array: 'Matriz Linear (AR)',
 };
 
 export const CADRibbon: React.FC<CADRibbonProps> = ({
@@ -126,14 +140,24 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
     selectedElementIds,
     showOpeningTags,
     clipboard,
+    elements,
+    sketchEdit,
+    modifyOptions,
   } = useBIM();
   const [activeRibbonTab, setActiveRibbonTab] = useState<RibbonTabId>('architecture');
   const [isCollapsed, setIsCollapsed] = useState(false);
   const prevTabBeforeModifyRef = useRef<RibbonTabId>('architecture');
   const prevSelectionCountRef = useRef<number>(0);
 
-  // Troca contextual automática para a aba Modificar ao selecionar elementos (estilo Autodesk Revit)
+  // Troca contextual automática para a aba Modificar ao selecionar elementos ou entrar em Modo Croqui (estilo Revit)
   useEffect(() => {
+    if (sketchEdit) {
+      if (activeRibbonTab !== 'modify') {
+        prevTabBeforeModifyRef.current = activeRibbonTab;
+        setActiveRibbonTab('modify');
+      }
+      return;
+    }
     const prevCount = prevSelectionCountRef.current;
     const currCount = selectedElementIds.length;
     if (prevCount === 0 && currCount > 0) {
@@ -147,7 +171,51 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
       }
     }
     prevSelectionCountRef.current = currCount;
-  }, [selectedElementIds.length, activeRibbonTab, activeTool]);
+  }, [selectedElementIds.length, activeRibbonTab, activeTool, sketchEdit]);
+
+  // Identifica o elemento selecionado único para ações contextuais estilo Revit ("Modificar | Pisos", etc.)
+  const singleSelectedId = selectedElementIds.length === 1 ? selectedElementIds[0] : null;
+  const selectedContextInfo = (() => {
+    if (sketchEdit) {
+      return {
+        tabTitle: sketchEdit.closed ? 'Modificar | Editar Limite' : 'Modificar | Editar Caminho',
+        kind: sketchEdit.elementKind as string,
+        canEditBoundary: false,
+      };
+    }
+    if (!singleSelectedId) {
+      return {
+        tabTitle: selectedElementIds.length > 1 ? 'Modificar | Seleção Múltipla' : 'Modificar',
+        kind: null as string | null,
+        canEditBoundary: false,
+      };
+    }
+    if (elements.floors.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Pisos', kind: 'floor', canEditBoundary: true };
+    if (elements.roofs.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Telhados', kind: 'roof', canEditBoundary: true };
+    if (elements.rooms.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Ambientes', kind: 'room', canEditBoundary: true };
+    if (elements.filledRegions.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Hachuras', kind: 'filledRegion', canEditBoundary: true };
+    if (elements.siteBoundaries.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Terreno', kind: 'siteBoundary', canEditBoundary: true };
+    if (elements.railings.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Guarda-Corpos', kind: 'railing', canEditBoundary: true };
+    if (elements.walls.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Paredes', kind: 'wall', canEditBoundary: false };
+    if (elements.doors.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Portas', kind: 'door', canEditBoundary: false };
+    if (elements.windows.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Janelas', kind: 'window', canEditBoundary: false };
+    if (elements.columns.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Pilares', kind: 'column', canEditBoundary: false };
+    if (elements.stairs.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Escadas', kind: 'stair', canEditBoundary: false };
+    if (elements.blocks.some((e) => e.id === singleSelectedId))
+      return { tabTitle: 'Modificar | Mobiliário', kind: 'block', canEditBoundary: false };
+    return { tabTitle: 'Modificar', kind: null, canEditBoundary: false };
+  })();
 
   const currentVisKey =
     activeView === 'plan'
@@ -174,14 +242,35 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
         tool === 'move' ||
         tool === 'copy' ||
         tool === 'rotate' ||
-        tool === 'mirror')
+        tool === 'mirror' ||
+        tool === 'array')
     ) {
       bimStore.setActiveTool(tool);
       return;
     }
 
-    if (tool === 'move' || tool === 'copy' || tool === 'rotate' || tool === 'mirror') {
+    if (
+      tool === 'move' ||
+      tool === 'copy' ||
+      tool === 'rotate' ||
+      tool === 'mirror' ||
+      tool === 'array'
+    ) {
       if (activeView !== 'plan' && activeView !== 'sitePlan') {
+        bimStore.openViewTab('plan');
+      }
+      bimStore.setActiveTool(tool);
+      return;
+    }
+
+    if (
+      tool === 'trimExtend' ||
+      tool === 'split' ||
+      tool === 'offset' ||
+      tool === 'align' ||
+      tool === 'matchProperties'
+    ) {
+      if (activeView !== 'plan') {
         bimStore.openViewTab('plan');
       }
       bimStore.setActiveTool(tool);
@@ -202,15 +291,17 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
     bimStore.setActiveTool(tool);
   };
 
-  const tabs: { id: RibbonTabId; label: string; badge?: number }[] = [
+  const tabs: { id: RibbonTabId; label: string; badge?: number; contextual?: boolean; sketch?: boolean }[] = [
     { id: 'architecture', label: 'Arquitetura' },
     { id: 'annotate', label: 'Anotar' },
     { id: 'site', label: 'Terreno e Situação' },
     { id: 'view', label: 'Vista' },
     {
       id: 'modify',
-      label: 'Modificar',
-      badge: selectedElementIds.length > 0 ? selectedElementIds.length : undefined,
+      label: selectedContextInfo.tabTitle,
+      badge: !sketchEdit && selectedElementIds.length > 0 ? selectedElementIds.length : undefined,
+      contextual: Boolean(!sketchEdit && selectedElementIds.length > 0),
+      sketch: Boolean(sketchEdit),
     },
   ];
 
@@ -538,6 +629,124 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
     ],
 
     modify: [
+      ...(sketchEdit
+        ? [
+            {
+              id: 'sketchMode',
+              title: 'Modo Croqui',
+              tools: [
+                {
+                  id: 'sketchConfirm',
+                  label: 'Concluir',
+                  tooltip: 'Confirmar e aplicar novo perímetro (Enter)',
+                  shortcut: '↵',
+                  icon: <Check size={20} />,
+                  variant: 'sketch-confirm' as const,
+                  disabled: sketchEdit.points.length < (sketchEdit.closed ? 3 : 2),
+                  onClick: () => bimStore.commitSketchEdit(),
+                },
+                {
+                  id: 'sketchCancel',
+                  label: 'Cancelar',
+                  tooltip: 'Cancelar edição de perímetro sem salvar (Esc)',
+                  shortcut: 'Esc',
+                  icon: <X size={20} />,
+                  variant: 'sketch-cancel' as const,
+                  onClick: () => bimStore.cancelSketchEdit(),
+                },
+                {
+                  id: 'sketchRedraw',
+                  label: 'Redesenhar',
+                  tooltip: 'Limpar contorno atual e redesenhar novos pontos do zero',
+                  icon: <PenTool size={20} />,
+                  active: sketchEdit.redrawMode,
+                  onClick: () => bimStore.setSketchRedrawMode(!sketchEdit.redrawMode),
+                },
+                ...(sketchEdit.elementKind === 'room'
+                  ? [
+                      {
+                        id: 'sketchRecalcRoom',
+                        label: 'Pelas Paredes',
+                        tooltip: 'Recalcular limite do ambiente automaticamente pelas paredes fechadas',
+                        icon: <RefreshCw size={20} />,
+                        variant: 'contextual' as const,
+                        onClick: () => bimStore.recalculateRoomBoundaryFromWalls(sketchEdit.elementId),
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ]
+        : [
+            ...(selectedContextInfo.canEditBoundary ||
+            selectedContextInfo.kind === 'door' ||
+            selectedContextInfo.kind === 'roof'
+              ? [
+                  {
+                    id: 'contextMode',
+                    title: 'Modo',
+                    tools: [
+                      ...(selectedContextInfo.canEditBoundary && singleSelectedId
+                        ? [
+                            {
+                              id: 'editBoundary',
+                              label: selectedContextInfo.kind === 'railing' ? 'Editar Caminho' : 'Editar Limite',
+                              tooltip:
+                                selectedContextInfo.kind === 'railing'
+                                  ? 'Entrar no Modo Croqui para editar os pontos do caminho (ou duplo clique)'
+                                  : 'Entrar no Modo Croqui (Revit) para editar vértices e arestas do perímetro (ou duplo clique)',
+                              icon: <Edit3 size={20} />,
+                              variant: 'contextual' as const,
+                              onClick: () => bimStore.startSketchEdit(singleSelectedId),
+                            },
+                          ]
+                        : []),
+                      ...(selectedContextInfo.kind === 'room' && singleSelectedId
+                        ? [
+                            {
+                              id: 'recalcRoomWalls',
+                              label: 'Recalcular',
+                              tooltip: 'Recalcular perímetro e área m² do ambiente pelas paredes ao redor',
+                              icon: <RefreshCw size={20} />,
+                              onClick: () => bimStore.recalculateRoomBoundaryFromWalls(singleSelectedId),
+                            },
+                          ]
+                        : []),
+                      ...(selectedContextInfo.kind === 'roof' && singleSelectedId
+                        ? [
+                            {
+                              id: 'rotateRoofSlope',
+                              label: 'Girar Água',
+                              tooltip: 'Girar orientação da cumeeira / caimento do telhado em 90°',
+                              icon: <RotateCw size={20} />,
+                              onClick: () => bimStore.rotateRoofSlope90(singleSelectedId),
+                            },
+                          ]
+                        : []),
+                      ...(selectedContextInfo.kind === 'door'
+                        ? [
+                            {
+                              id: 'flipDoorFacing',
+                              label: 'Inv. Lado',
+                              tooltip: 'Inverter lado de abertura da porta (Espaço)',
+                              shortcut: 'Spc',
+                              icon: <FlipVertical2 size={20} />,
+                              onClick: () => bimStore.flipSelectedDoorsFacing(),
+                            },
+                            {
+                              id: 'flipDoorHand',
+                              label: 'Inv. Mão',
+                              tooltip: 'Inverter mão (dobradiça esquerda / direita)',
+                              icon: <FlipHorizontal2 size={20} />,
+                              onClick: () => bimStore.flipSelectedDoorsHand(),
+                            },
+                          ]
+                        : []),
+                    ],
+                  },
+                ]
+              : []),
+          ]),
       {
         id: 'transform',
         title: 'Transformar',
@@ -549,7 +758,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             shortcut: 'MV',
             icon: <Move size={20} />,
             active: activeTool === 'move',
-            disabled: selectedElementIds.length === 0 && activeTool !== 'move',
+            disabled: Boolean(sketchEdit) || (selectedElementIds.length === 0 && activeTool !== 'move'),
             onClick: () => activateTool('move'),
           },
           {
@@ -559,7 +768,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             shortcut: 'CO',
             icon: <Copy size={20} />,
             active: activeTool === 'copy',
-            disabled: selectedElementIds.length === 0 && activeTool !== 'copy',
+            disabled: Boolean(sketchEdit) || (selectedElementIds.length === 0 && activeTool !== 'copy'),
             onClick: () => activateTool('copy'),
           },
           {
@@ -569,7 +778,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             shortcut: 'RO',
             icon: <RotateCw size={20} />,
             active: activeTool === 'rotate',
-            disabled: selectedElementIds.length === 0 && activeTool !== 'rotate',
+            disabled: Boolean(sketchEdit) || (selectedElementIds.length === 0 && activeTool !== 'rotate'),
             onClick: () => activateTool('rotate'),
           },
           {
@@ -579,42 +788,64 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             shortcut: 'MM',
             icon: <FlipHorizontal2 size={20} />,
             active: activeTool === 'mirror',
-            disabled: selectedElementIds.length === 0 && activeTool !== 'mirror',
+            disabled: Boolean(sketchEdit) || (selectedElementIds.length === 0 && activeTool !== 'mirror'),
             onClick: () => activateTool('mirror'),
+          },
+          {
+            id: 'array',
+            label: 'Matriz',
+            tooltip: 'Matriz Linear — cria N cópias espaçadas por 2º elemento ou Último (AR)',
+            shortcut: 'AR',
+            icon: <Rows3 size={20} />,
+            active: activeTool === 'array',
+            disabled: Boolean(sketchEdit) || (selectedElementIds.length === 0 && activeTool !== 'array'),
+            onClick: () => activateTool('array'),
           },
         ],
       },
       {
         id: 'geometry',
-        title: 'Geometria (9B)',
+        title: 'Geometria',
         tools: [
           {
             id: 'trimExtend',
             label: 'Aparar',
-            tooltip: 'Aparar / Estender canto entre paredes (Trim/Extend) — Fase 9B',
+            tooltip: 'Aparar / Estender canto entre paredes ou linhas (TR)',
+            shortcut: 'TR',
             icon: <CornerDownRight size={20} />,
-            upcoming: true,
+            active: activeTool === 'trimExtend',
+            disabled: Boolean(sketchEdit),
+            onClick: () => activateTool('trimExtend'),
           },
           {
             id: 'splitWall',
             label: 'Dividir',
-            tooltip: 'Dividir parede em dois segmentos (Split) — Fase 9B',
+            tooltip: 'Dividir parede ou linha em dois segmentos mantendo portas/janelas (SL)',
+            shortcut: 'SL',
             icon: <Split size={20} />,
-            upcoming: true,
+            active: activeTool === 'split',
+            disabled: Boolean(sketchEdit),
+            onClick: () => activateTool('split'),
           },
           {
             id: 'offset',
             label: 'Deslocar',
-            tooltip: 'Criar cópia paralela a distância fixa (Offset) — Fase 9B',
+            tooltip: 'Criar cópia ou mover paralelamente a distância fixa (OF)',
+            shortcut: 'OF',
             icon: <CopyPlus size={20} />,
-            upcoming: true,
+            active: activeTool === 'offset',
+            disabled: Boolean(sketchEdit),
+            onClick: () => activateTool('offset'),
           },
           {
             id: 'align',
             label: 'Alinhar',
-            tooltip: 'Alinhar faces ou eixos entre elementos (Align) — Fase 9B',
+            tooltip: 'Alinhar elementos a uma face/eixo de referência (AL)',
+            shortcut: 'AL',
             icon: <AlignLeft size={20} />,
-            upcoming: true,
+            active: activeTool === 'align',
+            disabled: Boolean(sketchEdit),
+            onClick: () => activateTool('align'),
           },
         ],
       },
@@ -623,12 +854,22 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
         title: 'Ação & Vista',
         tools: [
           {
+            id: 'matchProperties',
+            label: 'Igualar',
+            tooltip: 'Igualar Propriedades de Tipo — copia estilo/dimensões de um elemento para outros (MA)',
+            shortcut: 'MA',
+            icon: <Paintbrush size={20} />,
+            active: activeTool === 'matchProperties',
+            disabled: Boolean(sketchEdit),
+            onClick: () => activateTool('matchProperties'),
+          },
+          {
             id: 'createSimilar',
             label: 'Similar',
             tooltip: 'Criar Similar — copia tipo/dimensões e ativa a ferramenta de criação (CS)',
             shortcut: 'CS',
             icon: <Sparkles size={20} />,
-            disabled: selectedElementIds.length === 0,
+            disabled: Boolean(sketchEdit) || selectedElementIds.length === 0,
             onClick: () => {
               if (selectedElementIds.length > 0) bimStore.createSimilar(selectedElementIds[0]);
             },
@@ -639,7 +880,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             tooltip: 'Fixar / Desafixar elementos contra movimentação e exclusão acidental (PN)',
             shortcut: 'PN',
             icon: <Pin size={20} />,
-            disabled: selectedElementIds.length === 0,
+            disabled: Boolean(sketchEdit) || selectedElementIds.length === 0,
             onClick: () => {
               if (selectedElementIds.length > 0) bimStore.togglePinElements(selectedElementIds);
             },
@@ -650,7 +891,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
             tooltip: 'Ocultar elementos selecionados nesta vista (EH) — use a Lâmpada para reexibir',
             shortcut: 'EH',
             icon: <EyeOff size={20} />,
-            disabled: selectedElementIds.length === 0 || !currentVisKey,
+            disabled: Boolean(sketchEdit) || selectedElementIds.length === 0 || !currentVisKey,
             onClick: () => {
               if (selectedElementIds.length > 0 && currentVisKey) {
                 bimStore.hideInView(currentVisKey, selectedElementIds);
@@ -665,7 +906,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
               : 'Copie um elemento primeiro com Ctrl+C',
             shortcut: 'Ctrl+V',
             icon: <ClipboardPaste size={20} />,
-            disabled: !clipboard,
+            disabled: Boolean(sketchEdit) || !clipboard,
             onClick: () => bimStore.pasteFromClipboard(),
           },
           {
@@ -677,7 +918,7 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
                 : 'Selecione um ou mais elementos para excluir (Del)',
             shortcut: 'Del',
             icon: <Trash2 size={20} />,
-            disabled: selectedElementIds.length === 0,
+            disabled: Boolean(sketchEdit) || selectedElementIds.length === 0,
             danger: true,
             onClick: () => {
               if (selectedElementIds.length > 0) {
@@ -825,11 +1066,13 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
         <div className="ribbon-tabs-list" role="tablist" aria-label="Abas de Ferramentas">
           {tabs.map((tab) => {
             const isTabActive = activeRibbonTab === tab.id;
-            const tabClass = isTabActive
-              ? isCollapsed
-                ? 'ribbon-tab-btn collapsed-active'
-                : 'ribbon-tab-btn active'
-              : 'ribbon-tab-btn';
+            const tabClass = [
+              'ribbon-tab-btn',
+              isTabActive ? (isCollapsed ? 'collapsed-active' : 'active') : '',
+              tab.sketch ? 'sketch-active' : tab.contextual ? 'contextual' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
 
             return (
               <button
@@ -922,6 +1165,9 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
                     tool.active ? 'active' : '',
                     tool.upcoming ? 'upcoming' : '',
                     tool.danger ? 'danger' : '',
+                    tool.variant === 'contextual' ? 'contextual-accent' : '',
+                    tool.variant === 'sketch-confirm' ? 'sketch-confirm' : '',
+                    tool.variant === 'sketch-cancel' ? 'sketch-cancel' : '',
                   ]
                     .filter(Boolean)
                     .join(' ');
@@ -948,6 +1194,183 @@ export const CADRibbon: React.FC<CADRibbonProps> = ({
               <div className="ribbon-group-label">{group.title}</div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Linha 4: Barra de Opções Contextual estilo Autodesk Revit (Options Bar) */}
+      {(sketchEdit ||
+        activeTool === 'offset' ||
+        activeTool === 'array' ||
+        activeTool === 'copy' ||
+        activeTool === 'trimExtend' ||
+        activeTool === 'split' ||
+        activeTool === 'align' ||
+        activeTool === 'matchProperties') && (
+        <div className={`ribbon-options-bar ${sketchEdit ? 'sketch-mode' : ''}`}>
+          {sketchEdit ? (
+            <>
+              <span className="ribbon-options-pill">
+                <Edit3 size={12} />
+                {sketchEdit.closed ? 'Editar Limite' : 'Editar Caminho'} — {sketchEdit.elementLabel}
+              </span>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>
+                {sketchEdit.redrawMode
+                  ? 'Clique os novos vértices do contorno (clique no 1º ponto ou Enter para fechar)'
+                  : 'Arraste vértices ou arestas • Clique (+) no meio da aresta p/ inserir vértice • Del/botão dir. p/ remover'}
+              </span>
+              <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  className={`ribbon-options-btn ${sketchEdit.redrawMode ? 'active' : ''}`}
+                  onClick={() => bimStore.setSketchRedrawMode(!sketchEdit.redrawMode)}
+                >
+                  <PenTool size={12} />
+                  {sketchEdit.redrawMode ? 'Sair de Redesenhar' : 'Redesenhar'}
+                </button>
+                {sketchEdit.elementKind === 'room' && (
+                  <button
+                    className="ribbon-options-btn"
+                    onClick={() => bimStore.recalculateRoomBoundaryFromWalls(sketchEdit.elementId)}
+                  >
+                    <RefreshCw size={12} />
+                    Pelas Paredes
+                  </button>
+                )}
+                <button
+                  className="ribbon-options-btn confirm"
+                  disabled={sketchEdit.points.length < (sketchEdit.closed ? 3 : 2)}
+                  onClick={() => bimStore.commitSketchEdit()}
+                >
+                  <Check size={12} />
+                  Concluir (Enter)
+                </button>
+                <button
+                  className="ribbon-options-btn cancel"
+                  onClick={() => bimStore.cancelSketchEdit()}
+                >
+                  <X size={12} />
+                  Cancelar (Esc)
+                </button>
+              </div>
+            </>
+          ) : activeTool === 'offset' ? (
+            <>
+              <span className="ribbon-options-pill">Deslocar (OF)</span>
+              <label>
+                Distância (m):
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0.01}
+                  max={50}
+                  value={modifyOptions.offsetDistance}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val) && val > 0) bimStore.setModifyOptions({ offsetDistance: val });
+                  }}
+                />
+              </label>
+              <label style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={modifyOptions.offsetCopy}
+                  onChange={(e) => bimStore.setModifyOptions({ offsetCopy: e.target.checked })}
+                />
+                Copiar
+              </label>
+              <span style={{ color: '#94a3b8', fontSize: '11px' }}>
+                Passe o mouse sobre uma parede, linha ou piso para ver a prévia e clique para aplicar.
+              </span>
+            </>
+          ) : activeTool === 'array' ? (
+            <>
+              <span className="ribbon-options-pill">Matriz Linear (AR)</span>
+              <label>
+                Número (N):
+                <input
+                  type="number"
+                  step={1}
+                  min={2}
+                  max={30}
+                  value={modifyOptions.arrayCount}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    if (!isNaN(val) && val >= 2 && val <= 30) {
+                      bimStore.setModifyOptions({ arrayCount: val });
+                    }
+                  }}
+                />
+              </label>
+              <span style={{ color: '#cbd5e1' }}>Mover para:</span>
+              <button
+                className={`ribbon-options-btn ${modifyOptions.arrayMode === 'second' ? 'active' : ''}`}
+                onClick={() => bimStore.setModifyOptions({ arrayMode: 'second' })}
+              >
+                2º elemento
+              </button>
+              <button
+                className={`ribbon-options-btn ${modifyOptions.arrayMode === 'last' ? 'active' : ''}`}
+                onClick={() => bimStore.setModifyOptions({ arrayMode: 'last' })}
+              >
+                Último
+              </button>
+              <span style={{ color: '#94a3b8', fontSize: '11px' }}>
+                Clique no ponto base e depois no destino (ou digite a distância + Enter).
+              </span>
+            </>
+          ) : activeTool === 'copy' ? (
+            <>
+              <span className="ribbon-options-pill">Copiar (CO)</span>
+              <label style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={modifyOptions.copyMultiple}
+                  onChange={(e) => bimStore.setModifyOptions({ copyMultiple: e.target.checked })}
+                />
+                Múltiplo
+              </label>
+              <span style={{ color: '#94a3b8', fontSize: '11px' }}>
+                Clique no ponto base → destino (ou digite a distância em metros + Enter).
+              </span>
+            </>
+          ) : activeTool === 'trimExtend' ? (
+            <>
+              <span className="ribbon-options-pill">Aparar / Estender Canto (TR)</span>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>
+                Clique na 1ª parede/linha (no lado que deseja manter) e depois na 2ª parede/linha para fechar o canto.
+              </span>
+            </>
+          ) : activeTool === 'split' ? (
+            <>
+              <span className="ribbon-options-pill">Dividir Elemento (SL)</span>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>
+                Clique em qualquer ponto ao longo de uma parede ou linha para dividi-la em dois segmentos (portas/janelas são mantidas).
+              </span>
+            </>
+          ) : activeTool === 'align' ? (
+            <>
+              <span className="ribbon-options-pill">Alinhar (AL)</span>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>
+                1º clique: selecione a linha/parede de referência • 2º clique: selecione o elemento que será alinhado.
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="ribbon-options-pill">Igualar Propriedades (MA)</span>
+              <span style={{ color: '#cbd5e1', fontSize: '11px' }}>
+                {modifyOptions.matchSourceId
+                  ? 'Origem capturada! Clique nos elementos do mesmo tipo para aplicar as propriedades.'
+                  : '1º clique: selecione o elemento de origem (ex.: parede, porta, janela, piso) para copiar o tipo.'}
+              </span>
+              {modifyOptions.matchSourceId && (
+                <button
+                  className="ribbon-options-btn"
+                  onClick={() => bimStore.setModifyOptions({ matchSourceId: null })}
+                >
+                  Trocar Origem
+                </button>
+              )}
+            </>
+          )}
         </div>
       )}
     </header>

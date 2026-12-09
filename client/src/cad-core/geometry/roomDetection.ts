@@ -111,6 +111,17 @@ export function computeInteriorLabelPoint(poly: Point2D[]): Point2D {
 }
 
 /**
+ * Retorna a posição mundial efetiva da etiqueta do ambiente (ponto interno + labelOffset manual).
+ */
+export function getRoomLabelWorldPos(room: { polygon: Point2D[]; labelOffset?: Point2D }): Point2D {
+  const base = computeInteriorLabelPoint(room.polygon);
+  return {
+    x: base.x + (room.labelOffset?.x ?? 0),
+    y: base.y + (room.labelOffset?.y ?? 0),
+  };
+}
+
+/**
  * Interseção de segmentos (com pequena extensão tolerante nas pontas para fechar encontros T/L).
  */
 function intersectSegmentsParam(

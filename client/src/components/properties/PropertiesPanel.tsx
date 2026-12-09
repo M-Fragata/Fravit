@@ -2679,6 +2679,26 @@ export const PropertiesPanel: React.FC = () => {
                   </div>
                 </div>
               )}
+
+              {selectedRooms.some((rm) => rm.labelOffset && (Math.abs(rm.labelOffset.x) > 0.005 || Math.abs(rm.labelOffset.y) > 0.005)) && (
+                <button
+                  type="button"
+                  onClick={() => bimStore.updateElements(selectedCategoryIds, 'room', { labelOffset: undefined })}
+                  style={{
+                    width: '100%',
+                    padding: '6px 10px',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    background: 'rgba(56, 189, 248, 0.12)',
+                    color: '#38bdf8',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    borderRadius: 5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Centralizar texto do ambiente
+                </button>
+              )}
             </>
           )}
 

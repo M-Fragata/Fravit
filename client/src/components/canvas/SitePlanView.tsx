@@ -2,7 +2,13 @@ import React, { useMemo, useRef, useState, useEffect, useCallback } from 'react'
 import { Maximize2, ZoomIn, ZoomOut, Map, Ruler, MousePointer2, Type, RotateCcw, Lightbulb } from 'lucide-react';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
 import { computeSitePlanData, type SitePlanAutoDim } from '../../cad-core/geometry/sheetProjection';
-import { computeUrbanMetrics } from '../../cad-core/geometry/urbanMetrics';
+import { computeUrbanMetrics, computePolygonAreaM2 } from '../../cad-core/geometry/urbanMetrics';
+import { computeInteriorLabelPoint } from '../../cad-core/geometry/roomDetection';
+import {
+  dragPolygonEdge,
+  insertPolygonVertex,
+  removePolygonVertex,
+} from '../../cad-core/geometry/modifyGeometry';
 import { getBlockCatalogItem } from '../../cad-core/geometry/blockLibrary';
 import { computeRoofSlopeSymbolPaper } from '../../cad-core/geometry/annotations2D';
 import { computeDimensionLabelLayout } from '../../cad-core/geometry/revitDimension';
@@ -63,6 +69,17 @@ type SiteDragState =
       mode: 'drag_crop_edge';
       edge: 'left' | 'right' | 'top' | 'bottom';
       currentBox: CropBox2D;
+    }
+  | {
+      mode: 'drag_sketch_vertex';
+      index: number;
+      origPoints: Point2D[];
+    }
+  | {
+      mode: 'drag_sketch_edge';
+      index: number;
+      startWorld: Point2D;
+      origPoints: Point2D[];
     };
 
 let siteIdCounter = 0;
@@ -97,6 +114,8 @@ export const SitePlanView: React.FC = () => {
     viewSettings,
     viewVisibility,
     revealHiddenMode,
+    sketchEdit,
+    modifyOptions,
   } = useBIM();
   const containerRef = useRef<HTMLDivElement>(null);
   const siteVisKey = getViewVisibilityKey('sitePlan');
@@ -417,6 +436,32 @@ export const SitePlanView: React.FC = () => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
+      if (sketchEdit) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          bimStore.cancelSketchEdit();
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          bimStore.commitSketchEdit();
+          return;
+        }
+        if ((e.key === 'Delete' || e.key === 'Backspace') && sketchEdit.selectedVertexIndex !== null) {
+          e.preventDefault();
+          const nextPts = removePolygonVertex(
+            sketchEdit.points,
+            sketchEdit.selectedVertexIndex,
+            sketchEdit.closed
+          );
+          if (nextPts) {
+            bimStore.updateSketchPoints(nextPts, null);
+          }
+          return;
+        }
+        return;
+      }
+
       if (e.key === 'Tab' && activeTool === 'select') {
         const list = hoveredCandidatesRef.current;
         if (list.length > 0) {
@@ -472,6 +517,7 @@ export const SitePlanView: React.FC = () => {
     elements.textNotes,
     elements.northArrows,
     updateAutoDimOverride,
+    sketchEdit,
   ]);
 
   // Helper de renderização de cota técnica completa (Revit / ABNT NBR: linhas de chamada + ticks 45° + texto 2.0mm)
@@ -712,9 +758,35 @@ export const SitePlanView: React.FC = () => {
     const snap = computeSiteSnap(raw, dimP1 || transformBasePt, e.shiftKey);
     const pt = snap.point;
 
-    // 0. Ferramentas Transformar (MV / CO / RO / MM) diretamente na Situação
+    // 00. Modo Croqui (Editar Limite de Lote ou Telhado na Situação)
+    if (sketchEdit) {
+      if (sketchEdit.redrawMode) {
+        if (sketchEdit.closed && sketchEdit.points.length >= 3) {
+          const s0 = toScreen(sketchEdit.points[0].x, sketchEdit.points[0].y);
+          const rect = containerRef.current?.getBoundingClientRect();
+          if (rect) {
+            const sx = e.clientX - rect.left;
+            const sy = e.clientY - rect.top;
+            if (Math.hypot(sx - s0.sx, sy - s0.sy) <= 13) {
+              bimStore.setSketchRedrawMode(false);
+              return;
+            }
+          }
+        }
+        bimStore.updateSketchPoints([...sketchEdit.points, { ...pt }], sketchEdit.points.length);
+      } else {
+        bimStore.setSketchSelectedVertex(null);
+      }
+      return;
+    }
+
+    // 0. Ferramentas Transformar (MV / CO / RO / MM / AR) diretamente na Situação
     if (
-      (activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') &&
+      (activeTool === 'move' ||
+        activeTool === 'copy' ||
+        activeTool === 'rotate' ||
+        activeTool === 'mirror' ||
+        activeTool === 'array') &&
       selectedElementIds.length > 0
     ) {
       if (!transformBasePt) {
@@ -726,6 +798,18 @@ export const SitePlanView: React.FC = () => {
           bimStore.setActiveTool('select');
         } else if (activeTool === 'copy') {
           bimStore.copyElements(selectedElementIds, { x: pt.x - transformBasePt.x, y: pt.y - transformBasePt.y });
+          if (!modifyOptions.copyMultiple) {
+            setTransformBasePt(null);
+            bimStore.setActiveTool('select');
+          }
+        } else if (activeTool === 'array') {
+          bimStore.arrayElements(
+            selectedElementIds,
+            transformBasePt,
+            pt,
+            modifyOptions.arrayCount,
+            modifyOptions.arrayMode
+          );
           setTransformBasePt(null);
           bimStore.setActiveTool('select');
         } else if (activeTool === 'rotate') {
@@ -866,7 +950,23 @@ export const SitePlanView: React.FC = () => {
 
     if (dragStateRef.current) {
       const ds = dragStateRef.current;
-      if (ds.mode === 'drag_crop_edge') {
+      if (ds.mode === 'drag_sketch_vertex') {
+        if (sketchEdit) {
+          const snap = computeSiteSnap(raw, null, e.shiftKey);
+          const target = snap.point;
+          const nextPts = ds.origPoints.map((p, idx) => (idx === ds.index ? { ...target } : { ...p }));
+          bimStore.updateSketchPoints(nextPts, ds.index);
+          setSnappedPt(target);
+        }
+      } else if (ds.mode === 'drag_sketch_edge') {
+        if (sketchEdit) {
+          const snap = computeSiteSnap(raw, null, e.shiftKey);
+          const cur = snap.point;
+          const delta = { x: cur.x - ds.startWorld.x, y: cur.y - ds.startWorld.y };
+          const nextPts = dragPolygonEdge(ds.origPoints, ds.index, delta, sketchEdit.closed);
+          bimStore.updateSketchPoints(nextPts);
+        }
+      } else if (ds.mode === 'drag_crop_edge') {
         const minSpan = 1.5;
         const nextBox: CropBox2D = { ...ds.currentBox };
         if (ds.edge === 'left') nextBox.minX = Math.min(nextBox.maxX - minSpan, raw.x);
@@ -986,7 +1086,9 @@ export const SitePlanView: React.FC = () => {
     const ds = dragStateRef.current;
     if (!ds) return;
 
-    if (ds.mode === 'drag_crop_edge') {
+    if (ds.mode === 'drag_sketch_vertex' || ds.mode === 'drag_sketch_edge') {
+      // Estado já atualizado ao vivo em sketchEdit; confirmação via Concluir/Enter
+    } else if (ds.mode === 'drag_crop_edge') {
       bimStore.updateViewSettings('sitePlan', undefined, { cropBox: ds.currentBox }, true);
     } else if (ds.mode === 'drag_auto_dim') {
       if (Math.abs(ds.currentOffset - ds.initialOffset) > 0.02) {
@@ -1052,12 +1154,11 @@ export const SitePlanView: React.FC = () => {
         height: '100%',
         position: 'relative',
         overflow: 'hidden',
-        backgroundColor: isPaper ? '#ffffff' : '#0b1120',
-        backgroundImage: isPaper
-          ? 'linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px)'
-          : undefined,
-        backgroundSize: isPaper ? `${Math.max(16, zoom)}px ${Math.max(16, zoom)}px` : undefined,
-        backgroundPosition: isPaper ? `${pan.x}px ${pan.y}px` : undefined,
+        backgroundColor: '#ffffff',
+        backgroundImage:
+          'linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px)',
+        backgroundSize: `${Math.max(16, zoom)}px ${Math.max(16, zoom)}px`,
+        backgroundPosition: `${pan.x}px ${pan.y}px`,
         userSelect: 'none',
         cursor: dragState ? 'grabbing' : activeTool === 'select' ? 'default' : 'crosshair',
       }}
@@ -1483,35 +1584,34 @@ export const SitePlanView: React.FC = () => {
                     fill={
                       isWire
                         ? 'none'
-                        : isPaper
-                          ? isLotSel
-                            ? 'rgba(2, 132, 199, 0.08)'
-                            : isLotHover
-                              ? 'rgba(2, 132, 199, 0.04)'
-                              : '#ffffff'
-                          : isLotSel
-                            ? 'rgba(56, 189, 248, 0.1)'
-                            : isLotHover
-                              ? 'rgba(56, 189, 248, 0.07)'
-                              : 'rgba(16, 185, 129, 0.06)'
+                        : isLotSel
+                          ? 'rgba(2, 132, 199, 0.09)'
+                          : isLotHover
+                            ? 'rgba(2, 132, 199, 0.04)'
+                            : isPaper
+                              ? '#ffffff'
+                              : '#f0fdf4'
                     }
                     stroke={
                       isLotSel || isLotHover
-                        ? isPaper
-                          ? '#0284c7'
-                          : '#38bdf8'
+                        ? '#0284c7'
                         : isPaper
                           ? '#0f172a'
-                          : '#10b981'
+                          : '#15803d'
                     }
                     strokeWidth={Math.max(0.9, (isLotSel ? 0.65 : isLotHover ? 0.56 : 0.45) * pxPerMm)}
                     strokeDasharray={`${3.2 * pxPerMm},${1.4 * pxPerMm},${0.6 * pxPerMm},${1.4 * pxPerMm}`}
                     style={{ cursor: activeTool === 'select' ? 'pointer' : undefined }}
                     onPointerDown={(e) => {
-                      if (e.button !== 0 || activeTool !== 'select') return;
+                      if (sketchEdit || e.button !== 0 || activeTool !== 'select') return;
                       e.stopPropagation();
                       setSelectedAutoDim(null);
                       bimStore.setSelectedElementIds([lot.id]);
+                    }}
+                    onDoubleClick={(e) => {
+                      if (sketchEdit || activeTool !== 'select') return;
+                      e.stopPropagation();
+                      bimStore.startSketchEdit(lot.id);
                     }}
                   />
                   {lot.streetName && streetFs >= 2.2 && (
@@ -1522,7 +1622,7 @@ export const SitePlanView: React.FC = () => {
                       dominantBaseline="central"
                       fontSize={streetFs}
                       fontWeight="bold"
-                      fill={isPaper ? '#0f172a' : '#e2e8f0'}
+                      fill="#0f172a"
                     >
                       {lot.streetName.toUpperCase()}
                     </text>
@@ -1534,7 +1634,7 @@ export const SitePlanView: React.FC = () => {
                       textAnchor="end"
                       dominantBaseline="central"
                       fontSize={neighborFs}
-                      fill={isPaper ? '#475569' : '#94a3b8'}
+                      fill="#475569"
                       fontWeight="600"
                     >
                       {lot.leftNeighbor}
@@ -1547,7 +1647,7 @@ export const SitePlanView: React.FC = () => {
                       textAnchor="start"
                       dominantBaseline="central"
                       fontSize={neighborFs}
-                      fill={isPaper ? '#475569' : '#94a3b8'}
+                      fill="#475569"
                       fontWeight="600"
                     >
                       {lot.rightNeighbor}
@@ -1584,10 +1684,15 @@ export const SitePlanView: React.FC = () => {
                   key={id}
                   style={{ cursor: activeTool === 'select' ? 'pointer' : undefined }}
                   onPointerDown={(e) => {
-                    if (e.button !== 0 || activeTool !== 'select') return;
+                    if (sketchEdit || e.button !== 0 || activeTool !== 'select') return;
                     e.stopPropagation();
                     setSelectedAutoDim(null);
                     bimStore.setSelectedElementIds([id]);
+                  }}
+                  onDoubleClick={(e) => {
+                    if (sketchEdit || activeTool !== 'select') return;
+                    e.stopPropagation();
+                    bimStore.startSketchEdit(id);
                   }}
                 >
                   <polygon
@@ -1600,26 +1705,18 @@ export const SitePlanView: React.FC = () => {
                     fill={
                       isWire
                         ? 'none'
-                        : isPaper
-                          ? isRoofSel
-                            ? 'rgba(2, 132, 199, 0.14)'
-                            : isRoofHover
-                              ? 'rgba(2, 132, 199, 0.07)'
-                              : '#f8fafc'
-                          : isRoofSel
-                            ? 'rgba(56, 189, 248, 0.24)'
-                            : isRoofHover
-                              ? 'rgba(56, 189, 248, 0.14)'
-                              : 'rgba(13, 32, 54, 0.86)'
+                        : isRoofSel
+                          ? 'rgba(2, 132, 199, 0.16)'
+                          : isRoofHover
+                            ? 'rgba(2, 132, 199, 0.08)'
+                            : isPaper
+                              ? '#f8fafc'
+                              : '#fed7aa'
                     }
                     stroke={
-                      isPaper
-                        ? isRoofSel || isRoofHover
-                          ? '#0284c7'
-                          : '#0f172a'
-                        : isRoofSel || isRoofHover
-                          ? '#7dd3fc'
-                          : '#38bdf8'
+                      isRoofSel || isRoofHover
+                        ? '#0284c7'
+                        : '#0f172a'
                     }
                     strokeWidth={Math.max(0.8, (isRoofSel ? 0.6 : isRoofHover ? 0.52 : 0.4) * pxPerMm)}
                   />
@@ -1633,7 +1730,7 @@ export const SitePlanView: React.FC = () => {
                         y1={a.sy}
                         x2={b.sx}
                         y2={b.sy}
-                        stroke={isPaper ? '#0f172a' : '#7dd3fc'}
+                        stroke={isPaper ? '#0f172a' : '#7c2d12'}
                         strokeWidth={Math.max(0.6, 0.28 * pxPerMm)}
                       />
                     );
@@ -1648,7 +1745,7 @@ export const SitePlanView: React.FC = () => {
                       <g key={ai}>
                         <polygon
                           points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`}
-                          fill={isPaper ? '#0f172a' : '#f59e0b'}
+                          fill={isPaper ? '#0f172a' : '#c2410c'}
                         />
                         {sym.fontSizeMm >= 2.2 && (
                           <text
@@ -1657,7 +1754,7 @@ export const SitePlanView: React.FC = () => {
                             dominantBaseline="central"
                             fontSize={sym.fontSizeMm}
                             fontWeight="700"
-                            fill={isPaper ? '#0f172a' : '#fbbf24'}
+                            fill={isPaper ? '#0f172a' : '#9a3412'}
                           >
                             {sym.label}
                           </text>
@@ -1712,30 +1809,26 @@ export const SitePlanView: React.FC = () => {
                     fill={
                       isElementHiddenInView(b.id, siteVisKey, viewVisibility)
                         ? 'rgba(236, 72, 153, 0.28)'
-                        : isSel || isBlkHover
-                          ? isPaper
-                            ? isSel
-                              ? 'rgba(2, 132, 199, 0.14)'
-                              : 'rgba(2, 132, 199, 0.08)'
-                            : isSel
-                              ? 'rgba(56, 189, 248, 0.25)'
-                              : 'rgba(56, 189, 248, 0.14)'
-                          : isPaper
-                            ? '#ffffff'
-                            : 'rgba(15, 23, 42, 0.88)'
+                        : isSel
+                          ? 'rgba(2, 132, 199, 0.14)'
+                          : isBlkHover
+                            ? 'rgba(2, 132, 199, 0.08)'
+                            : isWire || isPaper
+                              ? '#ffffff'
+                              : b.blockType === 'water_tank'
+                                ? '#e0f2fe'
+                                : '#fef3c7'
                     }
                     stroke={
                       isElementHiddenInView(b.id, siteVisKey, viewVisibility)
                         ? '#ec4899'
                         : isSel || isBlkHover
-                          ? isPaper
-                            ? '#0284c7'
-                            : '#38bdf8'
+                          ? '#0284c7'
                           : isPaper
                             ? '#0f172a'
                             : b.blockType === 'water_tank'
-                              ? '#38bdf8'
-                              : '#f59e0b'
+                              ? '#0284c7'
+                              : '#b45309'
                     }
                     strokeWidth={Math.max(0.7, (isSel ? 0.48 : isBlkHover ? 0.42 : 0.3) * pxPerMm)}
                     strokeDasharray={b.blockType === 'water_tank' ? `${1.1 * pxPerMm},${0.7 * pxPerMm}` : undefined}
@@ -1743,15 +1836,15 @@ export const SitePlanView: React.FC = () => {
                   {fs >= 2.0 &&
                     (isTwoLine ? (
                       <>
-                        <text textAnchor="middle" dominantBaseline="central" y={-fs * 0.52} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
+                        <text textAnchor="middle" dominantBaseline="central" y={-fs * 0.52} fontSize={fs} fontWeight="bold" fill="#0f172a">
                           {parts[0]}
                         </text>
-                        <text textAnchor="middle" dominantBaseline="central" y={fs * 0.55} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
+                        <text textAnchor="middle" dominantBaseline="central" y={fs * 0.55} fontSize={fs} fontWeight="bold" fill="#0f172a">
                           {parts[1]}
                         </text>
                       </>
                     ) : (
-                      <text textAnchor="middle" dominantBaseline="central" y={0} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
+                      <text textAnchor="middle" dominantBaseline="central" y={0} fontSize={fs} fontWeight="bold" fill="#0f172a">
                         {rawTag}
                       </text>
                     ))}
@@ -1781,7 +1874,7 @@ export const SitePlanView: React.FC = () => {
                 pxPerMm,
                 idx,
                 {
-                  color: isPaper ? '#0f172a' : ad.kind === 'lotEdge' ? '#34d399' : '#38bdf8',
+                  color: isPaper ? '#0f172a' : ad.kind === 'lotEdge' ? '#15803d' : '#0369a1',
                   isSelected: isSel,
                   isHovered: isHover,
                   onPointerDown: (e) => {
@@ -1818,7 +1911,7 @@ export const SitePlanView: React.FC = () => {
                 pxPerMm,
                 siteData.autoDimensions.length + idx,
                 {
-                  color: isPaper ? '#0f172a' : '#f8fafc',
+                  color: isPaper ? '#0f172a' : '#0369a1',
                   isSelected: isSel,
                   isHovered: isHover,
                   onPointerDown: (e) => {
@@ -1887,7 +1980,7 @@ export const SitePlanView: React.FC = () => {
                   dominantBaseline="central"
                   fontSize={fs}
                   fontWeight="700"
-                  fill={isSel || isTnHover ? (isPaper ? '#0284c7' : '#38bdf8') : isPaper ? '#0f172a' : '#e2e8f0'}
+                  fill={isSel || isTnHover ? '#0284c7' : '#0f172a'}
                   style={{ cursor: activeTool === 'select' ? 'grab' : undefined }}
                   onPointerDown={(e) => {
                     if (e.button !== 0 || activeTool !== 'select') return;
@@ -1943,27 +2036,19 @@ export const SitePlanView: React.FC = () => {
                     cx={0}
                     cy={0}
                     r={r}
-                    fill={
-                      isSel || isNaHover
-                        ? isPaper
-                          ? 'rgba(2, 132, 199, 0.14)'
-                          : 'rgba(56, 189, 248, 0.22)'
-                        : isPaper
-                          ? '#ffffff'
-                          : 'rgba(15,23,42,0.9)'
-                    }
-                    stroke={isSel || isNaHover ? (isPaper ? '#0284c7' : '#38bdf8') : isPaper ? '#0f172a' : '#e2e8f0'}
+                    fill={isSel || isNaHover ? 'rgba(2, 132, 199, 0.14)' : '#ffffff'}
+                    stroke={isSel || isNaHover ? '#0284c7' : '#0f172a'}
                     strokeWidth={Math.max(0.6, (isSel ? 0.45 : isNaHover ? 0.38 : 0.28) * pxPerMm)}
                   />
-                  <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill={isPaper ? '#0f172a' : '#38bdf8'} />
+                  <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill={isPaper ? '#0f172a' : '#0284c7'} />
                   <polygon
                     points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`}
                     fill="none"
-                    stroke={isPaper ? '#0f172a' : '#e2e8f0'}
+                    stroke="#0f172a"
                     strokeWidth={Math.max(0.5, 0.24 * pxPerMm)}
                   />
                   {northFs >= 2.2 && (
-                    <text x={0} y={-r - 1.1 * pxPerMm} textAnchor="middle" fontSize={northFs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
+                    <text x={0} y={-r - 1.1 * pxPerMm} textAnchor="middle" fontSize={northFs} fontWeight="bold" fill="#0f172a">
                       N
                     </text>
                   )}
@@ -1982,7 +2067,7 @@ export const SitePlanView: React.FC = () => {
                     width={Math.max(1, annotBR.sx - annotTL.sx)}
                     height={Math.max(1, annotBR.sy - annotTL.sy)}
                     fill="none"
-                    stroke={isPaper ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.55)'}
+                    stroke="rgba(71, 85, 105, 0.55)"
                     strokeWidth={1.1}
                     strokeDasharray="6,4"
                     style={{ pointerEvents: 'none' }}
@@ -1994,7 +2079,7 @@ export const SitePlanView: React.FC = () => {
                   width={Math.max(1, cropBR.sx - cropTL.sx)}
                   height={Math.max(1, cropBR.sy - cropTL.sy)}
                   fill="none"
-                  stroke={dragState?.mode === 'drag_crop_edge' ? '#0284c7' : isPaper ? '#0f172a' : '#38bdf8'}
+                  stroke={dragState?.mode === 'drag_crop_edge' ? '#0284c7' : '#0f172a'}
                   strokeWidth={dragState?.mode === 'drag_crop_edge' ? 2.0 : 1.4}
                   style={{ pointerEvents: 'none' }}
                 />
@@ -2026,6 +2111,170 @@ export const SitePlanView: React.FC = () => {
                 ))}
               </g>
             )}
+
+            {/* Modo Croqui (Editar Limite de Terreno/Lote ou Telhado — estilo Revit) */}
+            {sketchEdit && (() => {
+              const pts = sketchEdit.points;
+              const sPts = pts.map((p) => toScreen(p.x, p.y));
+              const edgeCount = sketchEdit.closed
+                ? sketchEdit.redrawMode
+                  ? Math.max(0, pts.length - 1)
+                  : pts.length
+                : Math.max(0, pts.length - 1);
+              const areaM2 = sketchEdit.closed && pts.length >= 3 ? computePolygonAreaM2(pts) : 0;
+              const ctr = sketchEdit.closed && pts.length >= 3 ? toScreen(computeInteriorLabelPoint(pts).x, computeInteriorLabelPoint(pts).y) : null;
+
+              return (
+                <g>
+                  <rect
+                    x={0}
+                    y={0}
+                    width="100%"
+                    height="100%"
+                    fill="rgba(255,255,255,0.42)"
+                    style={{ pointerEvents: 'none' }}
+                  />
+                  {sketchEdit.closed && sPts.length >= 3 && (
+                    <polygon
+                      points={sPts.map((s) => `${s.sx},${s.sy}`).join(' ')}
+                      fill="rgba(217, 70, 239, 0.12)"
+                      stroke="none"
+                      style={{ pointerEvents: 'none' }}
+                    />
+                  )}
+                  {Array.from({ length: edgeCount }).map((_, i) => {
+                    const j = (i + 1) % pts.length;
+                    const a = sPts[i];
+                    const b = sPts[j];
+                    const edgeLen = Math.hypot(pts[j].x - pts[i].x, pts[j].y - pts[i].y);
+                    const mx = (a.sx + b.sx) / 2;
+                    const my = (a.sy + b.sy) / 2;
+                    const scrLen = Math.hypot(b.sx - a.sx, b.sy - a.sy);
+                    return (
+                      <g key={`sk-edge-${i}`}>
+                        <line
+                          x1={a.sx}
+                          y1={a.sy}
+                          x2={b.sx}
+                          y2={b.sy}
+                          stroke="transparent"
+                          strokeWidth={12}
+                          style={{ cursor: sketchEdit.redrawMode ? 'crosshair' : 'grab' }}
+                          onPointerDown={(e) => {
+                            if (sketchEdit.redrawMode || e.button !== 0) return;
+                            e.stopPropagation();
+                            const w = screenToWorld(e.clientX, e.clientY);
+                            startDrag({
+                              mode: 'drag_sketch_edge',
+                              index: i,
+                              startWorld: w,
+                              origPoints: pts.map((p) => ({ ...p })),
+                            });
+                          }}
+                        />
+                        <line
+                          x1={a.sx}
+                          y1={a.sy}
+                          x2={b.sx}
+                          y2={b.sy}
+                          stroke="#d946ef"
+                          strokeWidth={2.6}
+                          style={{ pointerEvents: 'none' }}
+                        />
+                        {scrLen > 40 && (
+                          <g style={{ pointerEvents: 'none' }}>
+                            <rect x={mx - 22} y={my - 20} width={44} height={16} rx={3} fill="rgba(15,23,42,0.92)" stroke="#d946ef" strokeWidth={1} />
+                            <text x={mx} y={my - 9} textAnchor="middle" fontSize={10} fontWeight={700} fill="#f5d0fe" fontFamily="JetBrains Mono, monospace">
+                              {edgeLen.toFixed(2)}m
+                            </text>
+                          </g>
+                        )}
+                        {!sketchEdit.redrawMode && scrLen >= 28 && (
+                          <g
+                            style={{ cursor: 'copy' }}
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              const midW = { x: (pts[i].x + pts[j].x) / 2, y: (pts[i].y + pts[j].y) / 2 };
+                              const inserted = insertPolygonVertex(pts, i, midW);
+                              const newIdx = i + 1;
+                              bimStore.updateSketchPoints(inserted, newIdx);
+                              startDrag({
+                                mode: 'drag_sketch_vertex',
+                                index: newIdx,
+                                origPoints: inserted.map((p) => ({ ...p })),
+                              });
+                            }}
+                          >
+                            <circle cx={mx} cy={my} r={7} fill="#ffffff" stroke="#d946ef" strokeWidth={1.6} />
+                            <line x1={mx - 3.2} y1={my} x2={mx + 3.2} y2={my} stroke="#a21caf" strokeWidth={1.6} />
+                            <line x1={mx} y1={my - 3.2} x2={mx} y2={my + 3.2} stroke="#a21caf" strokeWidth={1.6} />
+                          </g>
+                        )}
+                      </g>
+                    );
+                  })}
+
+                  {sketchEdit.redrawMode && sPts.length > 0 && cursorWorld && (() => {
+                    const lastS = sPts[sPts.length - 1];
+                    const curS = toScreen((snappedPt || cursorWorld).x, (snappedPt || cursorWorld).y);
+                    return (
+                      <g style={{ pointerEvents: 'none' }}>
+                        <line x1={lastS.sx} y1={lastS.sy} x2={curS.sx} y2={curS.sy} stroke="#f0abfc" strokeWidth={2} strokeDasharray="6,4" />
+                        {sketchEdit.closed && sPts.length >= 3 && (
+                          <circle cx={sPts[0].sx} cy={sPts[0].sy} r={9} fill="none" stroke="#10b981" strokeWidth={2} />
+                        )}
+                      </g>
+                    );
+                  })()}
+
+                  {sPts.map((sp, i) => {
+                    const isSel = sketchEdit.selectedVertexIndex === i;
+                    const sz = isSel ? 11 : 9;
+                    return (
+                      <rect
+                        key={`sk-v-${i}`}
+                        x={sp.sx - sz / 2}
+                        y={sp.sy - sz / 2}
+                        width={sz}
+                        height={sz}
+                        fill={isSel ? '#f59e0b' : '#ffffff'}
+                        stroke={isSel ? '#0f172a' : '#a21caf'}
+                        strokeWidth={2}
+                        style={{ cursor: sketchEdit.redrawMode ? 'crosshair' : 'move' }}
+                        onPointerDown={(e) => {
+                          if (sketchEdit.redrawMode) return;
+                          if (e.button === 2) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const nextPts = removePolygonVertex(pts, i, sketchEdit.closed);
+                            if (nextPts) bimStore.updateSketchPoints(nextPts, null);
+                            return;
+                          }
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          bimStore.setSketchSelectedVertex(i);
+                          startDrag({
+                            mode: 'drag_sketch_vertex',
+                            index: i,
+                            origPoints: pts.map((p) => ({ ...p })),
+                          });
+                        }}
+                      />
+                    );
+                  })}
+
+                  {ctr && (
+                    <g style={{ pointerEvents: 'none' }}>
+                      <rect x={ctr.sx - 92} y={ctr.sy - 11} width={184} height={22} rx={5} fill="rgba(74,4,78,0.92)" stroke="#d946ef" strokeWidth={1.4} />
+                      <text x={ctr.sx} y={ctr.sy + 3.5} textAnchor="middle" fontSize={11} fontWeight={700} fill="#fae8ff" fontFamily="Inter, sans-serif">
+                        {sketchEdit.elementLabel} • {areaM2.toFixed(2)} m²
+                      </text>
+                    </g>
+                  )}
+                </g>
+              );
+            })()}
 
             {/* Indicador visual de Snap ao criar cota / bloco / norte */}
             {snappedPt && (activeTool === 'dimension' || activeTool === 'block' || activeTool === 'northArrow') && (() => {

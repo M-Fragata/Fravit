@@ -24,7 +24,8 @@ export const ElevationOverlay: React.FC<ElevationOverlayProps> = ({ elevPanRef, 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const { levels, activeElevationDir, viewSettings } = useBIM();
   const elevCfg = resolveViewSettings(viewSettings, 'elevation', activeElevationDir);
-  const isPaper = elevCfg.visualStyle === 'hiddenLine';
+  // Todas as fachadas usam fundo branco papel (Revit) em todos os 5 estilos visuais
+  const isPaper = true;
   const cropDragRef = useRef<{ edge: 'left' | 'right' | 'top' | 'bottom'; currentBox: CropBox2D } | null>(null);
   const [handlePositions, setHandlePositions] = useState<
     { edge: 'left' | 'right' | 'top' | 'bottom'; x: number; y: number }[]

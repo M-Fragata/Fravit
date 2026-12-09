@@ -79,15 +79,19 @@ export function captureDimensionReference(
     else face = 'wall_center';
   }
 
-  // Projeção longitudinal
+  // Projeção longitudinal (preserva deslocamento exato de quina externa além de start/end!)
   const rawT = (point.x - wall.start.x) * ux + (point.y - wall.start.y) * uy;
   const ratio = Math.max(0, Math.min(1, rawT / wallLen));
 
   let anchorKind: 'start' | 'end' | 'face' = 'face';
+  let alongOffsetM: number | undefined;
   if (rawT <= 0.04) {
     anchorKind = 'start';
+    if (Math.abs(rawT) > 0.004) alongOffsetM = rawT;
   } else if (rawT >= wallLen - 0.04) {
     anchorKind = 'end';
+    const over = rawT - wallLen;
+    if (Math.abs(over) > 0.004) alongOffsetM = over;
   }
 
   return {
@@ -95,6 +99,7 @@ export function captureDimensionReference(
     face,
     anchorKind,
     alongRatio: anchorKind === 'start' ? 0 : anchorKind === 'end' ? 1 : ratio,
+    ...(alongOffsetM !== undefined ? { alongOffsetM } : {}),
   };
 }
 
@@ -105,20 +110,23 @@ export function getPointOnWallRef(ref: DimensionReference, wall: WallElement): P
   const dx = wall.end.x - wall.start.x;
   const dy = wall.end.y - wall.start.y;
   const wallLen = Math.hypot(dx, dy) || 1;
-  const nx = -dy / wallLen;
-  const ny = dx / wallLen;
+  const ux = dx / wallLen;
+  const uy = dy / wallLen;
+  const nx = -uy;
+  const ny = ux;
   const halfW = (wall.thickness || 0.15) / 2;
 
   const faceShift = ref.face === 'wall_ext' ? halfW : ref.face === 'wall_int' ? -halfW : 0;
+  const longOff = ref.alongOffsetM ?? 0;
 
   let baseX: number;
   let baseY: number;
   if (ref.anchorKind === 'start') {
-    baseX = wall.start.x;
-    baseY = wall.start.y;
+    baseX = wall.start.x + ux * longOff;
+    baseY = wall.start.y + uy * longOff;
   } else if (ref.anchorKind === 'end') {
-    baseX = wall.end.x;
-    baseY = wall.end.y;
+    baseX = wall.end.x + ux * longOff;
+    baseY = wall.end.y + uy * longOff;
   } else {
     baseX = wall.start.x + dx * ref.alongRatio;
     baseY = wall.start.y + dy * ref.alongRatio;

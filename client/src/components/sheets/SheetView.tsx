@@ -25,7 +25,7 @@ import {
   SCALE_RATIOS,
   computeStampLayout,
 } from '../../services/pdfExportService';
-import { computeInteriorLabelPoint } from '../../cad-core/geometry/roomDetection';
+import { getRoomLabelWorldPos } from '../../cad-core/geometry/roomDetection';
 import { computeStairGeometry } from '../../cad-core/geometry/stairGeometry';
 import { computeRoofOverlay2D } from '../../cad-core/geometry/roofGeometry';
 import {
@@ -2716,7 +2716,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
 
                       return (
                         <g key={door.id}>
-                          {/* Recorte branco da abertura na parede */}
+                          {/* Recorte branco da abertura na parede + fechamento de ombreiras */}
                           {!isWire && (
                             <line
                               x1={leftX}
@@ -2727,6 +2727,22 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                               strokeWidth={host.thickness * mmPerMeter + 0.5}
                             />
                           )}
+                          <line
+                            x1={leftX - nx * ((host.thickness * mmPerMeter) / 2)}
+                            y1={leftY + ny * ((host.thickness * mmPerMeter) / 2)}
+                            x2={leftX + nx * ((host.thickness * mmPerMeter) / 2)}
+                            y2={leftY - ny * ((host.thickness * mmPerMeter) / 2)}
+                            stroke="#0f172a"
+                            strokeWidth={0.35}
+                          />
+                          <line
+                            x1={rightX - nx * ((host.thickness * mmPerMeter) / 2)}
+                            y1={rightY + ny * ((host.thickness * mmPerMeter) / 2)}
+                            x2={rightX + nx * ((host.thickness * mmPerMeter) / 2)}
+                            y2={rightY - ny * ((host.thickness * mmPerMeter) / 2)}
+                            stroke="#0f172a"
+                            strokeWidth={0.35}
+                          />
                           {cat === 'VaoLivre' ? (
                             <line
                               x1={leftX}
@@ -2863,7 +2879,7 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                     {/* Ambientes com Nome e m² (calibração ABNT NBR: 2.4 mm título / 2.0 mm área) */}
                     {vpRooms.map((room) => {
                       if (room.polygon.length < 3) return null;
-                      const lp = computeInteriorLabelPoint(room.polygon);
+                      const lp = getRoomLabelWorldPos(room);
                       const cx = lp.x * mmPerMeter;
                       const cy = -lp.y * mmPerMeter;
 

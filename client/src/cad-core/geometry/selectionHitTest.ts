@@ -29,6 +29,7 @@ import {
 import { getBlockCatalogItem } from './blockLibrary';
 import { resolveDimensionPoints } from './associativeDimensions';
 import { computeRoofOverlay2D } from './roofGeometry';
+import { getRoomLabelWorldPos } from './roomDetection';
 import { computeStairGeometry } from './stairGeometry';
 import { PAPER_MM_SPEC } from './viewDisplay';
 
@@ -655,9 +656,16 @@ export function collectPlanHitCandidates(
     }
   }
 
-  // 13. Ambientes (Rooms)
+  // 13. Ambientes (Rooms) — reconhece tanto clique direto na etiqueta (mesmo fora do polígono) quanto no polígono
   for (const rm of ctx.levelRooms) {
-    if (isPointInPolygon2D(p, rm.polygon)) {
+    const lblWorld = getRoomLabelWorldPos(rm);
+    const lblScreen = ctx.worldToScreen(lblWorld.x, lblWorld.y);
+    const titleFs = Math.max(8, 2.4 * ctx.pxPerMm);
+    const halfW = Math.max(24, (rm.name.length * titleFs * 0.34) + 10);
+    const halfH = Math.max(14, titleFs * 1.35);
+    const hitLabel =
+      Math.abs(screenPt.x - lblScreen.x) <= halfW && Math.abs(screenPt.y - lblScreen.y) <= halfH;
+    if (hitLabel || isPointInPolygon2D(p, rm.polygon)) {
       push({
         key: `el:${rm.id}`,
         id: rm.id,

@@ -58,15 +58,16 @@ import {
   calculateStretchedWall,
   getConnectedWallAdjustments,
 } from '../geometry/wallConnections';
+import { resolveApertureSlideTarget } from '../geometry/wallGeometry';
 import { syncDimensionsWithWalls } from '../geometry/associativeDimensions';
-import { DEFAULT_PROJECT_INFO } from '../geometry/urbanMetrics';
+import { DEFAULT_PROJECT_INFO, computePolygonAreaM2 } from '../geometry/urbanMetrics';
 import {
   getViewKey,
   resolveViewSettings,
   resolveCroppedBounds,
   normalizeCropBox,
 } from '../geometry/viewDisplay';
-import type { CropBox2D, ViewCategoryKey } from '../types';
+import type { CropBox2D, ViewCategoryKey, SketchEditState, SketchTargetKind } from '../types';
 import {
   translateElement,
   rotateElement,
@@ -74,6 +75,16 @@ import {
   cloneElementWithNewId,
   computeElementsCentroid,
 } from '../geometry/modifyTransforms';
+import {
+  trimExtendSegments,
+  splitWallAtPoint,
+  computeOffsetSegment,
+  computeOffsetPolygon,
+  computeAlignDelta,
+  computeLinearArrayDeltas,
+  projectPointOnLine,
+} from '../geometry/modifyGeometry';
+import { detectClosedRoomPlanar, computeInteriorLabelPoint } from '../geometry/roomDetection';
 import {
   computePlanBounds,
   computeOrthoViewProjection,
@@ -100,6 +111,15 @@ export interface BIMState {
     anchor: Point2D;
     sourceLevelId: string;
   } | null;
+  sketchEdit: SketchEditState | null;
+  modifyOptions: {
+    offsetDistance: number;
+    offsetCopy: boolean;
+    arrayCount: number;
+    arrayMode: 'second' | 'last';
+    copyMultiple: boolean;
+    matchSourceId: string | null;
+  };
   openViewTabs: OpenViewTab[];
   activeTabId: string;
   underlayLevelId: string; // 'auto' (nível abaixo) | 'none' | '<levelId>'
@@ -275,6 +295,15 @@ const initialBimState: BIMState = {
   viewVisibility: {},
   revealHiddenMode: false,
   clipboard: null,
+  sketchEdit: null,
+  modifyOptions: {
+    offsetDistance: 0.15,
+    offsetCopy: true,
+    arrayCount: 3,
+    arrayMode: 'second',
+    copyMultiple: false,
+    matchSourceId: null,
+  },
   openViewTabs: [
     {
       id: 'plan:lvl-ground',
@@ -490,7 +519,7 @@ function withOpenedViewTab(
   const { tab, nextLevelId, nextSectionId, nextElevationDir, nextSheetId } = buildViewTab(state, type, targetId);
   const exists = state.openViewTabs.some((t) => t.id === tab.id);
   const nextTabs = exists
-    ? state.openViewTabs.map((t) => (t.id === tab.id ? tab : t))
+    ? state.openViewTabs.map((t) => (t.id === tab.id ? { ...tab, pinned: t.pinned } : t))
     : [...state.openViewTabs, tab];
 
   return {
@@ -514,7 +543,28 @@ export const bimStore = {
   },
 
   setActiveTool: (tool: ToolType) => {
-    currentState = { ...currentState, activeTool: tool };
+    currentState = {
+      ...currentState,
+      activeTool: tool,
+      sketchEdit: tool === 'select' ? currentState.sketchEdit : null,
+      modifyOptions:
+        tool === 'matchProperties'
+          ? currentState.modifyOptions
+          : { ...currentState.modifyOptions, matchSourceId: null },
+    };
+    emitChange();
+  },
+
+  setModifyOptions: (
+    partial: Partial<BIMState['modifyOptions']>
+  ) => {
+    currentState = {
+      ...currentState,
+      modifyOptions: {
+        ...currentState.modifyOptions,
+        ...partial,
+      },
+    };
     emitChange();
   },
 
@@ -554,6 +604,202 @@ export const bimStore = {
     const baseState: BIMState = { ...currentState, openViewTabs: nextTabs };
     currentState = withOpenedViewTab(baseState, fallbackTab.type, fallbackTab.targetId);
     emitChange();
+  },
+
+  reorderViewTabs: (sourceTabId: string, targetTabId: string, placeAfter: boolean) => {
+    if (sourceTabId === targetTabId) return;
+    const tabs = [...currentState.openViewTabs];
+    const srcIdx = tabs.findIndex((t) => t.id === sourceTabId);
+    const dstIdx = tabs.findIndex((t) => t.id === targetTabId);
+    if (srcIdx === -1 || dstIdx === -1) return;
+
+    const srcTab = tabs[srcIdx];
+    const dstTab = tabs[dstIdx];
+    // Respeita o agrupamento de abas fixadas sempre à esquerda (estilo Revit / VS Code)
+    if (Boolean(srcTab.pinned) !== Boolean(dstTab.pinned)) return;
+
+    const [moved] = tabs.splice(srcIdx, 1);
+    const newDstIdx = tabs.findIndex((t) => t.id === targetTabId);
+    if (newDstIdx === -1) return;
+    const insertAt = placeAfter ? newDstIdx + 1 : newDstIdx;
+    tabs.splice(insertAt, 0, moved);
+
+    currentState = { ...currentState, openViewTabs: tabs };
+    emitChange();
+  },
+
+  togglePinViewTab: (tabId: string) => {
+    const tabs = [...currentState.openViewTabs];
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+
+    const target = tabs[idx];
+    const nextPinned = !target.pinned;
+    tabs.splice(idx, 1);
+
+    const updated: OpenViewTab = { ...target, pinned: nextPinned };
+    const lastPinnedIdx = tabs.reduce((acc, t, i) => (t.pinned ? i : acc), -1);
+    const insertAt = lastPinnedIdx + 1;
+    tabs.splice(insertAt, 0, updated);
+
+    currentState = { ...currentState, openViewTabs: tabs };
+    emitChange();
+  },
+
+  closeOtherViewTabs: (keepTabId: string) => {
+    const keepTab = currentState.openViewTabs.find((t) => t.id === keepTabId);
+    if (!keepTab) return;
+    const nextTabs = currentState.openViewTabs.filter((t) => t.id === keepTabId || Boolean(t.pinned));
+    if (nextTabs.length === currentState.openViewTabs.length) return;
+
+    const activeStillExists = nextTabs.some((t) => t.id === currentState.activeTabId);
+    if (activeStillExists) {
+      currentState = { ...currentState, openViewTabs: nextTabs };
+    } else {
+      const baseState: BIMState = { ...currentState, openViewTabs: nextTabs };
+      currentState = withOpenedViewTab(baseState, keepTab.type, keepTab.targetId);
+    }
+    emitChange();
+  },
+
+  closeViewTabsToRight: (tabId: string) => {
+    const idx = currentState.openViewTabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const nextTabs = currentState.openViewTabs.filter((t, i) => i <= idx || Boolean(t.pinned));
+    if (nextTabs.length === currentState.openViewTabs.length) return;
+
+    const activeStillExists = nextTabs.some((t) => t.id === currentState.activeTabId);
+    if (activeStillExists) {
+      currentState = { ...currentState, openViewTabs: nextTabs };
+    } else {
+      const anchor = currentState.openViewTabs[idx];
+      const baseState: BIMState = { ...currentState, openViewTabs: nextTabs };
+      currentState = withOpenedViewTab(baseState, anchor.type, anchor.targetId);
+    }
+    emitChange();
+  },
+
+  closeViewTabsToLeft: (tabId: string) => {
+    const idx = currentState.openViewTabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const nextTabs = currentState.openViewTabs.filter((t, i) => i >= idx || Boolean(t.pinned));
+    if (nextTabs.length === currentState.openViewTabs.length) return;
+
+    const activeStillExists = nextTabs.some((t) => t.id === currentState.activeTabId);
+    if (activeStillExists) {
+      currentState = { ...currentState, openViewTabs: nextTabs };
+    } else {
+      const anchor = currentState.openViewTabs[idx];
+      const baseState: BIMState = { ...currentState, openViewTabs: nextTabs };
+      currentState = withOpenedViewTab(baseState, anchor.type, anchor.targetId);
+    }
+    emitChange();
+  },
+
+  renameViewTabTarget: (tabId: string, rawName: string): boolean => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return false;
+    const tab = currentState.openViewTabs.find((t) => t.id === tabId);
+    if (!tab) return false;
+
+    if (tab.type === 'plan' && tab.targetId) {
+      bimStore.updateLevel(tab.targetId, { name: trimmed });
+      return true;
+    }
+    if (tab.type === 'sheet' && tab.targetId) {
+      bimStore.updateSheet(tab.targetId, { name: trimmed });
+      return true;
+    }
+    if (tab.type === 'section' && tab.targetId) {
+      const exists = currentState.elements.sections.some((s) => s.id === tab.targetId);
+      if (!exists) return false;
+      const currentClone = structuredClone(currentState.elements);
+      const nextSections = currentState.elements.sections.map((s) =>
+        s.id === tab.targetId ? { ...s, name: trimmed } : s
+      );
+      const label = trimmed.toLowerCase().startsWith('corte') ? trimmed : `Corte ${trimmed}`;
+      const nextTabs = currentState.openViewTabs.map((t) => (t.id === tabId ? { ...t, label } : t));
+      currentState = {
+        ...currentState,
+        elements: { ...currentState.elements, sections: nextSections },
+        openViewTabs: nextTabs,
+        history: { past: [...currentState.history.past, currentClone], future: [] },
+      };
+      emitChange();
+      return true;
+    }
+    return false;
+  },
+
+  sendViewTabToActiveSheet: (tabId: string): SheetViewport | null => {
+    const tab = currentState.openViewTabs.find((t) => t.id === tabId);
+    if (!tab) return null;
+    if (tab.type !== 'plan' && tab.type !== 'section' && tab.type !== 'elevation' && tab.type !== 'sitePlan') {
+      return null;
+    }
+    const targetSheet =
+      currentState.sheets.find((s) => s.id === currentState.activeSheetId) || currentState.sheets[0];
+    if (!targetSheet) return null;
+
+    const vpType: ViewportType = tab.type;
+    const targetId = vpType === 'plan' ? tab.targetId || currentState.levels[0]?.id : tab.targetId;
+    const cfg = resolveViewSettings(currentState.viewSettings, vpType, targetId);
+
+    let widthM = 12;
+    let heightM = 10;
+    if (vpType === 'plan') {
+      const b = resolveCroppedBounds(computePlanBounds(currentState.elements, targetId, currentState.levels), cfg);
+      widthM = b.widthM;
+      heightM = b.heightM;
+    } else if (vpType === 'sitePlan') {
+      const s = computeSitePlanData(currentState.elements, currentState.levels, currentState.viewVisibility);
+      const b = resolveCroppedBounds(s.bounds, cfg);
+      widthM = b.widthM;
+      heightM = b.heightM;
+    } else {
+      const p = computeOrthoViewProjection(vpType, targetId, currentState.elements, currentState.levels);
+      const b = resolveCroppedBounds(
+        {
+          minX: p.bounds.minU,
+          maxX: p.bounds.maxU,
+          minY: p.bounds.minZ,
+          maxY: p.bounds.maxZ,
+          widthM: p.bounds.widthM,
+          heightM: p.bounds.heightM,
+          cx: p.bounds.cu,
+          cy: p.bounds.cz,
+        },
+        cfg
+      );
+      widthM = b.widthM;
+      heightM = b.heightM;
+    }
+
+    const sz = computeViewportSizeMm(widthM, heightM, cfg.scale, cfg.cropEnabled && cfg.cropBox ? 2 : 14);
+    const offsetCount = targetSheet.viewports.length;
+    const xMm = 20 + (offsetCount % 3) * 35;
+    const yMm = 20 + Math.floor(offsetCount / 3) * 35;
+
+    const vpName =
+      cfg.titleOnSheet?.trim() ||
+      tab.label.replace(/^Planta:\s*/i, '').trim() ||
+      tab.label;
+
+    const newVp: SheetViewport = {
+      id: `vp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type: vpType,
+      targetId,
+      name: vpName,
+      scale: cfg.scale,
+      x: xMm,
+      y: yMm,
+      width: sz.width,
+      height: sz.height,
+    };
+
+    bimStore.addViewportToSheet(targetSheet.id, newVp);
+    bimStore.openViewTab('sheet', targetSheet.id);
+    return newVp;
   },
 
   setActiveView: (view: 'plan' | '3d' | 'section' | 'elevation' | 'sitePlan' | 'sheet') => {
@@ -1489,23 +1735,16 @@ export const bimStore = {
     emitChange();
   },
 
-  // Deslizar porta ou janela na parede hospedeira
+  // Deslizar porta ou janela na parede hospedeira (ou re-hospedar se arrastar sobre outra parede do mesmo nível)
   slideDoorOrWindow: (id: string, type: 'door' | 'window', targetPoint: Point2D) => {
     const currentClone = structuredClone(currentState.elements);
     if (type === 'door') {
       const door = currentState.elements.doors.find((d) => d.id === id);
-      if (!door) return;
-      const host = currentState.elements.walls.find((w) => w.id === door.wallId);
-      if (!host) return;
-      const dx = host.end.x - host.start.x;
-      const dy = host.end.y - host.start.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 0.1) return;
-      const t = ((targetPoint.x - host.start.x) * dx + (targetPoint.y - host.start.y) * dy) / (len * len);
-      const halfW = (door.width / 2) / len;
-      const clampedRatio = Math.max(halfW, Math.min(1 - halfW, t));
+      if (!door || door.pinned) return;
+      const target = resolveApertureSlideTarget(door, targetPoint, currentState.elements.walls);
+      if (!target) return;
       const newDoors = currentState.elements.doors.map((d) =>
-        d.id === id ? { ...d, offsetRatio: clampedRatio } : d
+        d.id === id ? { ...d, wallId: target.wall.id, offsetRatio: target.offsetRatio } : d
       );
       currentState = {
         ...currentState,
@@ -1515,18 +1754,11 @@ export const bimStore = {
       emitChange();
     } else {
       const win = currentState.elements.windows.find((w) => w.id === id);
-      if (!win) return;
-      const host = currentState.elements.walls.find((w) => w.id === win.wallId);
-      if (!host) return;
-      const dx = host.end.x - host.start.x;
-      const dy = host.end.y - host.start.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 0.1) return;
-      const t = ((targetPoint.x - host.start.x) * dx + (targetPoint.y - host.start.y) * dy) / (len * len);
-      const halfW = (win.width / 2) / len;
-      const clampedRatio = Math.max(halfW, Math.min(1 - halfW, t));
+      if (!win || win.pinned) return;
+      const target = resolveApertureSlideTarget(win, targetPoint, currentState.elements.walls);
+      if (!target) return;
       const newWins = currentState.elements.windows.map((w) =>
-        w.id === id ? { ...w, offsetRatio: clampedRatio } : w
+        w.id === id ? { ...w, wallId: target.wall.id, offsetRatio: target.offsetRatio } : w
       );
       currentState = {
         ...currentState,
@@ -2217,6 +2449,984 @@ export const bimStore = {
       defaults: nextDefaults,
       activeTool: nextTool,
       selectedElementIds: [],
+    };
+    emitChange();
+  },
+
+  // =========================================================================
+  // MODO CROQUI (EDITAR PERÍMETRO / CAMINHO — ESTILO AUTODESK REVIT)
+  // =========================================================================
+  startSketchEdit: (elementId: string): boolean => {
+    const els = currentState.elements;
+    let kind: SketchTargetKind | null = null;
+    let label = '';
+    let pts: Point2D[] = [];
+    let closed = true;
+
+    const fl = els.floors.find((f) => f.id === elementId);
+    if (fl && !fl.pinned) {
+      kind = 'floor';
+      label = fl.typeName || 'Piso / Laje';
+      pts = fl.polygon.map((p) => ({ ...p }));
+      closed = true;
+    }
+    const rf = !kind ? els.roofs.find((r) => r.id === elementId) : undefined;
+    if (rf && !rf.pinned) {
+      kind = 'roof';
+      label = rf.typeName || 'Telhado';
+      pts = rf.polygon.map((p) => ({ ...p }));
+      closed = true;
+    }
+    const rm = !kind ? els.rooms.find((r) => r.id === elementId) : undefined;
+    if (rm && !rm.pinned) {
+      kind = 'room';
+      label = `Ambiente: ${rm.name}`;
+      pts = rm.polygon.map((p) => ({ ...p }));
+      closed = true;
+    }
+    const fr = !kind ? els.filledRegions.find((f) => f.id === elementId) : undefined;
+    if (fr && !fr.pinned) {
+      kind = 'filledRegion';
+      label = 'Região Preenchida / Hachura';
+      pts = fr.polygon.map((p) => ({ ...p }));
+      closed = true;
+    }
+    const sb = !kind ? els.siteBoundaries.find((s) => s.id === elementId) : undefined;
+    if (sb && !sb.pinned) {
+      kind = 'siteBoundary';
+      label = sb.lotNumber ? `Terreno (${sb.lotNumber})` : 'Perímetro do Terreno / Lote';
+      pts = sb.polygon.map((p) => ({ ...p }));
+      closed = true;
+    }
+    const rl = !kind ? els.railings.find((r) => r.id === elementId) : undefined;
+    if (rl && !rl.pinned) {
+      kind = 'railing';
+      label = rl.typeName || 'Guarda-Corpo';
+      pts = rl.points.map((p) => ({ ...p }));
+      closed = false;
+    }
+
+    if (!kind || pts.length < (closed ? 3 : 2)) return false;
+
+    currentState = {
+      ...currentState,
+      activeTool: 'select',
+      selectedElementIds: [elementId],
+      sketchEdit: {
+        elementId,
+        elementKind: kind,
+        elementLabel: label,
+        points: pts,
+        closed,
+        redrawMode: false,
+        selectedVertexIndex: null,
+      },
+    };
+    emitChange();
+    return true;
+  },
+
+  updateSketchPoints: (points: Point2D[], selectedVertexIndex?: number | null) => {
+    if (!currentState.sketchEdit) return;
+    currentState = {
+      ...currentState,
+      sketchEdit: {
+        ...currentState.sketchEdit,
+        points: points.map((p) => ({ ...p })),
+        selectedVertexIndex:
+          selectedVertexIndex !== undefined ? selectedVertexIndex : currentState.sketchEdit.selectedVertexIndex,
+      },
+    };
+    emitChange();
+  },
+
+  setSketchRedrawMode: (redrawMode: boolean) => {
+    if (!currentState.sketchEdit) return;
+    currentState = {
+      ...currentState,
+      sketchEdit: {
+        ...currentState.sketchEdit,
+        redrawMode,
+        points: redrawMode ? [] : currentState.sketchEdit.points,
+        selectedVertexIndex: null,
+      },
+    };
+    emitChange();
+  },
+
+  setSketchSelectedVertex: (vertexIndex: number | null) => {
+    if (!currentState.sketchEdit) return;
+    currentState = {
+      ...currentState,
+      sketchEdit: {
+        ...currentState.sketchEdit,
+        selectedVertexIndex: vertexIndex,
+      },
+    };
+    emitChange();
+  },
+
+  commitSketchEdit: (): boolean => {
+    const sk = currentState.sketchEdit;
+    if (!sk) return false;
+    const minPts = sk.closed ? 3 : 2;
+    if (sk.points.length < minPts) return false;
+
+    const cleanPts = sk.points.map((p) => ({ x: Number(p.x.toFixed(4)), y: Number(p.y.toFixed(4)) }));
+    const currentClone = structuredClone(currentState.elements);
+    const nextElements = { ...currentState.elements };
+
+    switch (sk.elementKind) {
+      case 'floor':
+        nextElements.floors = nextElements.floors.map((f) =>
+          f.id === sk.elementId ? { ...f, polygon: cleanPts } : f
+        );
+        break;
+      case 'roof':
+        nextElements.roofs = nextElements.roofs.map((r) =>
+          r.id === sk.elementId ? { ...r, polygon: cleanPts } : r
+        );
+        break;
+      case 'room': {
+        const areaM2 = Number(computePolygonAreaM2(cleanPts).toFixed(2));
+        nextElements.rooms = nextElements.rooms.map((rm) =>
+          rm.id === sk.elementId ? { ...rm, polygon: cleanPts, areaM2 } : rm
+        );
+        break;
+      }
+      case 'filledRegion':
+        nextElements.filledRegions = nextElements.filledRegions.map((fr) =>
+          fr.id === sk.elementId ? { ...fr, polygon: cleanPts } : fr
+        );
+        break;
+      case 'siteBoundary':
+        nextElements.siteBoundaries = nextElements.siteBoundaries.map((sb) =>
+          sb.id === sk.elementId ? { ...sb, polygon: cleanPts } : sb
+        );
+        break;
+      case 'railing':
+        nextElements.railings = nextElements.railings.map((rl) =>
+          rl.id === sk.elementId ? { ...rl, points: cleanPts } : rl
+        );
+        break;
+    }
+
+    currentState = {
+      ...currentState,
+      sketchEdit: null,
+      elements: nextElements,
+      selectedElementIds: [sk.elementId],
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return true;
+  },
+
+  cancelSketchEdit: () => {
+    if (!currentState.sketchEdit) return;
+    currentState = {
+      ...currentState,
+      sketchEdit: null,
+    };
+    emitChange();
+  },
+
+  recalculateRoomBoundaryFromWalls: (roomId: string): boolean => {
+    const room = currentState.elements.rooms.find((r) => r.id === roomId);
+    if (!room || room.pinned) return false;
+    const probe = computeInteriorLabelPoint(room.polygon);
+    const lvlWalls = currentState.elements.walls.filter((w) => w.levelId === room.levelId);
+    const lvlSeps = currentState.elements.roomSeparators.filter((s) => s.levelId === room.levelId);
+    const lvlCols = currentState.elements.columns.filter((c) => c.levelId === room.levelId);
+    const detected = detectClosedRoomPlanar(probe, lvlWalls, lvlSeps, lvlCols);
+    if (!detected || detected.polygon.length < 3) return false;
+
+    if (currentState.sketchEdit && currentState.sketchEdit.elementId === roomId) {
+      currentState = {
+        ...currentState,
+        sketchEdit: {
+          ...currentState.sketchEdit,
+          points: detected.polygon.map((p) => ({ ...p })),
+          redrawMode: false,
+          selectedVertexIndex: null,
+        },
+      };
+      emitChange();
+      return true;
+    }
+
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: {
+        ...currentState.elements,
+        rooms: currentState.elements.rooms.map((r) =>
+          r.id === roomId ? { ...r, polygon: detected.polygon, areaM2: detected.areaM2 } : r
+        ),
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return true;
+  },
+
+  // =========================================================================
+  // GEOMETRIA 9B: APARAR/ESTENDER (TR), DIVIDIR (SL), DESLOCAR (OF), ALINHAR (AL)
+  // =========================================================================
+  trimExtendElements: (
+    id1: string,
+    pick1: Point2D,
+    id2: string,
+    pick2: Point2D
+  ): boolean => {
+    if (id1 === id2) return false;
+    type SegKind = 'wall' | 'detailLine' | 'roomSeparator';
+    const findSeg = (id: string): { kind: SegKind; start: Point2D; end: Point2D; pinned?: boolean } | null => {
+      const w = currentState.elements.walls.find((x) => x.id === id);
+      if (w) return { kind: 'wall', start: w.start, end: w.end, pinned: w.pinned };
+      const dl = currentState.elements.detailLines.find((x) => x.id === id);
+      if (dl) return { kind: 'detailLine', start: dl.start, end: dl.end, pinned: dl.pinned };
+      const sep = currentState.elements.roomSeparators.find((x) => x.id === id);
+      if (sep) return { kind: 'roomSeparator', start: sep.start, end: sep.end, pinned: sep.pinned };
+      return null;
+    };
+
+    const s1 = findSeg(id1);
+    const s2 = findSeg(id2);
+    if (!s1 || !s2 || s1.pinned || s2.pinned) return false;
+
+    const result = trimExtendSegments(
+      { start: s1.start, end: s1.end },
+      pick1,
+      { start: s2.start, end: s2.end },
+      pick2
+    );
+    if (!result) return false;
+
+    const currentClone = structuredClone(currentState.elements);
+    let nextWalls = currentState.elements.walls;
+    let nextDetailLines = currentState.elements.detailLines;
+    let nextSeps = currentState.elements.roomSeparators;
+
+    const applySeg = (id: string, kind: SegKind, seg: { start: Point2D; end: Point2D }) => {
+      if (kind === 'wall') {
+        nextWalls = nextWalls.map((w) => (w.id === id ? { ...w, start: seg.start, end: seg.end } : w));
+      } else if (kind === 'detailLine') {
+        nextDetailLines = nextDetailLines.map((d) => (d.id === id ? { ...d, start: seg.start, end: seg.end } : d));
+      } else {
+        nextSeps = nextSeps.map((s) => (s.id === id ? { ...s, start: seg.start, end: seg.end } : s));
+      }
+    };
+
+    applySeg(id1, s1.kind, result.seg1);
+    applySeg(id2, s2.kind, result.seg2);
+
+    const syncedDims = syncDimensionsWithWalls(currentState.elements.dimensions, nextWalls);
+    currentState = {
+      ...currentState,
+      elements: {
+        ...currentState.elements,
+        walls: nextWalls,
+        detailLines: nextDetailLines,
+        roomSeparators: nextSeps,
+        dimensions: syncedDims,
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return true;
+  },
+
+  splitElementAtPoint: (elementId: string, splitPoint: Point2D): string[] | null => {
+    const wall = currentState.elements.walls.find((w) => w.id === elementId);
+    if (wall) {
+      if (wall.pinned) return null;
+      const newIdB = `wall-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const res = splitWallAtPoint(
+        wall,
+        splitPoint,
+        currentState.elements.doors,
+        currentState.elements.windows,
+        newIdB
+      );
+      if (!res) return null;
+
+      const currentClone = structuredClone(currentState.elements);
+      const nextWalls = currentState.elements.walls.flatMap((w) =>
+        w.id === wall.id ? [res.wallA, res.wallB] : [w]
+      );
+      const syncedDims = syncDimensionsWithWalls(currentState.elements.dimensions, nextWalls);
+      currentState = {
+        ...currentState,
+        elements: {
+          ...currentState.elements,
+          walls: nextWalls,
+          doors: res.updatedDoors,
+          windows: res.updatedWindows,
+          dimensions: syncedDims,
+        },
+        history: { past: [...currentState.history.past, currentClone], future: [] },
+      };
+      emitChange();
+      return [res.wallA.id, res.wallB.id];
+    }
+
+    const dl = currentState.elements.detailLines.find((d) => d.id === elementId);
+    if (dl && !dl.pinned) {
+      const proj = projectPointOnLine(splitPoint, dl.start, dl.end);
+      if (proj.t <= 0.05 || proj.t >= 0.95) return null;
+      const newIdB = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const currentClone = structuredClone(currentState.elements);
+      const segA: DetailLineElement = { ...dl, end: { ...proj.point } };
+      const segB: DetailLineElement = { ...dl, id: newIdB, start: { ...proj.point } };
+      currentState = {
+        ...currentState,
+        elements: {
+          ...currentState.elements,
+          detailLines: currentState.elements.detailLines.flatMap((d) => (d.id === dl.id ? [segA, segB] : [d])),
+        },
+        history: { past: [...currentState.history.past, currentClone], future: [] },
+      };
+      emitChange();
+      return [segA.id, segB.id];
+    }
+
+    const sep = currentState.elements.roomSeparators.find((s) => s.id === elementId);
+    if (sep && !sep.pinned) {
+      const proj = projectPointOnLine(splitPoint, sep.start, sep.end);
+      if (proj.t <= 0.05 || proj.t >= 0.95) return null;
+      const newIdB = `sep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const currentClone = structuredClone(currentState.elements);
+      const segA: RoomSeparatorElement = { ...sep, end: { ...proj.point } };
+      const segB: RoomSeparatorElement = { ...sep, id: newIdB, start: { ...proj.point } };
+      currentState = {
+        ...currentState,
+        elements: {
+          ...currentState.elements,
+          roomSeparators: currentState.elements.roomSeparators.flatMap((s) => (s.id === sep.id ? [segA, segB] : [s])),
+        },
+        history: { past: [...currentState.history.past, currentClone], future: [] },
+      };
+      emitChange();
+      return [segA.id, segB.id];
+    }
+
+    return null;
+  },
+
+  offsetElement: (
+    elementId: string,
+    distance: number,
+    sidePoint: Point2D,
+    makeCopy = true
+  ): string | null => {
+    const absDist = Math.abs(distance);
+    if (absDist < 0.01) return null;
+
+    const wall = currentState.elements.walls.find((w) => w.id === elementId);
+    if (wall) {
+      if (!makeCopy && wall.pinned) return null;
+      const seg = computeOffsetSegment(wall.start, wall.end, absDist, sidePoint);
+      if (!seg) return null;
+      const currentClone = structuredClone(currentState.elements);
+      if (makeCopy) {
+        const newId = `wall-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const copyWall: WallElement = { ...wall, id: newId, pinned: false, start: seg.start, end: seg.end };
+        currentState = {
+          ...currentState,
+          selectedElementIds: [newId],
+          elements: { ...currentState.elements, walls: [...currentState.elements.walls, copyWall] },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return newId;
+      } else {
+        const nextWalls = currentState.elements.walls.map((w) =>
+          w.id === wall.id ? { ...w, start: seg.start, end: seg.end } : w
+        );
+        const syncedDims = syncDimensionsWithWalls(currentState.elements.dimensions, nextWalls);
+        currentState = {
+          ...currentState,
+          elements: { ...currentState.elements, walls: nextWalls, dimensions: syncedDims },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return wall.id;
+      }
+    }
+
+    const dl = currentState.elements.detailLines.find((d) => d.id === elementId);
+    if (dl) {
+      if (!makeCopy && dl.pinned) return null;
+      const seg = computeOffsetSegment(dl.start, dl.end, absDist, sidePoint);
+      if (!seg) return null;
+      const currentClone = structuredClone(currentState.elements);
+      if (makeCopy) {
+        const newId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const copyLine: DetailLineElement = { ...dl, id: newId, pinned: false, start: seg.start, end: seg.end };
+        currentState = {
+          ...currentState,
+          selectedElementIds: [newId],
+          elements: { ...currentState.elements, detailLines: [...currentState.elements.detailLines, copyLine] },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return newId;
+      } else {
+        currentState = {
+          ...currentState,
+          elements: {
+            ...currentState.elements,
+            detailLines: currentState.elements.detailLines.map((d) =>
+              d.id === dl.id ? { ...d, start: seg.start, end: seg.end } : d
+            ),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return dl.id;
+      }
+    }
+
+    const sep = currentState.elements.roomSeparators.find((s) => s.id === elementId);
+    if (sep) {
+      if (!makeCopy && sep.pinned) return null;
+      const seg = computeOffsetSegment(sep.start, sep.end, absDist, sidePoint);
+      if (!seg) return null;
+      const currentClone = structuredClone(currentState.elements);
+      if (makeCopy) {
+        const newId = `sep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const copySep: RoomSeparatorElement = { ...sep, id: newId, pinned: false, start: seg.start, end: seg.end };
+        currentState = {
+          ...currentState,
+          selectedElementIds: [newId],
+          elements: { ...currentState.elements, roomSeparators: [...currentState.elements.roomSeparators, copySep] },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return newId;
+      } else {
+        currentState = {
+          ...currentState,
+          elements: {
+            ...currentState.elements,
+            roomSeparators: currentState.elements.roomSeparators.map((s) =>
+              s.id === sep.id ? { ...s, start: seg.start, end: seg.end } : s
+            ),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+        return sep.id;
+      }
+    }
+
+    // Também suporta Offset em polígonos (Piso / Telhado / Hachura)
+    const offsetPolyItem = <T extends { id: string; polygon: Point2D[]; pinned?: boolean }>(
+      item: T | undefined,
+      prefix: string,
+      applyFn: (nextPoly: Point2D[], newId?: string) => void
+    ): string | null => {
+      if (!item || (!makeCopy && item.pinned)) return null;
+      const c = computeInteriorLabelPoint(item.polygon);
+      const distSide = Math.hypot(sidePoint.x - c.x, sidePoint.y - c.y);
+      const avgR =
+        item.polygon.reduce((acc, p) => acc + Math.hypot(p.x - c.x, p.y - c.y), 0) /
+        Math.max(1, item.polygon.length);
+      const outward = distSide >= avgR * 0.75;
+      const nextPoly = computeOffsetPolygon(item.polygon, absDist, outward);
+      if (!nextPoly || nextPoly.length < 3) return null;
+      const newId = makeCopy ? `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` : undefined;
+      applyFn(nextPoly, newId);
+      return newId || item.id;
+    };
+
+    const fl = currentState.elements.floors.find((f) => f.id === elementId);
+    if (fl) {
+      return offsetPolyItem(fl, 'floor', (nextPoly, newId) => {
+        const currentClone = structuredClone(currentState.elements);
+        currentState = {
+          ...currentState,
+          selectedElementIds: [newId || fl.id],
+          elements: {
+            ...currentState.elements,
+            floors: newId
+              ? [...currentState.elements.floors, { ...fl, id: newId, pinned: false, polygon: nextPoly }]
+              : currentState.elements.floors.map((f) => (f.id === fl.id ? { ...f, polygon: nextPoly } : f)),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+      });
+    }
+
+    const rf = currentState.elements.roofs.find((r) => r.id === elementId);
+    if (rf) {
+      return offsetPolyItem(rf, 'roof', (nextPoly, newId) => {
+        const currentClone = structuredClone(currentState.elements);
+        currentState = {
+          ...currentState,
+          selectedElementIds: [newId || rf.id],
+          elements: {
+            ...currentState.elements,
+            roofs: newId
+              ? [...currentState.elements.roofs, { ...rf, id: newId, pinned: false, polygon: nextPoly }]
+              : currentState.elements.roofs.map((r) => (r.id === rf.id ? { ...r, polygon: nextPoly } : r)),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+        emitChange();
+      });
+    }
+
+    return null;
+  },
+
+  alignElementToLine: (
+    targetId: string,
+    refStart: Point2D,
+    refEnd: Point2D,
+    targetPickPt?: Point2D
+  ): boolean => {
+    const els = currentState.elements;
+    let anchor: Point2D | null = null;
+    let isPinned = false;
+
+    const wall = els.walls.find((w) => w.id === targetId);
+    if (wall) {
+      isPinned = Boolean(wall.pinned);
+      anchor = { x: (wall.start.x + wall.end.x) / 2, y: (wall.start.y + wall.end.y) / 2 };
+    }
+    const col = !anchor ? els.columns.find((c) => c.id === targetId) : undefined;
+    if (col) {
+      isPinned = Boolean(col.pinned);
+      anchor = { ...col.position };
+    }
+    const blk = !anchor ? els.blocks.find((b) => b.id === targetId) : undefined;
+    if (blk) {
+      isPinned = Boolean(blk.pinned);
+      anchor = { ...blk.position };
+    }
+    const dl = !anchor ? els.detailLines.find((d) => d.id === targetId) : undefined;
+    if (dl) {
+      isPinned = Boolean(dl.pinned);
+      anchor = { x: (dl.start.x + dl.end.x) / 2, y: (dl.start.y + dl.end.y) / 2 };
+    }
+    const sep = !anchor ? els.roomSeparators.find((s) => s.id === targetId) : undefined;
+    if (sep) {
+      isPinned = Boolean(sep.pinned);
+      anchor = { x: (sep.start.x + sep.end.x) / 2, y: (sep.start.y + sep.end.y) / 2 };
+    }
+    const sec = !anchor ? els.sections.find((s) => s.id === targetId) : undefined;
+    if (sec) {
+      isPinned = Boolean(sec.pinned);
+      anchor = { x: (sec.start.x + sec.end.x) / 2, y: (sec.start.y + sec.end.y) / 2 };
+    }
+    const txt = !anchor ? els.textNotes.find((t) => t.id === targetId) : undefined;
+    if (txt) {
+      isPinned = Boolean(txt.pinned);
+      anchor = { ...txt.position };
+    }
+    const spot = !anchor ? els.spotElevations.find((s) => s.id === targetId) : undefined;
+    if (spot) {
+      isPinned = Boolean(spot.pinned);
+      anchor = { ...spot.position };
+    }
+    // Esquadrias (Porta/Janela): desliza ao longo da parede hospedeira até o cruzamento com a linha de referência
+    const door = !anchor ? els.doors.find((d) => d.id === targetId) : undefined;
+    const win = !anchor && !door ? els.windows.find((w) => w.id === targetId) : undefined;
+    if (door || win) {
+      const opening = (door || win)!;
+      if (opening.pinned) return false;
+      const host = els.walls.find((w) => w.id === opening.wallId);
+      if (!host) return false;
+      const dx = host.end.x - host.start.x;
+      const dy = host.end.y - host.start.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.2) return false;
+      const rdx = refEnd.x - refStart.x;
+      const rdy = refEnd.y - refStart.y;
+      const denom = dx * rdy - dy * rdx;
+      if (Math.abs(denom) < 1e-6) return false;
+      const t = ((refStart.x - host.start.x) * rdy - (refStart.y - host.start.y) * rdx) / denom;
+      const halfRatio = opening.width / 2 / len;
+      const clampedT = Math.max(halfRatio + 0.01, Math.min(1 - halfRatio - 0.01, t));
+      const currentClone = structuredClone(currentState.elements);
+      if (door) {
+        currentState = {
+          ...currentState,
+          elements: {
+            ...currentState.elements,
+            doors: currentState.elements.doors.map((d) => (d.id === door.id ? { ...d, offsetRatio: clampedT } : d)),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+      } else if (win) {
+        currentState = {
+          ...currentState,
+          elements: {
+            ...currentState.elements,
+            windows: currentState.elements.windows.map((w) => (w.id === win.id ? { ...w, offsetRatio: clampedT } : w)),
+          },
+          history: { past: [...currentState.history.past, currentClone], future: [] },
+        };
+      }
+      emitChange();
+      return true;
+    }
+
+    if (!anchor || isPinned) return false;
+    // Para paredes/linhas, se targetPickPt foi informado e a parede é paralela à referência, alinha pelo centro
+    const delta = computeAlignDelta(refStart, refEnd, targetPickPt && !wall && !dl && !sep ? targetPickPt : anchor);
+    if (Math.hypot(delta.x, delta.y) < 1e-5) return false;
+
+    bimStore.moveElements([targetId], delta, false);
+    return true;
+  },
+
+  // =========================================================================
+  // IGUALAR PROPRIEDADES DE TIPO (REVIT MATCH TYPE PROPERTIES — MA)
+  // =========================================================================
+  matchElementProperties: (sourceId: string, targetId: string): boolean => {
+    if (sourceId === targetId) return false;
+    const els = currentState.elements;
+
+    const findEl = (id: string): BIMElement | null => {
+      const lists: BIMElement[][] = [
+        els.walls,
+        els.doors,
+        els.windows,
+        els.floors,
+        els.roofs,
+        els.columns,
+        els.blocks,
+        els.stairs,
+        els.railings,
+        els.rooms,
+        els.detailLines,
+        els.filledRegions,
+        els.textNotes,
+      ];
+      for (const l of lists) {
+        const hit = l.find((x) => x.id === id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const src = findEl(sourceId);
+    const dst = findEl(targetId);
+    if (!src || !dst || src.type !== dst.type) return false;
+
+    const currentClone = structuredClone(currentState.elements);
+    const next = { ...currentState.elements };
+
+    switch (src.type) {
+      case 'wall':
+        next.walls = next.walls.map((w) =>
+          w.id === dst.id
+            ? {
+                ...w,
+                thickness: src.thickness,
+                height: src.height,
+                baseOffset: src.baseOffset,
+                topLevelId: src.topLevelId,
+                topOffset: src.topOffset,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : w
+        );
+        break;
+      case 'door':
+        next.doors = next.doors.map((d) =>
+          d.id === dst.id
+            ? {
+                ...d,
+                width: src.width,
+                height: src.height,
+                category: src.category,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : d
+        );
+        break;
+      case 'window':
+        next.windows = next.windows.map((w) =>
+          w.id === dst.id
+            ? {
+                ...w,
+                width: src.width,
+                height: src.height,
+                sillHeight: src.sillHeight,
+                category: src.category,
+                showSillInTag: src.showSillInTag,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : w
+        );
+        break;
+      case 'floor':
+        next.floors = next.floors.map((f) =>
+          f.id === dst.id
+            ? {
+                ...f,
+                thickness: src.thickness,
+                elevationOffset: src.elevationOffset,
+                hatchPattern: src.hatchPattern,
+                hatchSpacing: src.hatchSpacing,
+                surfaceKind: src.surfaceKind,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : f
+        );
+        break;
+      case 'roof':
+        next.roofs = next.roofs.map((r) =>
+          r.id === dst.id
+            ? {
+                ...r,
+                pitch: src.pitch,
+                overhang: src.overhang,
+                roofStyle: src.roofStyle,
+                thickness: src.thickness,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : r
+        );
+        break;
+      case 'column':
+        next.columns = next.columns.map((c) =>
+          c.id === dst.id
+            ? {
+                ...c,
+                shape: src.shape,
+                width: src.width,
+                depth: src.depth,
+                height: src.height,
+                baseOffset: src.baseOffset,
+                topLevelId: src.topLevelId,
+                topOffset: src.topOffset,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : c
+        );
+        break;
+      case 'railing':
+        next.railings = next.railings.map((r) =>
+          r.id === dst.id
+            ? {
+                ...r,
+                height: src.height,
+                style: src.style,
+                postSpacing: src.postSpacing,
+                thickness: src.thickness,
+                baseOffset: src.baseOffset,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : r
+        );
+        break;
+      case 'stair':
+        next.stairs = next.stairs.map((s) =>
+          s.id === dst.id
+            ? {
+                ...s,
+                width: src.width,
+                riserHeight: src.riserHeight,
+                treadDepth: src.treadDepth,
+                hasRailing: src.hasRailing,
+                typeName: src.typeName,
+                material: src.material,
+              }
+            : s
+        );
+        break;
+      case 'filledRegion':
+        next.filledRegions = next.filledRegions.map((fr) =>
+          fr.id === dst.id
+            ? {
+                ...fr,
+                pattern: src.pattern,
+                spacing: src.spacing,
+                color: src.color,
+                opacity: src.opacity,
+                surfaceKind: src.surfaceKind,
+              }
+            : fr
+        );
+        break;
+      case 'detailLine':
+        next.detailLines = next.detailLines.map((dl) =>
+          dl.id === dst.id
+            ? { ...dl, lineStyle: src.lineStyle, color: src.color, lineWidth: src.lineWidth }
+            : dl
+        );
+        break;
+      case 'textNote':
+        next.textNotes = next.textNotes.map((tn) =>
+          tn.id === dst.id ? { ...tn, fontSize: src.fontSize, color: src.color } : tn
+        );
+        break;
+      case 'room':
+        next.rooms = next.rooms.map((rm) =>
+          rm.id === dst.id ? { ...rm, finishFloor: src.finishFloor, finishWall: src.finishWall } : rm
+        );
+        break;
+      default:
+        return false;
+    }
+
+    currentState = {
+      ...currentState,
+      elements: next,
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return true;
+  },
+
+  // =========================================================================
+  // MATRIZ LINEAR (REVIT LINEAR ARRAY — AR)
+  // =========================================================================
+  arrayElements: (
+    ids: string[],
+    basePt: Point2D,
+    targetPt: Point2D,
+    count: number,
+    mode: 'second' | 'last'
+  ): string[] => {
+    if (ids.length === 0) return [];
+    const deltas = computeLinearArrayDeltas(basePt, targetPt, count, mode);
+    if (deltas.length === 0) return [];
+
+    const idSet = new Set(ids);
+    const currentClone = structuredClone(currentState.elements);
+    const nextElements = structuredClone(currentState.elements);
+    const allNewIds: string[] = [];
+    let seq = 0;
+    const makeId = (prefix: string) =>
+      `${prefix}-${Date.now()}-${++seq}-${Math.random().toString(36).slice(2, 5)}`;
+
+    for (const delta of deltas) {
+      const wallIdMap = new Map<string, string>();
+      currentState.elements.walls.forEach((w) => {
+        if (!idSet.has(w.id)) return;
+        const newId = makeId('wall');
+        wallIdMap.set(w.id, newId);
+        nextElements.walls.push(translateElement(cloneElementWithNewId(w, newId, wallIdMap), delta.x, delta.y));
+        allNewIds.push(newId);
+      });
+
+      currentState.elements.doors.forEach((d) => {
+        if (!wallIdMap.has(d.wallId)) return;
+        const newId = makeId('door');
+        nextElements.doors.push(translateElement(cloneElementWithNewId(d, newId, wallIdMap), delta.x, delta.y));
+        allNewIds.push(newId);
+      });
+
+      currentState.elements.windows.forEach((w) => {
+        if (!wallIdMap.has(w.wallId)) return;
+        const newId = makeId('win');
+        nextElements.windows.push(translateElement(cloneElementWithNewId(w, newId, wallIdMap), delta.x, delta.y));
+        allNewIds.push(newId);
+      });
+
+      const cloneList = <T extends BIMElement>(srcList: T[], dstList: T[], prefix: string) => {
+        srcList.forEach((it) => {
+          if (!idSet.has(it.id)) return;
+          const newId = makeId(prefix);
+          dstList.push(translateElement(cloneElementWithNewId(it, newId, wallIdMap), delta.x, delta.y));
+          allNewIds.push(newId);
+        });
+      };
+
+      cloneList(currentState.elements.floors, nextElements.floors, 'floor');
+      cloneList(currentState.elements.roofs, nextElements.roofs, 'roof');
+      cloneList(currentState.elements.columns, nextElements.columns, 'col');
+      cloneList(currentState.elements.blocks, nextElements.blocks, 'blk');
+      cloneList(currentState.elements.stairs, nextElements.stairs, 'stair');
+      cloneList(currentState.elements.railings, nextElements.railings, 'rail');
+      cloneList(currentState.elements.rooms, nextElements.rooms, 'room');
+      cloneList(currentState.elements.roomSeparators, nextElements.roomSeparators, 'sep');
+      cloneList(currentState.elements.dimensions, nextElements.dimensions, 'dim');
+      cloneList(currentState.elements.spotElevations, nextElements.spotElevations, 'spot');
+      cloneList(currentState.elements.textNotes, nextElements.textNotes, 'txt');
+      cloneList(currentState.elements.detailLines, nextElements.detailLines, 'dl');
+      cloneList(currentState.elements.filledRegions, nextElements.filledRegions, 'fr');
+      cloneList(currentState.elements.northArrows, nextElements.northArrows, 'na');
+      cloneList(currentState.elements.siteBoundaries, nextElements.siteBoundaries, 'site');
+      cloneList(currentState.elements.sections, nextElements.sections, 'sec');
+    }
+
+    if (allNewIds.length === 0) return [];
+    currentState = {
+      ...currentState,
+      selectedElementIds: allNewIds,
+      elements: nextElements,
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+    return allNewIds;
+  },
+
+  // Ações contextuais rápidas da aba Modificar (Portas e Telhados)
+  flipSelectedDoorsFacing: () => {
+    const idSet = new Set(currentState.selectedElementIds);
+    const hasDoor = currentState.elements.doors.some((d) => idSet.has(d.id) && !d.pinned);
+    if (!hasDoor) return;
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: {
+        ...currentState.elements,
+        doors: currentState.elements.doors.map((d) =>
+          idSet.has(d.id) && !d.pinned ? { ...d, flipFacing: !d.flipFacing } : d
+        ),
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  flipSelectedDoorsHand: () => {
+    const idSet = new Set(currentState.selectedElementIds);
+    const hasDoor = currentState.elements.doors.some((d) => idSet.has(d.id) && !d.pinned);
+    if (!hasDoor) return;
+    const currentClone = structuredClone(currentState.elements);
+    currentState = {
+      ...currentState,
+      elements: {
+        ...currentState.elements,
+        doors: currentState.elements.doors.map((d) =>
+          idSet.has(d.id) && !d.pinned ? { ...d, flipHand: !d.flipHand } : d
+        ),
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
+    };
+    emitChange();
+  },
+
+  rotateRoofSlope90: (roofId: string) => {
+    const roof = currentState.elements.roofs.find((r) => r.id === roofId);
+    if (!roof || roof.pinned) return;
+    const currentClone = structuredClone(currentState.elements);
+    const nextDeg = ((roof.slopeDirectionDeg ?? 0) + 90) % 360;
+    currentState = {
+      ...currentState,
+      elements: {
+        ...currentState.elements,
+        roofs: currentState.elements.roofs.map((r) =>
+          r.id === roofId ? { ...r, slopeDirectionDeg: nextDeg } : r
+        ),
+      },
+      history: { past: [...currentState.history.past, currentClone], future: [] },
     };
     emitChange();
   },
@@ -2970,6 +4180,11 @@ export const bimStore = {
       viewVisibility: bimData.viewVisibility && typeof bimData.viewVisibility === 'object' ? bimData.viewVisibility : {},
       revealHiddenMode: false,
       clipboard: null,
+      sketchEdit: null,
+      modifyOptions: {
+        ...currentState.modifyOptions,
+        matchSourceId: null,
+      },
       openViewTabs: [initialTab],
       activeTabId: initialTab.id,
       elements: {

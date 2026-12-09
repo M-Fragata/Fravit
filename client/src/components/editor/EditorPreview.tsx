@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { ProjectDetail } from '../../types';
 import type { Point2D } from '../../cad-core/types';
 import { projectService } from '../../services/api';
@@ -21,6 +21,11 @@ import {
   Plus,
   Trash2,
   X,
+  Pin,
+  PinOff,
+  Edit3,
+  LayoutGrid,
+  Check,
 } from 'lucide-react';
 
 interface EditorPreviewProps {
@@ -95,6 +100,33 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
   const [newLevelElevation, setNewLevelElevation] = useState('2.80');
   const [newLevelHeight, setNewLevelHeight] = useState('2.80');
   const [projectInfoModalTab, setProjectInfoModalTab] = useState<'info' | 'areas' | 'sanitation' | null>(null);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ tabId: string; placeAfter: boolean } | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const [renamingTab, setRenamingTab] = useState<{ tabId: string; value: string } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (tabMenuRef.current && !tabMenuRef.current.contains(e.target as Node)) {
+        setTabContextMenu(null);
+        setRenamingTab(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTabContextMenu(null);
+        setRenamingTab(null);
+      }
+    };
+    window.addEventListener('mousedown', onDocMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tabContextMenu]);
 
   const {
     activeView,
@@ -375,10 +407,13 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
 
         {/* Coluna Central: Abas de Vistas Abertas + Viewport Three.js / Prancha */}
         <main style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          {/* Barra de Abas de Vistas Abertas (estilo Revit) */}
+          {/* Barra de Abas de Vistas Abertas (estilo Revit — arrastar para organizar + menu de clique direito) */}
           <div className="view-tabs-bar" role="tablist" aria-label="Vistas Abertas">
             {openViewTabs.map((tab) => {
               const isTabActive = activeTabId === tab.id;
+              const isDragging = draggingTabId === tab.id;
+              const isDropBefore = dropTarget?.tabId === tab.id && !dropTarget.placeAfter;
+              const isDropAfter = dropTarget?.tabId === tab.id && dropTarget.placeAfter;
               const TabIcon =
                 tab.type === '3d'
                   ? Box
@@ -392,20 +427,80 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                           ? FileText
                           : Square;
 
+              const tabClasses = [
+                'view-tab-item',
+                isTabActive ? 'active' : '',
+                tab.pinned ? 'pinned' : '',
+                isDragging ? 'dragging' : '',
+                isDropBefore ? 'drop-before' : '',
+                isDropAfter ? 'drop-after' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+
               return (
                 <div
                   key={tab.id}
                   role="tab"
                   aria-selected={isTabActive}
-                  className={`view-tab-item ${isTabActive ? 'active' : ''}`}
+                  draggable={openViewTabs.length > 1}
+                  className={tabClasses}
                   onClick={() => bimStore.openViewTab(tab.type, tab.targetId)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setRenamingTab(null);
+                    setTabContextMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
+                  }}
                   onAuxClick={(e) => {
-                    if (e.button === 1 && openViewTabs.length > 1) {
+                    if (e.button === 1 && !tab.pinned && openViewTabs.length > 1) {
                       e.preventDefault();
                       bimStore.closeViewTab(tab.id);
                     }
                   }}
-                  title={tab.label}
+                  onDragStart={(e) => {
+                    setTabContextMenu(null);
+                    setDraggingTabId(tab.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', tab.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggingTabId || draggingTabId === tab.id) return;
+                    const srcTab = openViewTabs.find((t) => t.id === draggingTabId);
+                    if (!srcTab || Boolean(srcTab.pinned) !== Boolean(tab.pinned)) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const placeAfter = e.clientX > rect.left + rect.width / 2;
+                    if (!dropTarget || dropTarget.tabId !== tab.id || dropTarget.placeAfter !== placeAfter) {
+                      setDropTarget({ tabId: tab.id, placeAfter });
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      if (dropTarget?.tabId === tab.id) setDropTarget(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const srcId = draggingTabId || e.dataTransfer.getData('text/plain');
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const placeAfter = e.clientX > rect.left + rect.width / 2;
+                    if (srcId && srcId !== tab.id) {
+                      bimStore.reorderViewTabs(srcId, tab.id, placeAfter);
+                    }
+                    setDraggingTabId(null);
+                    setDropTarget(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingTabId(null);
+                    setDropTarget(null);
+                  }}
+                  title={
+                    tab.pinned
+                      ? `${tab.label} (Fixada — clique direito para opções ou arraste para organizar)`
+                      : `${tab.label} (Arraste para organizar • Clique direito para opções)`
+                  }
                 >
                   <TabIcon
                     size={12}
@@ -417,24 +512,259 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                   <span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {tab.label}
                   </span>
-                  {openViewTabs.length > 1 && (
+                  {tab.pinned ? (
                     <button
                       type="button"
-                      className="view-tab-close"
-                      title="Fechar aba de vista"
-                      aria-label={`Fechar ${tab.label}`}
+                      className="view-tab-pin-btn"
+                      title="Aba fixada — clique para desafixar"
+                      aria-label={`Desafixar ${tab.label}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        bimStore.closeViewTab(tab.id);
+                        bimStore.togglePinViewTab(tab.id);
                       }}
                     >
-                      <X size={11} />
+                      <Pin size={10} />
                     </button>
+                  ) : (
+                    openViewTabs.length > 1 && (
+                      <button
+                        type="button"
+                        className="view-tab-close"
+                        title="Fechar aba de vista"
+                        aria-label={`Fechar ${tab.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          bimStore.closeViewTab(tab.id);
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    )
                   )}
                 </div>
               );
             })}
           </div>
+
+          {/* Menu de Contexto da Barra de Abas (Clique Direito estilo Revit + Navegador) */}
+          {tabContextMenu && (() => {
+            const ctxTab = openViewTabs.find((t) => t.id === tabContextMenu.tabId);
+            if (!ctxTab) return null;
+            const tabIdx = openViewTabs.findIndex((t) => t.id === ctxTab.id);
+            const hasOthersToClose = openViewTabs.some((t) => t.id !== ctxTab.id && !t.pinned);
+            const hasRightToClose = openViewTabs.some((t, i) => i > tabIdx && !t.pinned);
+            const hasLeftToClose = openViewTabs.some((t, i) => i < tabIdx && !t.pinned);
+            const canRename =
+              (ctxTab.type === 'plan' && Boolean(ctxTab.targetId)) ||
+              (ctxTab.type === 'section' && Boolean(ctxTab.targetId)) ||
+              (ctxTab.type === 'sheet' && Boolean(ctxTab.targetId));
+            const canSendToSheet =
+              ctxTab.type === 'plan' ||
+              ctxTab.type === 'section' ||
+              ctxTab.type === 'elevation' ||
+              ctxTab.type === 'sitePlan';
+            const activeSheetObj = sheets.find((s) => s.id === activeSheetId) || sheets[0];
+
+            const winW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+            const left = Math.max(8, Math.min(tabContextMenu.x, winW - 250));
+            const top = Math.max(8, Math.min(tabContextMenu.y, winH - 290));
+
+            const getInitialRenameValue = () => {
+              if (ctxTab.type === 'plan' && ctxTab.targetId) {
+                return levels.find((l) => l.id === ctxTab.targetId)?.name || ctxTab.label.replace(/^Planta:\s*/i, '');
+              }
+              if (ctxTab.type === 'sheet' && ctxTab.targetId) {
+                return sheets.find((s) => s.id === ctxTab.targetId)?.name || ctxTab.label.replace(/^Prancha:\s*/i, '');
+              }
+              if (ctxTab.type === 'section' && ctxTab.targetId) {
+                return elements.sections.find((s) => s.id === ctxTab.targetId)?.name || ctxTab.label;
+              }
+              return ctxTab.label;
+            };
+
+            const closeMenu = () => {
+              setTabContextMenu(null);
+              setRenamingTab(null);
+            };
+
+            return (
+              <div
+                ref={tabMenuRef}
+                className="view-tab-context-menu"
+                style={{ left, top }}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <div
+                  style={{
+                    padding: '4px 10px 6px',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    color: '#94a3b8',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {ctxTab.label}
+                  </span>
+                  {ctxTab.pinned && <span style={{ color: '#38bdf8', flexShrink: 0 }}>FIXADA</span>}
+                </div>
+
+                <button
+                  type="button"
+                  className="view-tab-ctx-btn"
+                  onClick={() => {
+                    bimStore.togglePinViewTab(ctxTab.id);
+                    closeMenu();
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    {ctxTab.pinned ? <PinOff size={13} color="#38bdf8" /> : <Pin size={13} color="#38bdf8" />}
+                    {ctxTab.pinned ? 'Desafixar aba' : 'Fixar aba'}
+                  </span>
+                </button>
+
+                <div className="view-tab-ctx-divider" />
+
+                <button
+                  type="button"
+                  className="view-tab-ctx-btn danger"
+                  disabled={openViewTabs.length <= 1}
+                  onClick={() => {
+                    bimStore.closeViewTab(ctxTab.id);
+                    closeMenu();
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <X size={13} /> Fechar
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="view-tab-ctx-btn"
+                  disabled={!hasOthersToClose}
+                  onClick={() => {
+                    bimStore.closeOtherViewTabs(ctxTab.id);
+                    closeMenu();
+                  }}
+                >
+                  <span>Fechar outras abas</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="view-tab-ctx-btn"
+                  disabled={!hasRightToClose}
+                  onClick={() => {
+                    bimStore.closeViewTabsToRight(ctxTab.id);
+                    closeMenu();
+                  }}
+                >
+                  <span>Fechar abas à direita</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="view-tab-ctx-btn"
+                  disabled={!hasLeftToClose}
+                  onClick={() => {
+                    bimStore.closeViewTabsToLeft(ctxTab.id);
+                    closeMenu();
+                  }}
+                >
+                  <span>Fechar abas à esquerda</span>
+                </button>
+
+                {(canRename || canSendToSheet) && <div className="view-tab-ctx-divider" />}
+
+                {canRename &&
+                  (renamingTab && renamingTab.tabId === ctxTab.id ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (bimStore.renameViewTabTarget(ctxTab.id, renamingTab.value)) {
+                          closeMenu();
+                        }
+                      }}
+                      style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 6px' }}
+                    >
+                      <input
+                        autoFocus
+                        type="text"
+                        value={renamingTab.value}
+                        onChange={(e) => setRenamingTab({ tabId: ctxTab.id, value: e.target.value })}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: 11.5,
+                          padding: '4px 6px',
+                          background: '#0f172a',
+                          color: '#f8fafc',
+                          border: '1px solid #38bdf8',
+                          borderRadius: 4,
+                          outline: 'none',
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        title="Confirmar renomeação"
+                        style={{
+                          background: '#059669',
+                          color: '#ffffff',
+                          border: 'none',
+                          borderRadius: 4,
+                          width: 24,
+                          height: 24,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Check size={13} />
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="view-tab-ctx-btn"
+                      onClick={() => setRenamingTab({ tabId: ctxTab.id, value: getInitialRenameValue() })}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <Edit3 size={13} color="#38bdf8" />
+                        {ctxTab.type === 'sheet'
+                          ? 'Renomear prancha'
+                          : ctxTab.type === 'section'
+                            ? 'Renomear corte'
+                            : 'Renomear nível'}
+                      </span>
+                    </button>
+                  ))}
+
+                {canSendToSheet && activeSheetObj && (
+                  <button
+                    type="button"
+                    className="view-tab-ctx-btn"
+                    onClick={() => {
+                      bimStore.sendViewTabToActiveSheet(ctxTab.id);
+                      closeMenu();
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <LayoutGrid size={13} color="#34d399" />
+                      Enviar para {activeSheetObj.name.split(' - ')[0]}
+                    </span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Viewport Central Three.js, Situação/Cobertura ou Prancha Técnica Interativa */}
           <div style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 0 }}>

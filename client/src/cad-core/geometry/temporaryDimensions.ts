@@ -6,6 +6,7 @@ import type {
 } from '../types';
 import { distance } from '../snaps/snapEngine';
 import { captureDimensionReference } from './associativeDimensions';
+import { findWallEndpointJunction } from './wallGeometry';
 
 export type WitnessFace = 'inner' | 'center' | 'outer';
 
@@ -491,46 +492,98 @@ export function computeSelectedWallTempDimensions(
     });
   }
 
-  // C. Comprimento da própria parede selecionada (lado -n para não colidir com folgas)
-  const lenOffsetM = Math.max(0.32, Math.min(1.0, 36 / Math.max(pixelsPerMeter, 15)));
-  const lenP1: Point2D = {
-    x: wall.start.x - nx * lenOffsetM,
-    y: wall.start.y - ny * lenOffsetM,
-  };
-  const lenP2: Point2D = {
-    x: wall.end.x - nx * lenOffsetM,
-    y: wall.end.y - ny * lenOffsetM,
+  // C. Comprimento da própria parede selecionada (desconta a parede perpendicular em encontros T/L pela face interna)
+  const lenDimId = `wall-length-${wall.id}`;
+  const lenOv = overrides[lenDimId] || {};
+  const startJunc = findWallEndpointJunction('start', wall, levelWalls);
+  const endJunc = findWallEndpointJunction('end', wall, levelWalls);
+
+  const startFace: WitnessFace = lenOv.refFace || 'inner';
+  const endFace: WitnessFace = lenOv.targetFace || 'inner';
+
+  const pickJuncPt = (
+    fallback: Point2D,
+    junc: ReturnType<typeof findWallEndpointJunction>,
+    face: WitnessFace
+  ): Point2D => {
+    if (!junc) return fallback;
+    if (face === 'inner') return junc.innerFacePt;
+    if (face === 'outer') return junc.outerFacePt;
+    return junc.centerPt;
   };
 
+  let measStart = pickJuncPt(wall.start, startJunc, startFace);
+  let measEnd = pickJuncPt(wall.end, endJunc, endFace);
+  let measLen = Math.hypot(measEnd.x - measStart.x, measEnd.y - measStart.y);
+  if (measLen < 0.05) {
+    measStart = wall.start;
+    measEnd = wall.end;
+    measLen = wallLen;
+  }
+
+  const lenOffsetM = Math.max(0.32, Math.min(1.0, 36 / Math.max(pixelsPerMeter, 15)));
+  const lenP1: Point2D = {
+    x: measStart.x - nx * lenOffsetM,
+    y: measStart.y - ny * lenOffsetM,
+  };
+  const lenP2: Point2D = {
+    x: measEnd.x - nx * lenOffsetM,
+    y: measEnd.y - ny * lenOffsetM,
+  };
+
+  const refGripWorld: Point2D | undefined = startJunc
+    ? {
+        x: measStart.x - nx * (lenOffsetM * 0.55),
+        y: measStart.y - ny * (lenOffsetM * 0.55),
+      }
+    : undefined;
+  const targetGripWorld: Point2D | undefined = endJunc
+    ? {
+        x: measEnd.x - nx * (lenOffsetM * 0.55),
+        y: measEnd.y - ny * (lenOffsetM * 0.55),
+      }
+    : undefined;
+
+  // Se apenas `start` estiver livre e `end` conectado, editar a cota estica `start` mantendo `end` conectado!
+  const stretchEndpoint: 'start' | 'end' = !startJunc && endJunc ? 'start' : 'end';
+
   results.push({
-    id: `wall-length-${wall.id}`,
+    id: lenDimId,
     kind: 'wall_length',
-    refOrigin: wall.start,
-    targetOrigin: wall.end,
+    refOrigin: measStart,
+    targetOrigin: measEnd,
     dimP1: lenP1,
     dimP2: lenP2,
-    value: wallLen,
+    value: measLen,
     editable: true,
     canMakePermanent: true,
-    moveUnitDir: { x: ux, y: uy },
+    refWitnessFace: startJunc ? startFace : undefined,
+    targetWitnessFace: endJunc ? endFace : undefined,
+    refGripWorld,
+    targetGripWorld,
+    moveUnitDir: stretchEndpoint === 'start' ? { x: -ux, y: -uy } : { x: ux, y: uy },
     targetElementId: wall.id,
     targetElementType: 'wall',
-    wallEndpoint: 'end',
-    permanentStart: wall.start,
-    permanentEnd: wall.end,
+    wallEndpoint: stretchEndpoint,
+    permanentStart: measStart,
+    permanentEnd: measEnd,
     permanentOffset: -lenOffsetM,
-    permanentStartRef: {
-      wallId: wall.id,
-      face: 'wall_center',
-      anchorKind: 'start',
-      alongRatio: 0,
-    },
-    permanentEndRef: {
-      wallId: wall.id,
-      face: 'wall_center',
-      anchorKind: 'end',
-      alongRatio: 1,
-    },
+    permanentStartRef: startJunc
+      ? captureDimensionReference(measStart, null, [startJunc.otherWall])
+      : {
+          wallId: wall.id,
+          face: 'wall_center',
+          anchorKind: 'start',
+          alongRatio: 0,
+        },
+    permanentEndRef: endJunc
+      ? captureDimensionReference(measEnd, null, [endJunc.otherWall])
+      : {
+          wallId: wall.id,
+          face: 'wall_center',
+          anchorKind: 'end',
+          alongRatio: 1,
+        },
   });
 
   return results;

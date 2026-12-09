@@ -179,6 +179,75 @@ export function findNearestHostWall(
   return null;
 }
 
+/**
+ * Resolve a parede hospedeira e o `offsetRatio` ao deslizar uma porta ou janela.
+ * - Mantém na parede atual enquanto o mouse estiver próximo a ela (<= 0.45m).
+ * - Se o usuário arrastar diretamente sobre outra parede do mesmo nível que comporte o vão, re-hospeda nela!
+ */
+export function resolveApertureSlideTarget(
+  aperture: { wallId: string; width: number; levelId: string },
+  targetPoint: Point2D,
+  walls: WallElement[]
+): { wall: WallElement; offsetRatio: number; centerPoint: Point2D; rehosted: boolean } | null {
+  const sameLevelWalls = walls.filter((w) => w.levelId === aperture.levelId);
+  const currentHost = sameLevelWalls.find((w) => w.id === aperture.wallId) || walls.find((w) => w.id === aperture.wallId);
+
+  const projectClamped = (wall: WallElement) => {
+    const dx = wall.end.x - wall.start.x;
+    const dy = wall.end.y - wall.start.y;
+    const len = Math.hypot(dx, dy);
+    if (len < Math.max(0.2, aperture.width + 0.04)) return null;
+    const rawT = ((targetPoint.x - wall.start.x) * dx + (targetPoint.y - wall.start.y) * dy) / (len * len);
+    const halfW = aperture.width / 2 / len;
+    const clampedRatio = Math.max(halfW, Math.min(1 - halfW, rawT));
+    const clampedPt = { x: wall.start.x + dx * clampedRatio, y: wall.start.y + dy * clampedRatio };
+    const distToSeg = distance(targetPoint, clampedPt);
+    return { wall, offsetRatio: clampedRatio, centerPoint: clampedPt, dist: distToSeg, rawT };
+  };
+
+  const curProj = currentHost ? projectClamped(currentHost) : null;
+  // Se ainda estiver perto da parede hospedeira atual, desliza suavemente nela sem pular por acidente
+  if (curProj && curProj.dist <= 0.45) {
+    return {
+      wall: curProj.wall,
+      offsetRatio: curProj.offsetRatio,
+      centerPoint: curProj.centerPoint,
+      rehosted: false,
+    };
+  }
+
+  // Caso contrário, procura outra parede do mesmo nível sob o cursor para re-hospedar
+  let bestOther: ReturnType<typeof projectClamped> = null;
+  for (const w of sameLevelWalls) {
+    if (currentHost && w.id === currentHost.id) continue;
+    const cand = projectClamped(w);
+    if (!cand) continue;
+    if (cand.dist <= 0.35 && (!bestOther || cand.dist < bestOther.dist)) {
+      bestOther = cand;
+    }
+  }
+
+  if (bestOther) {
+    return {
+      wall: bestOther.wall,
+      offsetRatio: bestOther.offsetRatio,
+      centerPoint: bestOther.centerPoint,
+      rehosted: true,
+    };
+  }
+
+  if (curProj) {
+    return {
+      wall: curProj.wall,
+      offsetRatio: curProj.offsetRatio,
+      centerPoint: curProj.centerPoint,
+      rehosted: false,
+    };
+  }
+
+  return null;
+}
+
 // 5. Cálculo de Área em m² de Polígonos (Shoelace Formula / Fórmula de Gauss)
 export function computePolygonArea(vertices: Point2D[]): number {
   if (vertices.length < 3) return 0;
@@ -485,6 +554,110 @@ export function clipSegmentByWalls(
 }
 
 // Checa se uma extremidade de parede está conectada a outra parede
+export interface WallEndpointJunction {
+  otherWall: WallElement;
+  kind: 'T' | 'L';
+  halfThickAlongWall: number;
+  centerPt: Point2D;
+  innerFacePt: Point2D;
+  outerFacePt: Point2D;
+}
+
+/**
+ * Detecta se a extremidade (`start` ou `end`) de `wall` forma um encontro em T ou L com outra parede
+ * e calcula os pontos exatos do eixo (`centerPt`), face interna livre (`innerFacePt`) e face externa (`outerFacePt`)
+ * projetados ao longo do eixo de `wall`.
+ */
+export function findWallEndpointJunction(
+  endpoint: 'start' | 'end',
+  wall: WallElement,
+  walls: WallElement[],
+  tolerance: number = 0.06
+): WallEndpointJunction | null {
+  const dx = wall.end.x - wall.start.x;
+  const dy = wall.end.y - wall.start.y;
+  const wallLen = Math.hypot(dx, dy);
+  if (wallLen < 0.05) return null;
+
+  const ux = dx / wallLen;
+  const uy = dy / wallLen;
+  // Vetor unitário apontando PARA DENTRO do corpo de `wall` a partir da extremidade analisada
+  const inX = endpoint === 'start' ? ux : -ux;
+  const inY = endpoint === 'start' ? uy : -uy;
+  const pt = endpoint === 'start' ? wall.start : wall.end;
+
+  let best: (WallEndpointJunction & { distToCenter: number }) | null = null;
+
+  for (const other of walls) {
+    if (other.id === wall.id) continue;
+    const odx = other.end.x - other.start.x;
+    const ody = other.end.y - other.start.y;
+    const olen = Math.hypot(odx, ody);
+    if (olen < 0.05) continue;
+
+    const oux = odx / olen;
+    const ouy = ody / olen;
+    const onx = -ouy;
+    const ony = oux;
+
+    // Ignora paredes colineares (encontro em linha reta não recua face)
+    const sinAngle = Math.abs(ux * ouy - uy * oux);
+    if (sinAngle < 0.25) continue;
+
+    const rx = pt.x - other.start.x;
+    const ry = pt.y - other.start.y;
+    const alongOther = rx * oux + ry * ouy;
+    const perpOther = rx * onx + ry * ony;
+    const oHalfT = (other.thickness || 0.15) / 2;
+
+    if (
+      alongOther >= -oHalfT - tolerance &&
+      alongOther <= olen + oHalfT + tolerance &&
+      Math.abs(perpOther) <= oHalfT + tolerance
+    ) {
+      const denom = inX * onx + inY * ony;
+      if (Math.abs(denom) < 0.2) continue;
+
+      const tCenter = -perpOther / denom;
+      const halfThickAlongWall = oHalfT / sinAngle;
+      // Garante que o recuo nunca engula mais que metade da parede
+      if (tCenter + halfThickAlongWall > wallLen * 0.65) continue;
+
+      const centerPt: Point2D = {
+        x: pt.x + inX * tCenter,
+        y: pt.y + inY * tCenter,
+      };
+      const innerFacePt: Point2D = {
+        x: centerPt.x + inX * halfThickAlongWall,
+        y: centerPt.y + inY * halfThickAlongWall,
+      };
+      const outerFacePt: Point2D = {
+        x: centerPt.x - inX * halfThickAlongWall,
+        y: centerPt.y - inY * halfThickAlongWall,
+      };
+
+      const isCorner =
+        distance(pt, other.start) <= oHalfT + 0.08 || distance(pt, other.end) <= oHalfT + 0.08;
+      const cand = {
+        otherWall: other,
+        kind: (isCorner ? 'L' : 'T') as 'T' | 'L',
+        halfThickAlongWall,
+        centerPt,
+        innerFacePt,
+        outerFacePt,
+        distToCenter: Math.abs(perpOther),
+      };
+      if (!best || cand.distToCenter < best.distToCenter) {
+        best = cand;
+      }
+    }
+  }
+
+  if (!best) return null;
+  const { distToCenter: _ignore, ...junction } = best;
+  return junction;
+}
+
 export function isWallEndpointConnected(
   point: Point2D,
   currentWallId: string,

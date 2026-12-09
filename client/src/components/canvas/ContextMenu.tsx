@@ -19,6 +19,8 @@ import {
   ChevronRight,
   Check,
   RefreshCw,
+  Edit3,
+  Rows3,
 } from 'lucide-react';
 import { useBIM, bimStore } from '../../cad-core/engine/bimStore';
 import {
@@ -166,6 +168,62 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, viewKey, onClose
 
       {hasTargets && (
         <>
+          {targetIds.length === 1 &&
+            primaryEl &&
+            (primaryEl.type === 'floor' ||
+              primaryEl.type === 'roof' ||
+              primaryEl.type === 'room' ||
+              primaryEl.type === 'filledRegion' ||
+              primaryEl.type === 'siteBoundary' ||
+              primaryEl.type === 'railing') && (
+              <>
+                <button
+                  type="button"
+                  style={itemStyle({ highlight: true, disabled: allPinned })}
+                  disabled={allPinned}
+                  onMouseEnter={() => setOpenSubmenu(null)}
+                  onClick={() => runAndClose(() => bimStore.startSketchEdit(primaryEl.id))}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 7, color: '#6ee7b7' }}>
+                    <Edit3 size={13} color="#34d399" />
+                    {primaryEl.type === 'railing' ? 'Editar Caminho (Croqui)' : 'Editar Limite (Croqui)'}
+                  </span>
+                  <span style={{ fontSize: 10, color: '#6ee7b7' }}>2× Clique</span>
+                </button>
+                {primaryEl.type === 'room' && (
+                  <>
+                    <button
+                      type="button"
+                      style={itemStyle({ disabled: allPinned })}
+                      disabled={allPinned}
+                      onMouseEnter={() => setOpenSubmenu(null)}
+                      onClick={() => runAndClose(() => bimStore.recalculateRoomBoundaryFromWalls(primaryEl.id))}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <RefreshCw size={13} color="#38bdf8" /> Recalcular pelas Paredes
+                      </span>
+                    </button>
+                    {primaryEl.labelOffset && (Math.abs(primaryEl.labelOffset.x) > 0.005 || Math.abs(primaryEl.labelOffset.y) > 0.005) && (
+                      <button
+                        type="button"
+                        style={itemStyle({ disabled: allPinned })}
+                        disabled={allPinned}
+                        onMouseEnter={() => setOpenSubmenu(null)}
+                        onClick={() =>
+                          runAndClose(() => bimStore.updateElements([primaryEl.id], 'room', { labelOffset: undefined }))
+                        }
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                          <Move size={13} color="#38bdf8" /> Centralizar texto
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+                {divider}
+              </>
+            )}
+
           <button
             type="button"
             style={itemStyle({ highlight: true })}
@@ -249,6 +307,23 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, viewKey, onClose
               <FlipHorizontal2 size={13} /> Espelhar por Eixo
             </span>
             <span style={{ fontSize: 10, color: '#64748b' }}>MM</span>
+          </button>
+
+          <button
+            type="button"
+            style={itemStyle()}
+            onMouseEnter={() => setOpenSubmenu(null)}
+            onClick={() =>
+              runAndClose(() => {
+                bimStore.setSelectedElementIds(targetIds);
+                bimStore.setActiveTool('array');
+              })
+            }
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <Rows3 size={13} /> Matriz Linear
+            </span>
+            <span style={{ fontSize: 10, color: '#64748b' }}>AR</span>
           </button>
 
           {primaryEl?.type === 'door' && (

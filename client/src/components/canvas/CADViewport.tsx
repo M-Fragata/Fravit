@@ -19,6 +19,7 @@ import {
   clipSegmentByWalls,
   clipSegmentByColumns,
   findTouchingColumn,
+  findWallEndpointJunction,
   isPointInsideAnyOtherWall,
   isPointInsideOrTouchingColumn,
 } from '../../cad-core/geometry/wallGeometry';
@@ -83,7 +84,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const currentViewConfig = resolveViewSettings(viewSettings, currentViewType, currentViewTargetId);
   const currentVisualStyle: VisualStyle = currentViewConfig.visualStyle;
   const currentViewScale: ViewportScale = currentViewConfig.scale;
-  const isPaperRevit = currentVisualStyle === 'hiddenLine' && activeView !== '3d';
+  // Fundo branco quadriculado (Revit) em TODOS os estilos visuais nas vistas 2D; fundo claro suave na Vista 3D
+  const isPaperRevit = activeView !== '3d';
   const isPaperRevitRef = useRef(isPaperRevit);
   const [showStyleMenu, setShowStyleMenu] = useState(false);
   const activeElevationDirRef = useRef(activeElevationDir);
@@ -110,7 +112,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   useEffect(() => {
     isPaperRevitRef.current = isPaperRevit;
     if (sceneRef.current) {
-      sceneRef.current.background = new THREE.Color(isPaperRevit ? 0xffffff : 0x090d14);
+      sceneRef.current.background = new THREE.Color(isPaperRevit ? 0xffffff : 0xf1f5f9);
     }
     if (axisGroupRef.current) {
       axisGroupRef.current.visible = !isPaperRevit;
@@ -364,7 +366,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
     // Scene
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(isPaperRevitRef.current ? 0xffffff : 0x090d14);
+    scene.background = new THREE.Color(isPaperRevitRef.current ? 0xffffff : 0xf1f5f9);
     sceneRef.current = scene;
 
     // Câmera Ortográfica 2D (Top-Down)
@@ -446,6 +448,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           zoom: zoomRef.current,
           is3D: true,
           visible: true,
+          lightTheme: true,
           orbitRadius: o.radius,
         });
         renderer.render(scene, perspCam);
@@ -733,21 +736,22 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       });
     };
 
-    const wall3DMaterial = makeStyleMat(0xededed, { roughness: 0.55, metalness: 0.05, hiddenHex: 0xffffff });
+    const wall3DMaterial = makeStyleMat(0xf1efe9, { roughness: 0.55, metalness: 0.05, hiddenHex: 0xffffff });
     const wall2DMaterial = isWire
-      ? new THREE.MeshBasicMaterial({ color: 0x223046, transparent: true, opacity: 0.02, depthWrite: false })
-      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0x223046 });
+      ? new THREE.MeshBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.01, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0xd6d3d1 });
     const edgeMaterial3D = new THREE.LineBasicMaterial({
-      color: isWire ? 0x38bdf8 : isHidden ? 0x0f172a : 0x1e293b,
+      color: isWire ? 0x0284c7 : isHidden ? 0x0f172a : 0x334155,
       linewidth: 1.5,
     });
     const edgeMaterial2D = new THREE.LineBasicMaterial({
-      color: isHidden ? 0x0f172a : isWire ? 0x7dd3fc : 0x38bdf8,
+      color: isWire ? 0x1e293b : 0x0f172a,
       linewidth: 2,
     });
-    const floorEdgeMaterial2D = isHidden
-      ? new THREE.LineBasicMaterial({ color: 0xcbd5e1, linewidth: 1 })
-      : edgeMaterial2D;
+    const floorEdgeMaterial2D = new THREE.LineBasicMaterial({
+      color: isWire ? 0x64748b : 0xcbd5e1,
+      linewidth: 1,
+    });
     const sillMaterial = makeStyleMat(0xd4d4d8, { roughness: 0.7, hiddenHex: 0xf8fafc });
     const glassMaterial = makeStyleMat(0x7dd3fc, {
       roughness: 0.08,
@@ -757,13 +761,22 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     });
     const frameMaterial = makeStyleMat(0x0f172a, { roughness: 0.4, hiddenHex: 0x334155 });
     const doorLeafMaterial = makeStyleMat(0xc27803, { roughness: 0.58, hiddenHex: 0xffffff });
-    const floorMaterial = makeStyleMat(0x334155, { roughness: 0.88, hiddenHex: 0xffffff });
+    const floorMaterial = makeStyleMat(0xd6d3d1, { roughness: 0.88, hiddenHex: 0xffffff });
+    const floor2DIndoorMaterial = isWire
+      ? new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.01, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xffffff : 0xf8f6f2 });
+    const floor2DPavedMaterial = isWire
+      ? new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.01, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xf8fafc : 0xf1f5f9 });
+    const floor2DPermeableMaterial = isWire
+      ? new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.01, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xf8fafc : 0xecfdf5 });
     const roofTileMaterial = makeStyleMat(0x9c4a32, { roughness: 0.65, metalness: 0.05, hiddenHex: 0xffffff });
     const roofMetalMaterial = makeStyleMat(0x52657a, { roughness: 0.55, metalness: 0.15, hiddenHex: 0xf8fafc });
     const column3DMaterial = makeStyleMat(0xcbd5e1, { roughness: 0.5, metalness: 0.08, hiddenHex: 0xf8fafc });
     const column2DMaterial = isWire
-      ? new THREE.MeshBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.02, depthWrite: false })
-      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0x1e293b });
+      ? new THREE.MeshBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.01, depthWrite: false })
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0x94a3b8 });
     const stairMaterial = makeStyleMat(0x64748b, { roughness: 0.5, hiddenHex: 0xffffff });
     const handrailMaterial = makeStyleMat(0x94a3b8, { roughness: 0.3, metalness: 0.65, hiddenHex: 0x64748b });
     const parapetMaterial = makeStyleMat(0xe2e8f0, { roughness: 0.65, hiddenHex: 0xffffff });
@@ -957,7 +970,14 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         ? baseElev + (fl.elevationOffset || 0) - thickness
         : -0.012 + Math.max(-0.002, Math.min(0.002, (fl.elevationOffset || 0) * 0.002));
 
-      const mesh = new THREE.Mesh(geom, floorMaterial);
+      const matForFloor = is3D
+        ? floorMaterial
+        : fl.surfaceKind === 'permeable' || fl.hatchPattern === 'grass'
+          ? floor2DPermeableMaterial
+          : fl.surfaceKind === 'paved'
+            ? floor2DPavedMaterial
+            : floor2DIndoorMaterial;
+      const mesh = new THREE.Mesh(geom, matForFloor);
       mesh.position.set(0, 0, elev);
       mesh.receiveShadow = is3D;
 
@@ -1182,14 +1202,34 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         let segStart = { ...seg.start };
         let segEnd = { ...seg.end };
 
-        // Parede dominante estende (+T/2) para cobrir 100% da quina externa nos cantos
+        // Parede dominante estende (+T/2) para cobrir 100% da quina externa nos cantos L;
+        // Em encontros em T no 2D, recua a malha até a face interna da parede hospedeira (com 2mm de sobreposição p/ 0 fresta) evitando invasão visual
+        const startTJunc =
+          !is3D && isWallStart && !startAnalysis.connected
+            ? findWallEndpointJunction('start', wall, sameLevelWalls)
+            : null;
+        const endTJunc =
+          !is3D && isWallEnd && !endAnalysis.connected
+            ? findWallEndpointJunction('end', wall, sameLevelWalls)
+            : null;
+
         if (startAnalysis.connected) {
           segStart.x -= ux * startAnalysis.extendAmount;
           segStart.y -= uy * startAnalysis.extendAmount;
+        } else if (startTJunc && startTJunc.kind === 'T') {
+          segStart = {
+            x: startTJunc.innerFacePt.x - ux * 0.002,
+            y: startTJunc.innerFacePt.y - uy * 0.002,
+          };
         }
         if (endAnalysis.connected) {
           segEnd.x += ux * endAnalysis.extendAmount;
           segEnd.y += uy * endAnalysis.extendAmount;
+        } else if (endTJunc && endTJunc.kind === 'T') {
+          segEnd = {
+            x: endTJunc.innerFacePt.x + ux * 0.002,
+            y: endTJunc.innerFacePt.y + uy * 0.002,
+          };
         }
 
         // Conexão limpa Parede ↔ Pilar: fecha eventual micro-folga na face do pilar para junção estanque
@@ -1262,36 +1302,74 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           }
         });
 
-        // Tampa da ponta inicial: SÓ desenha se for ponta livre no ar (sem parede nem pilar conectado)
+        // Tampa da ponta inicial: desenha em pontas livres no ar OU em ombreiras de vãos de portas/janelas
+        const isStartOpeningJamb = distance(seg.start, wall.start) > 0.015;
         if (
-          isWallStart &&
-          !isPointInsideAnyOtherWall(wall.start, wall.id, sameLevelWalls) &&
-          !isPointInsideOrTouchingColumn(wall.start, sameLevelColumns, 0.05)
+          isStartOpeningJamb ||
+          (isWallStart &&
+            !isPointInsideAnyOtherWall(wall.start, wall.id, sameLevelWalls) &&
+            !isPointInsideOrTouchingColumn(wall.start, sameLevelColumns, 0.05))
         ) {
           const c0 = { x: segStart.x - normX * halfW, y: segStart.y - normY * halfW };
           const c1 = { x: segStart.x + normX * halfW, y: segStart.y + normY * halfW };
-          edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
-          if (is3D) {
-            edgePoints.push(new THREE.Vector3(c0.x, c0.y, botZ), new THREE.Vector3(c1.x, c1.y, botZ));
-            edgePoints.push(new THREE.Vector3(c0.x, c0.y, botZ), new THREE.Vector3(c0.x, c0.y, topZ));
-            edgePoints.push(new THREE.Vector3(c1.x, c1.y, botZ), new THREE.Vector3(c1.x, c1.y, topZ));
-          }
+          const capSegs = isStartOpeningJamb
+            ? clipSegmentByWalls(c0, c1, wall.id, sameLevelWalls)
+            : [{ start: c0, end: c1 }];
+          capSegs.forEach((cap) => {
+            edgePoints.push(
+              new THREE.Vector3(cap.start.x, cap.start.y, topZ),
+              new THREE.Vector3(cap.end.x, cap.end.y, topZ)
+            );
+            if (is3D) {
+              edgePoints.push(
+                new THREE.Vector3(cap.start.x, cap.start.y, botZ),
+                new THREE.Vector3(cap.end.x, cap.end.y, botZ)
+              );
+              edgePoints.push(
+                new THREE.Vector3(cap.start.x, cap.start.y, botZ),
+                new THREE.Vector3(cap.start.x, cap.start.y, topZ)
+              );
+              edgePoints.push(
+                new THREE.Vector3(cap.end.x, cap.end.y, botZ),
+                new THREE.Vector3(cap.end.x, cap.end.y, topZ)
+              );
+            }
+          });
         }
 
-        // Tampa da ponta final: SÓ desenha se for ponta livre no ar (sem parede nem pilar conectado)
+        // Tampa da ponta final: desenha em pontas livres no ar OU em ombreiras de vãos de portas/janelas
+        const isEndOpeningJamb = distance(seg.end, wall.end) > 0.015;
         if (
-          isWallEnd &&
-          !isPointInsideAnyOtherWall(wall.end, wall.id, sameLevelWalls) &&
-          !isPointInsideOrTouchingColumn(wall.end, sameLevelColumns, 0.05)
+          isEndOpeningJamb ||
+          (isWallEnd &&
+            !isPointInsideAnyOtherWall(wall.end, wall.id, sameLevelWalls) &&
+            !isPointInsideOrTouchingColumn(wall.end, sameLevelColumns, 0.05))
         ) {
           const c0 = { x: segEnd.x - normX * halfW, y: segEnd.y - normY * halfW };
           const c1 = { x: segEnd.x + normX * halfW, y: segEnd.y + normY * halfW };
-          edgePoints.push(new THREE.Vector3(c0.x, c0.y, topZ), new THREE.Vector3(c1.x, c1.y, topZ));
-          if (is3D) {
-            edgePoints.push(new THREE.Vector3(c0.x, c0.y, botZ), new THREE.Vector3(c1.x, c1.y, botZ));
-            edgePoints.push(new THREE.Vector3(c0.x, c0.y, botZ), new THREE.Vector3(c0.x, c0.y, topZ));
-            edgePoints.push(new THREE.Vector3(c1.x, c1.y, botZ), new THREE.Vector3(c1.x, c1.y, topZ));
-          }
+          const capSegs = isEndOpeningJamb
+            ? clipSegmentByWalls(c0, c1, wall.id, sameLevelWalls)
+            : [{ start: c0, end: c1 }];
+          capSegs.forEach((cap) => {
+            edgePoints.push(
+              new THREE.Vector3(cap.start.x, cap.start.y, topZ),
+              new THREE.Vector3(cap.end.x, cap.end.y, topZ)
+            );
+            if (is3D) {
+              edgePoints.push(
+                new THREE.Vector3(cap.start.x, cap.start.y, botZ),
+                new THREE.Vector3(cap.end.x, cap.end.y, botZ)
+              );
+              edgePoints.push(
+                new THREE.Vector3(cap.start.x, cap.start.y, botZ),
+                new THREE.Vector3(cap.start.x, cap.start.y, topZ)
+              );
+              edgePoints.push(
+                new THREE.Vector3(cap.end.x, cap.end.y, botZ),
+                new THREE.Vector3(cap.end.x, cap.end.y, topZ)
+              );
+            }
+          });
         }
 
         if (edgePoints.length > 0) {

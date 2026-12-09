@@ -259,11 +259,11 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           ctx.save();
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillStyle = secIsMono ? '#0f172a' : '#f8fafc';
+          ctx.fillStyle = '#0f172a';
           ctx.font = `700 ${titleFs}px "Inter", sans-serif`;
           ctx.fillText(title, sc.x, sc.y - lineGap * 0.45);
 
-          ctx.fillStyle = secIsMono ? '#475569' : '#4ade80';
+          ctx.fillStyle = secIsMono ? '#475569' : '#15803d';
           ctx.font = `700 ${areaFs}px "JetBrains Mono", monospace`;
           ctx.fillText(areaStr, sc.x, sc.y + lineGap * 0.5);
           ctx.restore();
@@ -279,7 +279,7 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
             selected: selectedElementIds.includes(sp.id),
             label: sp.label,
             pxPerMm,
-            paperMode: secIsMono,
+            paperMode: true,
           });
         });
       }
@@ -312,8 +312,8 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
 
         drawRevitDimension(ctx, p1Screen, p2Screen, sc1, sc2, len, {
           pxPerMm,
-          color: isSelected ? (secIsMono ? '#0284c7' : '#f59e0b') : secIsMono ? '#0f172a' : '#38bdf8',
-          textColor: isSelected ? (secIsMono ? '#0284c7' : '#f59e0b') : secIsMono ? '#0f172a' : '#f8fafc',
+          color: isSelected ? '#0284c7' : secIsMono ? '#0f172a' : '#0369a1',
+          textColor: isSelected ? '#0284c7' : '#0f172a',
           staggerIndex: dimIdx,
         });
       });
@@ -331,13 +331,13 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           const atl = sectionToScreen(annotBox.minX, annotBox.maxY);
           const abr = sectionToScreen(annotBox.maxX, annotBox.minY);
           ctx.setLineDash([6, 4]);
-          ctx.strokeStyle = secIsMono ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.55)';
+          ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
           ctx.lineWidth = 1.1;
           ctx.strokeRect(atl.x, atl.y, abr.x - atl.x, abr.y - atl.y);
           ctx.setLineDash([]);
         }
         const isInteracting = Boolean(cropDragRef.current || hoveredCropEdge);
-        ctx.strokeStyle = isInteracting ? '#0284c7' : secIsMono ? '#0f172a' : '#38bdf8';
+        ctx.strokeStyle = isInteracting ? '#0284c7' : '#0f172a';
         ctx.lineWidth = isInteracting ? 2.0 : 1.4;
         ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
 
@@ -370,7 +370,7 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           selected: true,
           alpha: 0.85,
           pxPerMm,
-          paperMode: secIsMono,
+          paperMode: true,
         });
       }
 
@@ -452,8 +452,8 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
 
           drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
             pxPerMm,
-            color: secIsMono ? '#0284c7' : '#38bdf8',
-            textColor: secIsMono ? '#0f172a' : '#f8fafc',
+            color: '#0284c7',
+            textColor: '#0f172a',
             extraNote: 'Clique para fixar posição da cota',
           });
         }

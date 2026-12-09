@@ -24,7 +24,7 @@ import type {
   ViewSettings,
   ViewVisibilityOverride,
 } from '../cad-core/types';
-import { computeInteriorLabelPoint } from '../cad-core/geometry/roomDetection';
+import { getRoomLabelWorldPos } from '../cad-core/geometry/roomDetection';
 import { computeStairGeometry } from '../cad-core/geometry/stairGeometry';
 import { computeRoofOverlay2D } from '../cad-core/geometry/roofGeometry';
 import {
@@ -1007,7 +1007,7 @@ export const pdfExportService = {
         // Tags de Cômodos com Área m² (calibração única ABNT NBR: 2.4mm / 2.0mm)
         vpRooms.forEach((room) => {
           if (room.polygon.length < 3) return;
-          const lp = computeInteriorLabelPoint(room.polygon);
+          const lp = getRoomLabelWorldPos(room);
           const cx = lp.x;
           const cy = lp.y;
 
