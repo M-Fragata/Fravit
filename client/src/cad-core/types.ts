@@ -209,6 +209,7 @@ export interface WindowElement {
   category?: WindowCategory; // Correr | Basculante | Fixo
   tagCode?: string; // ex: J1, J2
   showTag?: boolean;
+  showSillInTag?: boolean; // padrão false (oculto); quando true exibe altura do peitoril ao lado da tag (ex: 1.10)
   tagOffset?: Point2D; // deslocamento manual em metros aplicado pelo usuário ao arrastar a tag
   levelId: string;
   pinned?: boolean;

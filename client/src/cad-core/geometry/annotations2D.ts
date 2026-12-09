@@ -339,18 +339,19 @@ export function drawSpotElevation2D(
   pos: Point2D,
   elevation: number,
   worldToScreen: (x: number, y: number) => Point2D,
-  options?: { selected?: boolean; label?: string; alpha?: number; scaleFactor?: number; pxPerMm?: number }
+  options?: { selected?: boolean; label?: string; alpha?: number; scaleFactor?: number; pxPerMm?: number; paperMode?: boolean }
 ) {
   const sc = worldToScreen(pos.x, pos.y);
   const ppm = options?.pxPerMm;
   const sf = options?.scaleFactor ?? 1;
+  const isPaper = !!options?.paperMode;
   const r = ppm !== undefined ? PAPER_MM_SPEC.spotRadius * ppm : 7 * sf;
   const fontSize = ppm !== undefined ? PAPER_MM_SPEC.spotFont * ppm : Math.max(8, Math.round(11 * sf));
   const labelFontSize = ppm !== undefined ? PAPER_MM_SPEC.spotLabelFont * ppm : Math.max(7, Math.round(9 * sf));
   const tickExt = ppm !== undefined ? 0.7 * ppm : 4 * sf;
   const tailLen = ppm !== undefined ? 7.2 * ppm : 38 * sf;
   const strokeW = ppm !== undefined ? Math.max(0.65, Math.min(1.6, 0.22 * ppm)) : 1.3;
-  const accent = options?.selected ? '#38bdf8' : '#e2e8f0';
+  const accent = options?.selected ? (isPaper ? '#0284c7' : '#38bdf8') : (isPaper ? '#0f172a' : '#e2e8f0');
 
   if (r < 1.2) return;
 
@@ -360,7 +361,7 @@ export function drawSpotElevation2D(
   // Círculo central com 2 quadrantes opostos preenchidos (padrão NBR)
   ctx.beginPath();
   ctx.arc(sc.x, sc.y, r, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+  ctx.fillStyle = isPaper ? '#ffffff' : 'rgba(15, 23, 42, 0.92)';
   ctx.fill();
   ctx.strokeStyle = accent;
   ctx.lineWidth = strokeW;
@@ -394,14 +395,14 @@ export function drawSpotElevation2D(
   if (fontSize >= 1.8) {
     const txt = formatElevationNBR(elevation);
     ctx.font = `700 ${fontSize}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = options?.selected ? '#38bdf8' : '#f8fafc';
+    ctx.fillStyle = options?.selected ? (isPaper ? '#0284c7' : '#38bdf8') : (isPaper ? '#0f172a' : '#f8fafc');
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
     ctx.fillText(txt, sc.x + r + tickExt, sc.y - Math.max(1, tickExt * 0.4));
 
     if (options?.label && labelFontSize >= 1.8) {
       ctx.font = `600 ${labelFontSize}px "Inter", sans-serif`;
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = isPaper ? '#475569' : '#94a3b8';
       ctx.textBaseline = 'top';
       ctx.fillText(options.label, sc.x + r + tickExt, sc.y + Math.max(1, tickExt * 0.5));
     }
@@ -419,10 +420,11 @@ export function drawNorthArrow2D(
   rotationDeg: number,
   scale: number,
   worldToScreen: (x: number, y: number) => Point2D,
-  options?: { selected?: boolean; alpha?: number; pxPerMm?: number }
+  options?: { selected?: boolean; alpha?: number; pxPerMm?: number; paperMode?: boolean }
 ) {
   const sc = worldToScreen(pos.x, pos.y);
   const ppm = options?.pxPerMm;
+  const isPaper = !!options?.paperMode;
   const r =
     ppm !== undefined
       ? PAPER_MM_SPEC.northRadius * (scale || 1) * ppm
@@ -432,7 +434,7 @@ export function drawNorthArrow2D(
       ? PAPER_MM_SPEC.northFont * (scale || 1) * ppm
       : Math.round(12 * (scale || 1));
   const strokeW = ppm !== undefined ? Math.max(0.7, Math.min(1.8, 0.24 * ppm)) : 1.5;
-  const accent = options?.selected ? '#38bdf8' : '#f8fafc';
+  const accent = options?.selected ? (isPaper ? '#0284c7' : '#38bdf8') : (isPaper ? '#0f172a' : '#f8fafc');
 
   if (r < 1.5) return;
 
@@ -444,7 +446,7 @@ export function drawNorthArrow2D(
   // Círculo externo
   ctx.beginPath();
   ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+  ctx.fillStyle = isPaper ? '#ffffff' : 'rgba(15, 23, 42, 0.72)';
   ctx.fill();
   ctx.strokeStyle = accent;
   ctx.lineWidth = strokeW;
@@ -457,7 +459,7 @@ export function drawNorthArrow2D(
   ctx.lineTo(r + ext, 0);
   ctx.moveTo(0, -r - ext);
   ctx.lineTo(0, r + ext);
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+  ctx.strokeStyle = isPaper ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.5)';
   ctx.lineWidth = Math.max(0.5, strokeW * 0.65);
   ctx.stroke();
 
@@ -483,7 +485,7 @@ export function drawNorthArrow2D(
   // Letra "N" no topo
   if (nFont >= 2) {
     ctx.font = `800 ${nFont}px "Inter", sans-serif`;
-    ctx.fillStyle = options?.selected ? '#38bdf8' : '#f59e0b';
+    ctx.fillStyle = options?.selected ? (isPaper ? '#0284c7' : '#38bdf8') : (isPaper ? '#0f172a' : '#f59e0b');
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.fillText('N', 0, -r - ext * 1.1);
@@ -506,11 +508,13 @@ export function drawOpeningTag2D(
   accent: string = '#f59e0b',
   scaleFactor: number = 1,
   fraction?: OpeningFractionTag,
-  pxPerMm?: number
+  pxPerMm?: number,
+  paperMode: boolean = false
 ) {
   const sf = scaleFactor || 1;
   const numFont = pxPerMm !== undefined ? PAPER_MM_SPEC.openingFont * pxPerMm : Math.max(7.5, Math.round(9.2 * sf * 10) / 10);
   const sillFont = pxPerMm !== undefined ? PAPER_MM_SPEC.openingSillFont * pxPerMm : Math.max(7, Math.round(8.2 * sf * 10) / 10);
+  const numColor = paperMode ? '#0f172a' : '#f8fafc';
 
   if (numFont < 2.0) return;
 
@@ -544,7 +548,7 @@ export function drawOpeningTag2D(
     const fracCx = cursorX + fracW / 2;
     const rowOff = numFont * 0.64;
     ctx.font = `700 ${numFont}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = numColor;
     ctx.textAlign = 'center';
     ctx.fillText(fraction.widthText, fracCx, screenPos.y - rowOff);
     ctx.fillText(fraction.heightText, fracCx, screenPos.y + rowOff);
@@ -572,7 +576,7 @@ export function drawOpeningTag2D(
 
   // Fallback linear limpo (sem caixinha)
   ctx.save();
-  ctx.fillStyle = '#f8fafc';
+  ctx.fillStyle = numColor;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = `700 ${numFont}px "JetBrains Mono", monospace`;

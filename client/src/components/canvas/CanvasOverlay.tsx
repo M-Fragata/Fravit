@@ -51,6 +51,11 @@ import {
 } from '../../cad-core/geometry/annotations2D';
 import { drawRevitDimension } from '../../cad-core/geometry/revitDimension';
 import {
+  collectPlanHitCandidates,
+  cycleHitCandidateIndex,
+  type HitCandidate,
+} from '../../cad-core/geometry/selectionHitTest';
+import {
   resolveViewSettings,
   getAnnotationScaleFactor,
   PAPER_MM_SPEC,
@@ -95,7 +100,7 @@ interface TempDimHitBox {
     currentLen: number;
   };
   controlKey: string;
-  type: 'value' | 'permanent' | 'ref_grip' | 'target_grip' | 'permanent_drive';
+  type: 'value' | 'permanent' | 'ref_grip' | 'target_grip' | 'permanent_drive' | 'flip_side';
   x: number;
   y: number;
   w: number;
@@ -103,14 +108,6 @@ interface TempDimHitBox {
   cx: number;
   cy: number;
   tooltip?: string;
-}
-
-function distToSegment(p: Point2D, v: Point2D, w: Point2D): number {
-  const l2 = (w.x - v.x) ** 2 + (w.y - v.y) ** 2;
-  if (l2 === 0) return distance(p, v);
-  let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2;
-  t = Math.max(0, Math.min(1, t));
-  return distance(p, { x: v.x + t * (w.x - v.x), y: v.y + t * (w.y - v.y) });
 }
 
 function isPointInsidePolygon(p: Point2D, poly: Point2D[]): boolean {
@@ -345,6 +342,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   // Estados e Refs das Cotas Temporárias Interativas (estilo Autodesk Revit)
   const [witnessOverrides, setWitnessOverrides] = useState<Record<string, WitnessFaceOverride>>({});
   const witnessOverridesRef = useRef<Record<string, WitnessFaceOverride>>({});
+  const [apertureSideOverrides, setApertureSideOverrides] = useState<Record<string, 1 | -1>>({});
+  const apertureSideOverridesRef = useRef<Record<string, 1 | -1>>({});
   const [editingTempDim, setEditingTempDim] = useState<{
     dim?: TemporaryDimensionItem;
     drivingDim?: {
@@ -358,6 +357,37 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
   const tempDimHitBoxesRef = useRef<TempDimHitBox[]>([]);
   const hoveredTempControlRef = useRef<TempDimHitBox | null>(null);
   const [isHoveringTempControl, setIsHoveringTempControl] = useState<boolean>(false);
+  // Pré-destaque Hover + Ciclagem Tab estilo Autodesk Revit
+  const hoveredCandidatesRef = useRef<HitCandidate[]>([]);
+  const hoveredTabIndexRef = useRef<number>(0);
+  const [hoveredCursorKind, setHoveredCursorKind] = useState<'none' | 'element' | 'tag'>('none');
+
+  const buildPlanHitContext = () => ({
+    levelWalls,
+    levelDoors,
+    levelWindows,
+    levelColumns,
+    levelBlocks,
+    levelSpotElevations,
+    levelTextNotes,
+    levelNorthArrows,
+    levelDetailLines,
+    levelRailings,
+    levelSeparators,
+    levelStairs,
+    levelDimensions,
+    sections: elements.sections,
+    levelRooms,
+    levelFilledRegions,
+    levelFloors,
+    levelRoofs,
+    allSiteBoundaries,
+    levels,
+    showOpeningTags,
+    zoom: zoomRef.current,
+    pxPerMm: paperMmToPx(1, planViewCfg.scale, zoomRef.current),
+    worldToScreen,
+  });
 
   const applyTempDimensionEdit = (dim: TemporaryDimensionItem, rawText: string) => {
     const parsed = parseFloat(rawText.replace(',', '.').trim());
@@ -587,8 +617,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             fl.polygon,
             fl.hatchPattern,
             fl.hatchSpacing || 0.45,
-            isMonoPlan ? '#cbd5e1' : fl.hatchPattern === 'grass' ? '#22c55e' : '#38bdf8',
-            isMonoPlan ? 0.3 : 0.38,
+            isMonoPlan ? '#94a3b8' : fl.hatchPattern === 'grass' ? '#22c55e' : '#38bdf8',
+            isMonoPlan ? 0.28 : 0.38,
             worldToScreen,
             zoom
           );
@@ -601,12 +631,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(pt.x, pt.y);
         }
         ctx.closePath();
-        if (!isWirePlan) {
-          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.04)' : 'rgba(56, 189, 248, 0.04)';
+        if (!isWirePlan && !isMonoPlan) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
           ctx.fill();
         }
         ctx.strokeStyle = isMonoPlan
-          ? 'rgba(226, 232, 240, 0.45)'
+          ? 'rgba(148, 163, 184, 0.45)'
           : isWirePlan
             ? 'rgba(148, 163, 184, 0.55)'
             : 'rgba(56, 189, 248, 0.3)';
@@ -629,14 +659,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.closePath();
         if (!isWirePlan) {
           ctx.fillStyle = isSel
-            ? 'rgba(16, 185, 129, 0.08)'
+            ? 'rgba(2, 132, 199, 0.08)'
             : isMonoPlan
-              ? 'rgba(226, 232, 240, 0.02)'
+              ? 'rgba(15, 23, 42, 0.015)'
               : 'rgba(16, 185, 129, 0.03)';
           ctx.fill();
         }
         ctx.setLineDash([12, 5, 2, 5]);
-        ctx.strokeStyle = isSel ? '#38bdf8' : isMonoPlan ? '#e2e8f0' : '#10b981';
+        ctx.strokeStyle = isSel ? (isMonoPlan ? '#0284c7' : '#38bdf8') : isMonoPlan ? '#0f172a' : '#10b981';
         ctx.lineWidth = isSel ? 2.6 : 1.8;
         ctx.stroke();
         ctx.setLineDash([]);
@@ -647,7 +677,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.font = `700 ${edgeFs}px "JetBrains Mono", monospace`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#e2e8f0' : '#34d399';
+          ctx.fillStyle = isSel ? (isMonoPlan ? '#0284c7' : '#38bdf8') : isMonoPlan ? '#0f172a' : '#34d399';
           for (let i = 0; i < sb.polygon.length; i++) {
             const pA = sb.polygon[i];
             const pB = sb.polygon[(i + 1) % sb.polygon.length];
@@ -684,7 +714,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.fill();
             ctx.stroke();
           }
-          ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#f8fafc' : '#6ee7b7';
+          ctx.fillStyle = isSel ? (isMonoPlan ? '#0284c7' : '#38bdf8') : isMonoPlan ? '#0f172a' : '#6ee7b7';
           ctx.fillText(badge, topMid.x, topMid.y - badgeFs * 0.8);
         }
         ctx.restore();
@@ -706,15 +736,15 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
         ctx.closePath();
         if (!isWirePlan) {
-          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.05)' : 'rgba(148, 163, 184, 0.08)';
+          ctx.fillStyle = isMonoPlan ? 'rgba(241, 245, 249, 0.55)' : 'rgba(148, 163, 184, 0.08)';
           ctx.fill();
         }
-        ctx.strokeStyle = isMonoPlan ? 'rgba(203, 213, 225, 0.65)' : 'rgba(148, 163, 184, 0.72)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(51, 65, 85, 0.72)' : 'rgba(148, 163, 184, 0.72)';
         ctx.lineWidth = 1.05;
         ctx.stroke();
 
         // Cumeeiras e espigões vistos de cima (linha contínua fina)
-        ctx.strokeStyle = isMonoPlan ? 'rgba(203, 213, 225, 0.55)' : 'rgba(148, 163, 184, 0.62)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(71, 85, 105, 0.65)' : 'rgba(148, 163, 184, 0.62)';
         ctx.lineWidth = 0.9;
         [...overlay.ridgeLines, ...overlay.hipLines].forEach((ln) => {
           const ls = worldToScreen(ln.start.x, ln.start.y);
@@ -732,7 +762,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const sym = computeRoofSlopeSymbolPaper(as.x, as.y, ae.x, ae.y, arrow.label, pxPerMm * 0.85);
           if (!sym) return;
           const [tip, b1, b2] = sym.triangle;
-          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(148, 163, 184, 0.85)';
+          ctx.fillStyle = isMonoPlan ? '#334155' : 'rgba(148, 163, 184, 0.85)';
           ctx.beginPath();
           ctx.moveTo(tip.x, tip.y);
           ctx.lineTo(b1.x, b1.y);
@@ -747,7 +777,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.font = `600 ${sym.fontSizeMm}px "JetBrains Mono", monospace`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.78)' : 'rgba(203, 213, 225, 0.88)';
+            ctx.fillStyle = isMonoPlan ? '#334155' : 'rgba(203, 213, 225, 0.88)';
             ctx.fillText(sym.label, 0, 0);
             ctx.restore();
           }
@@ -764,8 +794,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             fr.polygon,
             fr.pattern,
             fr.spacing || 0.45,
-            isMonoPlan ? '#cbd5e1' : fr.color || '#38bdf8',
-            isMonoPlan ? Math.min(0.32, fr.opacity ?? 0.32) : fr.opacity ?? 0.45,
+            isMonoPlan ? '#64748b' : fr.color || '#38bdf8',
+            isMonoPlan ? Math.min(0.28, fr.opacity ?? 0.28) : fr.opacity ?? 0.45,
             worldToScreen,
             zoom
           );
@@ -779,7 +809,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.lineTo(fi.x, fi.y);
         }
         ctx.closePath();
-        ctx.strokeStyle = isMonoPlan ? '#cbd5e1' : fr.color || 'rgba(56, 189, 248, 0.55)';
+        ctx.strokeStyle = isMonoPlan ? '#94a3b8' : fr.color || 'rgba(56, 189, 248, 0.55)';
         ctx.lineWidth = 1;
         ctx.stroke();
         ctx.restore();
@@ -793,7 +823,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.beginPath();
         ctx.moveTo(s.x, s.y);
         ctx.lineTo(e.x, e.y);
-        ctx.strokeStyle = dl.color || '#94a3b8';
+        ctx.strokeStyle = isMonoPlan ? '#0f172a' : dl.color || '#94a3b8';
         ctx.lineWidth = dl.lineWidth || 1.5;
         if (dl.lineStyle === 'dashed') ctx.setLineDash([7, 4]);
         else if (dl.lineStyle === 'dashdot') ctx.setLineDash([9, 4, 2, 4]);
@@ -819,17 +849,17 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         }
         ctx.closePath();
         if (!isWirePlan) {
-          ctx.fillStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.04)' : 'rgba(249, 115, 22, 0.05)';
+          ctx.fillStyle = isMonoPlan ? 'rgba(241, 245, 249, 0.45)' : 'rgba(249, 115, 22, 0.05)';
           ctx.fill();
         }
-        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(249, 115, 22, 0.72)';
+        ctx.strokeStyle = isMonoPlan ? '#334155' : 'rgba(249, 115, 22, 0.72)';
         ctx.lineWidth = 1.4;
         ctx.setLineDash([7, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
 
         // Cumeeiras (traço contínuo forte)
-        ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f97316';
+        ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#f97316';
         ctx.lineWidth = 2;
         overlay.ridgeLines.forEach((ln) => {
           const s = worldToScreen(ln.start.x, ln.start.y);
@@ -841,7 +871,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         });
 
         // Espigões (4 águas)
-        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(249, 115, 22, 0.78)';
+        ctx.strokeStyle = isMonoPlan ? '#334155' : 'rgba(249, 115, 22, 0.78)';
         ctx.lineWidth = 1.3;
         overlay.hipLines.forEach((ln) => {
           const s = worldToScreen(ln.start.x, ln.start.y);
@@ -860,7 +890,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           if (!sym) return;
           const [tip, b1, b2] = sym.triangle;
 
-          ctx.fillStyle = isMonoPlan ? '#e2e8f0' : '#fb923c';
+          ctx.fillStyle = isMonoPlan ? '#0f172a' : '#fb923c';
           ctx.beginPath();
           ctx.moveTo(tip.x, tip.y);
           ctx.lineTo(b1.x, b1.y);
@@ -875,7 +905,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.font = `700 ${sym.fontSizeMm}px "JetBrains Mono", monospace`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillStyle = isMonoPlan ? '#f8fafc' : '#fdba74';
+            ctx.fillStyle = isMonoPlan ? '#0f172a' : '#fdba74';
             ctx.fillText(sym.label, 0, 0);
             ctx.restore();
           }
@@ -888,8 +918,9 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         const sc = worldToScreen(col.position.x, col.position.y);
         ctx.save();
         ctx.translate(sc.x, sc.y);
-        const colFill = isMonoPlan ? 'rgba(226, 232, 240, 0.28)' : 'rgba(148, 163, 184, 0.45)';
-        const colDiag = isMonoPlan ? '#cbd5e1' : 'rgba(56, 189, 248, 0.7)';
+        const colFill = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(148, 163, 184, 0.45)';
+        const colStroke = isMonoPlan ? '#0f172a' : '#e2e8f0';
+        const colDiag = isMonoPlan ? '#475569' : 'rgba(56, 189, 248, 0.7)';
         if (col.shape === 'circular') {
           const rPx = Math.max(4, (col.width / 2) * zoom);
           ctx.beginPath();
@@ -898,7 +929,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.fillStyle = colFill;
             ctx.fill();
           }
-          ctx.strokeStyle = '#e2e8f0';
+          ctx.strokeStyle = colStroke;
           ctx.lineWidth = 1.8;
           ctx.stroke();
           // Cruz interna
@@ -918,7 +949,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.fillStyle = colFill;
             ctx.fillRect(-wPx / 2, -dPx / 2, wPx, dPx);
           }
-          ctx.strokeStyle = '#e2e8f0';
+          ctx.strokeStyle = colStroke;
           ctx.lineWidth = 1.8;
           ctx.strokeRect(-wPx / 2, -dPx / 2, wPx, dPx);
           // Diagonal estrutural X
@@ -940,7 +971,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.save();
         const isGlass = rl.style === 'glass';
         const isParapet = rl.style === 'parapet';
-        ctx.strokeStyle = isGlass ? '#38bdf8' : isParapet ? '#cbd5e1' : '#94a3b8';
+        ctx.strokeStyle = isMonoPlan
+          ? '#334155'
+          : isGlass
+            ? '#38bdf8'
+            : isParapet
+              ? '#cbd5e1'
+              : '#94a3b8';
         ctx.lineWidth = isParapet ? Math.max(3, (rl.thickness || 0.12) * zoom) : 2.5;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
@@ -955,7 +992,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
         // Montantes (dots) em guarda-corpo metálico ou vidro
         if (!isParapet) {
-          ctx.fillStyle = '#e2e8f0';
+          ctx.fillStyle = isMonoPlan ? '#0f172a' : '#e2e8f0';
           rl.points.forEach((p) => {
             const sp = worldToScreen(p.x, p.y);
             ctx.beginPath();
@@ -968,7 +1005,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
       // B4. Blocos / Famílias 2D (Louças, Mobiliário, Caixa d'Água, Fossa/Filtro/Sumidouro)
       levelBlocks.forEach((blk) => {
-        drawBlock2D(ctx, blk, worldToScreen, zoom);
+        drawBlock2D(
+          ctx,
+          blk,
+          worldToScreen,
+          zoom,
+          isMonoPlan ? { stroke: '#334155', fill: 'rgba(241, 245, 249, 0.5)' } : undefined
+        );
       });
 
       // C. Separadores de Ambiente (Linha Traço-Ponto Magenta - Filtrado por Nível)
@@ -1016,7 +1059,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const pB2 = worldToScreen(doorCx + ux * halfW - perpX * (host.thickness / 2), doorCy + uy * halfW - perpY * (host.thickness / 2));
           ctx.save();
           ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = 'rgba(148, 163, 184, 0.85)';
+          ctx.strokeStyle = isMonoPlan ? '#475569' : 'rgba(148, 163, 184, 0.85)';
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.moveTo(pA1.x, pA1.y);
@@ -1033,7 +1076,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const l2s = worldToScreen(doorCx - ux * (halfW * 0.15) - perpX * off, doorCy - uy * (halfW * 0.15) - perpY * off);
           const l2e = worldToScreen(doorCx + ux * halfW - perpX * off, doorCy + uy * halfW - perpY * off);
           ctx.save();
-          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#38bdf8';
+          ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#38bdf8';
           ctx.lineWidth = 2.2;
           ctx.beginPath();
           ctx.moveTo(l1s.x, l1s.y);
@@ -1052,7 +1095,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const tipLScr = worldToScreen(hLeft.x + perpX * (leafW * facingSign), hLeft.y + perpY * (leafW * facingSign));
           const tipRScr = worldToScreen(hRight.x + perpX * (leafW * facingSign), hRight.y + perpY * (leafW * facingSign));
 
-          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f59e0b';
+          ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#f59e0b';
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.moveTo(hLScr.x, hLScr.y);
@@ -1063,7 +1106,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           ctx.save();
           ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.72)' : 'rgba(245, 158, 11, 0.72)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(51, 65, 85, 0.72)' : 'rgba(245, 158, 11, 0.72)';
           ctx.lineWidth = 1.2;
           const endAngle = baseAngle + (Math.PI / 2) * facingSign;
           ctx.beginPath();
@@ -1087,13 +1130,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.beginPath();
           ctx.moveTo(hingeScreen.x, hingeScreen.y);
           ctx.lineTo(leafScreen.x, leafScreen.y);
-          ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#f59e0b';
+          ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#f59e0b';
           ctx.lineWidth = 2;
           ctx.stroke();
 
           ctx.save();
           ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.7)' : 'rgba(245, 158, 11, 0.7)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(51, 65, 85, 0.72)' : 'rgba(245, 158, 11, 0.7)';
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
@@ -1145,10 +1188,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               tagScr,
               tag.main,
               undefined,
-              isMonoPlan ? '#e2e8f0' : '#f59e0b',
+              isMonoPlan ? '#334155' : '#f59e0b',
               annotScale,
               frac,
-              pxPerMm
+              pxPerMm,
+              isMonoPlan
             );
           }
         }
@@ -1179,7 +1223,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
         ctx.lineTo(p2.x, p2.y);
-        ctx.strokeStyle = isMonoPlan ? '#f8fafc' : '#38bdf8';
+        ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#38bdf8';
         ctx.lineWidth = 2.5;
         ctx.stroke();
 
@@ -1189,7 +1233,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const bp1 = worldToScreen(winCx - ux * halfW + perpX * proj, winCy - uy * halfW + perpY * proj);
           const bp2 = worldToScreen(winCx + ux * halfW + perpX * proj, winCy + uy * halfW + perpY * proj);
           ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.7)' : 'rgba(56, 189, 248, 0.7)';
+          ctx.strokeStyle = isMonoPlan ? 'rgba(51, 65, 85, 0.72)' : 'rgba(56, 189, 248, 0.7)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(p1.x, p1.y);
@@ -1227,17 +1271,19 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               ctx.stroke();
               ctx.restore();
             }
-            const tag = formatOpeningDimensionTag(win.width, win.height, win.sillHeight, undefined);
-            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+            const sillForTag = win.showSillInTag ? win.sillHeight : undefined;
+            const tag = formatOpeningDimensionTag(win.width, win.height, sillForTag, undefined);
+            const frac = formatOpeningFractionTag(win.width, win.height, sillForTag, undefined);
             drawOpeningTag2D(
               ctx,
               tagScr,
               tag.main,
               tag.sub,
-              isMonoPlan ? '#e2e8f0' : '#38bdf8',
+              isMonoPlan ? '#334155' : '#38bdf8',
               annotScale,
               frac,
-              pxPerMm
+              pxPerMm,
+              isMonoPlan
             );
           }
         }
@@ -1259,9 +1305,21 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.lineTo(ci.x, ci.y);
           }
           ctx.closePath();
-          ctx.fillStyle = b.isLanding ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.06)';
+          ctx.fillStyle = isMonoPlan
+            ? b.isLanding
+              ? 'rgba(241, 245, 249, 0.6)'
+              : 'rgba(248, 250, 252, 0.45)'
+            : b.isLanding
+              ? 'rgba(148, 163, 184, 0.14)'
+              : 'rgba(148, 163, 184, 0.06)';
           ctx.fill();
-          ctx.strokeStyle = b.isLanding ? '#cbd5e1' : '#94a3b8';
+          ctx.strokeStyle = isMonoPlan
+            ? b.isLanding
+              ? '#0f172a'
+              : '#334155'
+            : b.isLanding
+              ? '#cbd5e1'
+              : '#94a3b8';
           ctx.lineWidth = b.isLanding ? 1.5 : 1.1;
           ctx.stroke();
         });
@@ -1274,8 +1332,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           const wLast = worldToScreen(walkPts[walkPts.length - 1].x, walkPts[walkPts.length - 1].y);
           const wPrev = worldToScreen(walkPts[walkPts.length - 2].x, walkPts[walkPts.length - 2].y);
 
-          ctx.strokeStyle = '#38bdf8';
-          ctx.fillStyle = '#38bdf8';
+          ctx.strokeStyle = isMonoPlan ? '#0f172a' : '#38bdf8';
+          ctx.fillStyle = isMonoPlan ? '#0f172a' : '#38bdf8';
           ctx.lineWidth = 1.7;
           ctx.beginPath();
           ctx.arc(wStart.x, wStart.y, 4, 0, Math.PI * 2);
@@ -1361,11 +1419,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillStyle = isSelRoom ? '#38bdf8' : '#f8fafc';
+          ctx.fillStyle = isSelRoom ? (isMonoPlan ? '#0284c7' : '#38bdf8') : isMonoPlan ? '#0f172a' : '#f8fafc';
           ctx.font = `700 ${titleFs}px "Inter", sans-serif`;
           ctx.fillText(title, tagScreen.x, tagScreen.y - lineGap * 0.45);
 
-          ctx.fillStyle = isSelRoom ? '#93c5fd' : isMonoPlan ? '#cbd5e1' : '#4ade80';
+          ctx.fillStyle = isSelRoom ? (isMonoPlan ? '#0284c7' : '#93c5fd') : isMonoPlan ? '#475569' : '#4ade80';
           ctx.font = `700 ${areaFs}px "JetBrains Mono", monospace`;
           ctx.fillText(areaStr, tagScreen.x, tagScreen.y + lineGap * 0.5);
           ctx.restore();
@@ -1378,6 +1436,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           selected: selectedElementIds.includes(sp.id),
           label: sp.label,
           pxPerMm,
+          paperMode: isMonoPlan,
         });
       });
 
@@ -1406,7 +1465,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           ctx.fill();
           ctx.stroke();
         }
-        ctx.fillStyle = isSel ? '#38bdf8' : isMonoPlan ? '#f8fafc' : tn.color || '#f8fafc';
+        ctx.fillStyle = isSel
+          ? isMonoPlan
+            ? '#0284c7'
+            : '#38bdf8'
+          : isMonoPlan
+            ? '#0f172a'
+            : tn.color || '#f8fafc';
         lines.forEach((line, idx) => {
           const yOff = (idx - (lines.length - 1) / 2) * lineStep;
           ctx.fillText(line, 0, yOff);
@@ -1419,6 +1484,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         drawNorthArrow2D(ctx, na.position, na.rotation, na.scale || 1, worldToScreen, {
           selected: selectedElementIds.includes(na.id),
           pxPerMm,
+          paperMode: isMonoPlan,
         });
       });
 
@@ -1470,8 +1536,8 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             (dim.startRef?.wallId === singleSelWallId || dim.endRef?.wallId === singleSelWallId);
 
           drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
-            color: isDrivingForSelectedWall ? '#60a5fa' : isMonoPlan ? '#e2e8f0' : '#38bdf8',
-            textColor: isDrivingForSelectedWall ? '#93c5fd' : '#f8fafc',
+            color: isDrivingForSelectedWall ? (isMonoPlan ? '#0284c7' : '#60a5fa') : isMonoPlan ? '#0f172a' : '#38bdf8',
+            textColor: isDrivingForSelectedWall ? (isMonoPlan ? '#0284c7' : '#93c5fd') : isMonoPlan ? '#0f172a' : '#f8fafc',
             pxPerMm,
             staggerIndex: dimIdx,
           });
@@ -1551,7 +1617,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.save();
 
         // 1. Linha de Corte Traço-Ponto
-        const secAccent = isMonoPlan ? '#e2e8f0' : '#ec4899';
+        const secAccent = isMonoPlan ? '#0f172a' : '#ec4899';
         ctx.beginPath();
         ctx.moveTo(s1.x, s1.y);
         ctx.lineTo(s2.x, s2.y);
@@ -1574,7 +1640,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         ctx.lineTo(f1.x, f1.y);
         ctx.lineTo(f2.x, f2.y);
         ctx.lineTo(s2.x, s2.y);
-        ctx.strokeStyle = isMonoPlan ? 'rgba(226, 232, 240, 0.25)' : 'rgba(236, 72, 153, 0.25)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(15, 23, 42, 0.25)' : 'rgba(236, 72, 153, 0.25)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
         ctx.stroke();
@@ -1616,7 +1682,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             // Círculo normativo dividido horizontalmente (Revit Callout)
             ctx.beginPath();
             ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-            ctx.fillStyle = '#0f172a';
+            ctx.fillStyle = isMonoPlan ? '#ffffff' : '#0f172a';
             ctx.fill();
             ctx.strokeStyle = secAccent;
             ctx.lineWidth = secStrokeW;
@@ -1630,13 +1696,13 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.stroke();
 
             if (topFs >= 2.0) {
-              ctx.fillStyle = '#ffffff';
+              ctx.fillStyle = isMonoPlan ? '#0f172a' : '#ffffff';
               ctx.font = `700 ${topFs}px "Inter", sans-serif`;
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.fillText(secRef.top, pt.x, pt.y - radius * 0.44);
 
-              ctx.fillStyle = secRef.isLinked ? '#cbd5e1' : '#94a3b8';
+              ctx.fillStyle = isMonoPlan ? '#334155' : secRef.isLinked ? '#cbd5e1' : '#94a3b8';
               ctx.font = `700 ${botFs}px "JetBrains Mono", monospace`;
               ctx.fillText(secRef.bottom, pt.x, pt.y + radius * 0.44);
             }
@@ -1647,240 +1713,342 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       });
 
       // ==========================================
-      // I.B ELEMENTOS SELECIONADOS (Revit Selection Highlight)
+      // I.B DESTAQUE REAL DE SELEÇÃO + PRÉ-SELEÇÃO HOVER/TAB (ESTILO AUTODESK REVIT)
       // ==========================================
-      if (selectedElementIds && selectedElementIds.length > 0) {
-        ctx.save();
-        // 1. Paredes Selecionadas
-        levelWalls.forEach((wall) => {
-          if (!selectedElementIds.includes(wall.id)) return;
-          const s = worldToScreen(wall.start.x, wall.start.y);
-          const e = worldToScreen(wall.end.x, wall.end.y);
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
-          ctx.lineWidth = Math.max(8, wall.thickness * zoom + 10);
-          ctx.lineCap = 'round';
-          ctx.stroke();
+      const drawElementShapeHighlight = (targetId: string, mode: 'selected' | 'hover') => {
+        const isSel = mode === 'selected';
+        const accent = isMonoPlan
+          ? isSel
+            ? '#0284c7'
+            : 'rgba(2, 132, 199, 0.78)'
+          : isSel
+            ? '#38bdf8'
+            : 'rgba(125, 211, 252, 0.85)';
+        const tint = isMonoPlan
+          ? isSel
+            ? 'rgba(2, 132, 199, 0.16)'
+            : 'rgba(2, 132, 199, 0.08)'
+          : isSel
+            ? 'rgba(56, 189, 248, 0.22)'
+            : 'rgba(56, 189, 248, 0.12)';
+        const strokeW = isSel ? 2.6 : 2.0;
 
-          // Grips azuis nas extremidades
-          [s, e].forEach((pt) => {
-            ctx.fillStyle = '#2563eb';
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 2;
+        // 1. Parede — retângulo exato da espessura (sem cápsula arredondada) + grips nas pontas se selecionada
+        const wall = levelWalls.find((w) => w.id === targetId);
+        if (wall) {
+          const dx = wall.end.x - wall.start.x;
+          const dy = wall.end.y - wall.start.y;
+          const len = Math.hypot(dx, dy);
+          if (len > 0.01) {
+            const nx = (-dy / len) * (wall.thickness / 2);
+            const ny = (dx / len) * (wall.thickness / 2);
+            const c1 = worldToScreen(wall.start.x + nx, wall.start.y + ny);
+            const c2 = worldToScreen(wall.end.x + nx, wall.end.y + ny);
+            const c3 = worldToScreen(wall.end.x - nx, wall.end.y - ny);
+            const c4 = worldToScreen(wall.start.x - nx, wall.start.y - ny);
+            ctx.save();
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
+            ctx.moveTo(c1.x, c1.y);
+            ctx.lineTo(c2.x, c2.y);
+            ctx.lineTo(c3.x, c3.y);
+            ctx.lineTo(c4.x, c4.y);
+            ctx.closePath();
+            ctx.fillStyle = tint;
             ctx.fill();
+            ctx.strokeStyle = accent;
+            ctx.lineWidth = strokeW;
             ctx.stroke();
+
+            if (isSel) {
+              const s = worldToScreen(wall.start.x, wall.start.y);
+              const e = worldToScreen(wall.end.x, wall.end.y);
+              [s, e].forEach((pt) => {
+                ctx.fillStyle = '#2563eb';
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, 4.8, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+              });
+            }
+            ctx.restore();
+          }
+          return;
+        }
+
+        // 2. Janela — contorno REAL do vão e esquadria alinhado à parede (sem quadrado gigante!)
+        const win = levelWindows.find((w) => w.id === targetId);
+        if (win) {
+          const host = levelWalls.find((w) => w.id === win.wallId);
+          if (host) {
+            const dx = host.end.x - host.start.x;
+            const dy = host.end.y - host.start.y;
+            const len = Math.hypot(dx, dy);
+            if (len > 0.05) {
+              const ux = dx / len;
+              const uy = dy / len;
+              const perpX = -uy;
+              const perpY = ux;
+              const cx = host.start.x + ux * (win.offsetRatio * len);
+              const cy = host.start.y + uy * (win.offsetRatio * len);
+              const halfW = win.width / 2;
+              const halfT = host.thickness / 2;
+
+              const corners = [
+                worldToScreen(cx - ux * halfW + perpX * halfT, cy - uy * halfW + perpY * halfT),
+                worldToScreen(cx + ux * halfW + perpX * halfT, cy + uy * halfW + perpY * halfT),
+                worldToScreen(cx + ux * halfW - perpX * halfT, cy + uy * halfW - perpY * halfT),
+                worldToScreen(cx - ux * halfW - perpX * halfT, cy - uy * halfW - perpY * halfT),
+              ];
+              const g1 = worldToScreen(cx - ux * halfW, cy - uy * halfW);
+              const g2 = worldToScreen(cx + ux * halfW, cy + uy * halfW);
+
+              ctx.save();
+              ctx.beginPath();
+              ctx.moveTo(corners[0].x, corners[0].y);
+              ctx.lineTo(corners[1].x, corners[1].y);
+              ctx.lineTo(corners[2].x, corners[2].y);
+              ctx.lineTo(corners[3].x, corners[3].y);
+              ctx.closePath();
+              ctx.fillStyle = tint;
+              ctx.fill();
+              ctx.strokeStyle = accent;
+              ctx.lineWidth = isSel ? 2.2 : 1.7;
+              ctx.stroke();
+
+              // Linha central da folha/vidro em destaque
+              ctx.beginPath();
+              ctx.moveTo(g1.x, g1.y);
+              ctx.lineTo(g2.x, g2.y);
+              ctx.strokeStyle = accent;
+              ctx.lineWidth = isSel ? 3.5 : 2.8;
+              ctx.stroke();
+
+              if (win.category === 'Basculante') {
+                const proj = host.thickness * 0.85;
+                const bp1 = worldToScreen(cx - ux * halfW + perpX * proj, cy - uy * halfW + perpY * proj);
+                const bp2 = worldToScreen(cx + ux * halfW + perpX * proj, cy + uy * halfW + perpY * proj);
+                ctx.setLineDash([3, 3]);
+                ctx.lineWidth = 1.6;
+                ctx.beginPath();
+                ctx.moveTo(g1.x, g1.y);
+                ctx.lineTo(bp1.x, bp1.y);
+                ctx.lineTo(bp2.x, bp2.y);
+                ctx.lineTo(g2.x, g2.y);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+          }
+          return;
+        }
+
+        // 3. Porta — contorno REAL da(s) folha(s), vão e arco(s) de abertura (sem quadrado gigante!)
+        const door = levelDoors.find((d) => d.id === targetId);
+        if (door) {
+          const host = levelWalls.find((w) => w.id === door.wallId);
+          if (host) {
+            const dx = host.end.x - host.start.x;
+            const dy = host.end.y - host.start.y;
+            const len = Math.hypot(dx, dy);
+            if (len > 0.05) {
+              const ux = dx / len;
+              const uy = dy / len;
+              const perpX = -uy;
+              const perpY = ux;
+              const doorCx = host.start.x + ux * (door.offsetRatio * len);
+              const doorCy = host.start.y + uy * (door.offsetRatio * len);
+              const halfW = door.width / 2;
+              const halfT = host.thickness / 2;
+              const facingSign = door.flipFacing ? -1 : 1;
+              const doorCat = door.category || 'Giro';
+              const baseAngle = Math.atan2(uy, ux);
+
+              ctx.save();
+              // Destaque sutil no vão da parede
+              const vCorners = [
+                worldToScreen(doorCx - ux * halfW + perpX * halfT, doorCy - uy * halfW + perpY * halfT),
+                worldToScreen(doorCx + ux * halfW + perpX * halfT, doorCy + uy * halfW + perpY * halfT),
+                worldToScreen(doorCx + ux * halfW - perpX * halfT, doorCy + uy * halfW - perpY * halfT),
+                worldToScreen(doorCx - ux * halfW - perpX * halfT, doorCy - uy * halfW - perpY * halfT),
+              ];
+              ctx.beginPath();
+              ctx.moveTo(vCorners[0].x, vCorners[0].y);
+              ctx.lineTo(vCorners[1].x, vCorners[1].y);
+              ctx.lineTo(vCorners[2].x, vCorners[2].y);
+              ctx.lineTo(vCorners[3].x, vCorners[3].y);
+              ctx.closePath();
+              ctx.fillStyle = tint;
+              ctx.fill();
+
+              if (doorCat === 'VaoLivre') {
+                ctx.setLineDash([4, 3]);
+                ctx.strokeStyle = accent;
+                ctx.lineWidth = isSel ? 2.4 : 1.9;
+                ctx.beginPath();
+                ctx.moveTo(vCorners[0].x, vCorners[0].y);
+                ctx.lineTo(vCorners[1].x, vCorners[1].y);
+                ctx.moveTo(vCorners[3].x, vCorners[3].y);
+                ctx.lineTo(vCorners[2].x, vCorners[2].y);
+                ctx.stroke();
+              } else if (doorCat === 'Correr') {
+                const off = host.thickness * 0.22;
+                const l1s = worldToScreen(doorCx - ux * halfW + perpX * off, doorCy - uy * halfW + perpY * off);
+                const l1e = worldToScreen(doorCx + ux * (halfW * 0.15) + perpX * off, doorCy + uy * (halfW * 0.15) + perpY * off);
+                const l2s = worldToScreen(doorCx - ux * (halfW * 0.15) - perpX * off, doorCy - uy * (halfW * 0.15) - perpY * off);
+                const l2e = worldToScreen(doorCx + ux * halfW - perpX * off, doorCy + uy * halfW - perpY * off);
+                ctx.strokeStyle = accent;
+                ctx.lineWidth = isSel ? 3.4 : 2.6;
+                ctx.beginPath();
+                ctx.moveTo(l1s.x, l1s.y);
+                ctx.lineTo(l1e.x, l1e.y);
+                ctx.moveTo(l2s.x, l2s.y);
+                ctx.lineTo(l2e.x, l2e.y);
+                ctx.stroke();
+              } else if (doorCat === 'Dupla') {
+                const leafW = door.width / 2;
+                const hLeft = { x: doorCx - ux * halfW, y: doorCy - uy * halfW };
+                const hRight = { x: doorCx + ux * halfW, y: doorCy + uy * halfW };
+                const hLScr = worldToScreen(hLeft.x, hLeft.y);
+                const hRScr = worldToScreen(hRight.x, hRight.y);
+                const tipLScr = worldToScreen(hLeft.x + perpX * (leafW * facingSign), hLeft.y + perpY * (leafW * facingSign));
+                const tipRScr = worldToScreen(hRight.x + perpX * (leafW * facingSign), hRight.y + perpY * (leafW * facingSign));
+
+                ctx.strokeStyle = accent;
+                ctx.lineWidth = isSel ? 3.4 : 2.6;
+                ctx.beginPath();
+                ctx.moveTo(hLScr.x, hLScr.y);
+                ctx.lineTo(tipLScr.x, tipLScr.y);
+                ctx.moveTo(hRScr.x, hRScr.y);
+                ctx.lineTo(tipRScr.x, tipRScr.y);
+                ctx.stroke();
+
+                ctx.setLineDash([4, 3]);
+                ctx.lineWidth = isSel ? 2.0 : 1.6;
+                const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+                ctx.beginPath();
+                ctx.arc(hLScr.x, hLScr.y, leafW * zoom, -baseAngle, -endAngle, facingSign > 0);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(hRScr.x, hRScr.y, leafW * zoom, -(baseAngle + Math.PI), -endAngle, facingSign < 0);
+                ctx.stroke();
+              } else {
+                const isLeftHinge = !door.flipHand;
+                const hingeX = isLeftHinge ? doorCx - ux * halfW : doorCx + ux * halfW;
+                const hingeY = isLeftHinge ? doorCy - uy * halfW : doorCy + uy * halfW;
+                const hingeScreen = worldToScreen(hingeX, hingeY);
+                const leafScreen = worldToScreen(
+                  hingeX + perpX * (door.width * facingSign),
+                  hingeY + perpY * (door.width * facingSign)
+                );
+
+                ctx.strokeStyle = accent;
+                ctx.lineWidth = isSel ? 3.4 : 2.6;
+                ctx.beginPath();
+                ctx.moveTo(hingeScreen.x, hingeScreen.y);
+                ctx.lineTo(leafScreen.x, leafScreen.y);
+                ctx.stroke();
+
+                ctx.setLineDash([4, 3]);
+                ctx.lineWidth = isSel ? 2.0 : 1.6;
+                const startAngle = isLeftHinge ? baseAngle : baseAngle + Math.PI;
+                const endAngle = baseAngle + (Math.PI / 2) * facingSign;
+                const anticlockwise = isLeftHinge ? facingSign > 0 : facingSign < 0;
+                ctx.beginPath();
+                ctx.arc(hingeScreen.x, hingeScreen.y, door.width * zoom, -startAngle, -endAngle, anticlockwise);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+          }
+          return;
+        }
+
+        // 4. Bloco / Mobiliário — redesenha o contorno REAL do móvel/louça em azul Revit (sem caixa tracejada!)
+        const blk = levelBlocks.find((b) => b.id === targetId);
+        if (blk) {
+          drawBlock2D(ctx, blk, worldToScreen, zoom, {
+            stroke: accent,
+            fill: tint,
           });
-        });
+          return;
+        }
 
-        // 2. Separadores Selecionados
-        levelSeparators.forEach((sep) => {
-          if (!selectedElementIds.includes(sep.id)) return;
-          const s = worldToScreen(sep.start.x, sep.start.y);
-          const e = worldToScreen(sep.end.x, sep.end.y);
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 4;
-          ctx.stroke();
-        });
-
-        // 3. Pisos Selecionados
-        levelFloors.forEach((fl) => {
-          if (!selectedElementIds.includes(fl.id) || fl.polygon.length < 3) return;
-          ctx.beginPath();
-          const first = worldToScreen(fl.polygon[0].x, fl.polygon[0].y);
-          ctx.moveTo(first.x, first.y);
-          for (let i = 1; i < fl.polygon.length; i++) {
-            const pt = worldToScreen(fl.polygon[i].x, fl.polygon[i].y);
-            ctx.lineTo(pt.x, pt.y);
-          }
-          ctx.closePath();
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.15)';
-          ctx.fill();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-        });
-
-        // 4. Ambientes Selecionados
-        levelRooms.forEach((rm) => {
-          if (!selectedElementIds.includes(rm.id) || rm.polygon.length < 3) return;
-          ctx.beginPath();
-          const first = worldToScreen(rm.polygon[0].x, rm.polygon[0].y);
-          ctx.moveTo(first.x, first.y);
-          for (let i = 1; i < rm.polygon.length; i++) {
-            const pt = worldToScreen(rm.polygon[i].x, rm.polygon[i].y);
-            ctx.lineTo(pt.x, pt.y);
-          }
-          ctx.closePath();
-          ctx.fillStyle = 'rgba(37, 99, 235, 0.2)';
-          ctx.fill();
-          ctx.strokeStyle = '#2563eb';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-        });
-
-        // 5. Telhados Selecionados
-        levelRoofs.forEach((rf) => {
-          if (!selectedElementIds.includes(rf.id) || rf.polygon.length < 3) return;
-          const ov = computeRoofOverlay2D(rf);
-          const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
-          ctx.beginPath();
-          const first = worldToScreen(poly[0].x, poly[0].y);
-          ctx.moveTo(first.x, first.y);
-          for (let i = 1; i < poly.length; i++) {
-            const pt = worldToScreen(poly[i].x, poly[i].y);
-            ctx.lineTo(pt.x, pt.y);
-          }
-          ctx.closePath();
-          ctx.fillStyle = 'rgba(234, 88, 12, 0.16)';
-          ctx.fill();
-          ctx.strokeStyle = '#f97316';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-        });
-
-        // 5B. Pilares Selecionados
-        levelColumns.forEach((col) => {
-          if (!selectedElementIds.includes(col.id)) return;
+        // 5. Pilar — círculo ou retângulo exato
+        const col = levelColumns.find((c) => c.id === targetId);
+        if (col) {
           const sc = worldToScreen(col.position.x, col.position.y);
           ctx.save();
           ctx.translate(sc.x, sc.y);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
-          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = accent;
+          ctx.fillStyle = tint;
+          ctx.lineWidth = strokeW;
           if (col.shape === 'circular') {
-            const r = Math.max(7, (col.width / 2) * zoom + 3);
+            const r = Math.max(5, (col.width / 2) * zoom);
             ctx.beginPath();
             ctx.arc(0, 0, r, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
           } else {
             ctx.rotate(-((col.rotation || 0) * Math.PI) / 180);
-            const w = Math.max(10, col.width * zoom + 6);
-            const d = Math.max(10, col.depth * zoom + 6);
+            const w = Math.max(6, col.width * zoom);
+            const d = Math.max(6, col.depth * zoom);
             ctx.fillRect(-w / 2, -d / 2, w, d);
             ctx.strokeRect(-w / 2, -d / 2, w, d);
           }
           ctx.restore();
-        });
+          return;
+        }
 
-        // 5C. Guarda-Corpos Selecionados
-        levelRailings.forEach((rl) => {
-          if (!selectedElementIds.includes(rl.id) || rl.points.length < 2) return;
-          ctx.beginPath();
-          const p0 = worldToScreen(rl.points[0].x, rl.points[0].y);
-          ctx.moveTo(p0.x, p0.y);
-          for (let i = 1; i < rl.points.length; i++) {
-            const pi = worldToScreen(rl.points[i].x, rl.points[i].y);
-            ctx.lineTo(pi.x, pi.y);
+        // 6. Cota — destaca a linha REAL deslocada (sc1..sc2), extensões e ticks (não a base invisível!)
+        const dim = levelDimensions.find((d) => d.id === targetId);
+        if (dim) {
+          const resolved = resolveDimensionPoints(dim, levelWalls);
+          if (resolved.valid) {
+            const dx = resolved.end.x - resolved.start.x;
+            const dy = resolved.end.y - resolved.start.y;
+            const len = Math.hypot(dx, dy);
+            if (len >= 0.05) {
+              const nx = -dy / len;
+              const ny = dx / len;
+              const off = dim.offset ?? 0.4;
+              const s1 = worldToScreen(resolved.start.x, resolved.start.y);
+              const s2 = worldToScreen(resolved.end.x, resolved.end.y);
+              const sc1 = worldToScreen(resolved.start.x + nx * off, resolved.start.y + ny * off);
+              const sc2 = worldToScreen(resolved.end.x + nx * off, resolved.end.y + ny * off);
+              drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
+                color: accent,
+                textColor: accent,
+                lineWidth: isSel ? 2.2 : 1.8,
+                pxPerMm,
+              });
+              if (isSel) {
+                [sc1, sc2].forEach((pt) => {
+                  ctx.save();
+                  ctx.fillStyle = '#2563eb';
+                  ctx.strokeStyle = '#ffffff';
+                  ctx.lineWidth = 1.5;
+                  ctx.beginPath();
+                  ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.stroke();
+                  ctx.restore();
+                });
+              }
+            }
           }
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 5;
-          ctx.stroke();
-        });
+          return;
+        }
 
-        // 5D. Blocos Selecionados
-        levelBlocks.forEach((blk) => {
-          if (!selectedElementIds.includes(blk.id)) return;
-          const sc = worldToScreen(blk.position.x, blk.position.y);
-          ctx.save();
-          ctx.translate(sc.x, sc.y);
-          ctx.rotate(-((blk.rotation || 0) * Math.PI) / 180);
-          const w = Math.max(12, blk.width * zoom + 6);
-          const d = Math.max(12, blk.depth * zoom + 6);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([4, 3]);
-          ctx.fillRect(-w / 2, -d / 2, w, d);
-          ctx.strokeRect(-w / 2, -d / 2, w, d);
-          ctx.restore();
-        });
-
-        // 5E. Linhas de Detalhe Selecionadas
-        levelDetailLines.forEach((dl) => {
-          if (!selectedElementIds.includes(dl.id)) return;
-          const s = worldToScreen(dl.start.x, dl.start.y);
-          const e = worldToScreen(dl.end.x, dl.end.y);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 4;
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.stroke();
-        });
-
-        // 5F. Hachuras Selecionadas
-        levelFilledRegions.forEach((fr) => {
-          if (!selectedElementIds.includes(fr.id) || fr.polygon.length < 3) return;
-          ctx.beginPath();
-          const f0 = worldToScreen(fr.polygon[0].x, fr.polygon[0].y);
-          ctx.moveTo(f0.x, f0.y);
-          for (let i = 1; i < fr.polygon.length; i++) {
-            const fi = worldToScreen(fr.polygon[i].x, fr.polygon[i].y);
-            ctx.lineTo(fi.x, fi.y);
-          }
-          ctx.closePath();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-        });
-
-        // 6. Portas Selecionadas
-        levelDoors.forEach((door) => {
-          if (!selectedElementIds.includes(door.id)) return;
-          const host = levelWalls.find((w) => w.id === door.wallId);
-          if (!host) return;
-          const dx = host.end.x - host.start.x;
-          const dy = host.end.y - host.start.y;
-          const len = Math.hypot(dx, dy);
-          if (len < 0.05) return;
-          const cx = host.start.x + (dx / len) * (door.offsetRatio * len);
-          const cy = host.start.y + (dy / len) * (door.offsetRatio * len);
-          const sc = worldToScreen(cx, cy);
-          ctx.save();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([4, 4]);
-          const r = Math.max(14, (door.width / 2) * zoom);
-          ctx.strokeRect(sc.x - r, sc.y - r, r * 2, r * 2);
-          ctx.restore();
-        });
-
-        // 7. Janelas Selecionadas
-        levelWindows.forEach((win) => {
-          if (!selectedElementIds.includes(win.id)) return;
-          const host = levelWalls.find((w) => w.id === win.wallId);
-          if (!host) return;
-          const dx = host.end.x - host.start.x;
-          const dy = host.end.y - host.start.y;
-          const len = Math.hypot(dx, dy);
-          if (len < 0.05) return;
-          const cx = host.start.x + (dx / len) * (win.offsetRatio * len);
-          const cy = host.start.y + (dy / len) * (win.offsetRatio * len);
-          const sc = worldToScreen(cx, cy);
-          ctx.save();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([4, 4]);
-          const r = Math.max(14, (win.width / 2) * zoom);
-          ctx.strokeRect(sc.x - r, sc.y - r, r * 2, r * 2);
-          ctx.restore();
-        });
-
-        // 8. Escadas Selecionadas (destaca todos os lances e patamar)
-        levelStairs.forEach((st) => {
-          if (!selectedElementIds.includes(st.id)) return;
+        // 7. Escada — contornos reais de degraus e patamar
+        const st = levelStairs.find((s) => s.id === targetId);
+        if (st) {
           const computed = computeStairGeometry(st, levels);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.2)';
-          ctx.lineWidth = 2.5;
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.fillStyle = tint;
+          ctx.lineWidth = strokeW;
           computed.blocks.forEach((b) => {
             ctx.beginPath();
             const c0 = worldToScreen(b.corners[0].x, b.corners[0].y);
@@ -1893,53 +2061,242 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.fill();
             ctx.stroke();
           });
-        });
+          ctx.restore();
+          return;
+        }
 
-        // 9. Cotas Selecionadas
-        levelDimensions.forEach((dim) => {
-          if (!selectedElementIds.includes(dim.id)) return;
-          const s = worldToScreen(dim.start.x, dim.start.y);
-          const e = worldToScreen(dim.end.x, dim.end.y);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 3;
+        // 8. Separador de Ambiente
+        const sep = levelSeparators.find((s) => s.id === targetId);
+        if (sep) {
+          const s = worldToScreen(sep.start.x, sep.start.y);
+          const e = worldToScreen(sep.end.x, sep.end.y);
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = isSel ? 3.5 : 2.6;
           ctx.beginPath();
           ctx.moveTo(s.x, s.y);
           ctx.lineTo(e.x, e.y);
           ctx.stroke();
-          [s, e].forEach((pt) => {
-            ctx.fillStyle = '#2563eb';
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          });
-        });
+          ctx.restore();
+          return;
+        }
 
-        // 10. Cortes Selecionados
-        elements.sections.forEach((sec) => {
-          if (!selectedElementIds.includes(sec.id)) return;
+        // 9. Guarda-Corpo / Mureta
+        const rl = levelRailings.find((r) => r.id === targetId);
+        if (rl && rl.points.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          const p0 = worldToScreen(rl.points[0].x, rl.points[0].y);
+          ctx.moveTo(p0.x, p0.y);
+          for (let i = 1; i < rl.points.length; i++) {
+            const pi = worldToScreen(rl.points[i].x, rl.points[i].y);
+            ctx.lineTo(pi.x, pi.y);
+          }
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = isSel ? 4.5 : 3.2;
+          ctx.stroke();
+          ctx.restore();
+          return;
+        }
+
+        // 10. Linha de Detalhe
+        const dl = levelDetailLines.find((d) => d.id === targetId);
+        if (dl) {
+          const s = worldToScreen(dl.start.x, dl.start.y);
+          const e = worldToScreen(dl.end.x, dl.end.y);
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = isSel ? 3.6 : 2.8;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+          ctx.restore();
+          return;
+        }
+
+        // 11. Linha de Corte
+        const sec = elements.sections.find((s) => s.id === targetId);
+        if (sec) {
           const s = worldToScreen(sec.start.x, sec.start.y);
           const e = worldToScreen(sec.end.x, sec.end.y);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 3;
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = isSel ? 3.2 : 2.4;
           ctx.beginPath();
           ctx.moveTo(s.x, s.y);
           ctx.lineTo(e.x, e.y);
           ctx.stroke();
-          [s, e].forEach((pt) => {
-            ctx.fillStyle = '#2563eb';
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.5;
+          if (isSel) {
+            [s, e].forEach((pt) => {
+              ctx.fillStyle = '#2563eb';
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            });
+          }
+          ctx.restore();
+          return;
+        }
+
+        // 12. Cota de Nível (Spot Elevation)
+        const sp = levelSpotElevations.find((item) => item.id === targetId);
+        if (sp) {
+          drawSpotElevation2D(ctx, sp.position, sp.elevation, worldToScreen, {
+            selected: true,
+            label: sp.label,
+            pxPerMm,
+            paperMode: isMonoPlan,
+            alpha: isSel ? 1 : 0.85,
+          });
+          return;
+        }
+
+        // 13. Rosa dos Ventos (North Arrow)
+        const na = levelNorthArrows.find((item) => item.id === targetId);
+        if (na) {
+          drawNorthArrow2D(ctx, na.position, na.rotation, na.scale || 1, worldToScreen, {
+            selected: true,
+            pxPerMm,
+            paperMode: isMonoPlan,
+            alpha: isSel ? 1 : 0.85,
+          });
+          return;
+        }
+
+        // 14. Texto Livre (hover outline; selecionado já tem caixa na etapa G3)
+        const tn = levelTextNotes.find((item) => item.id === targetId);
+        if (tn && !isSel) {
+          const fSize = PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12) * pxPerMm;
+          if (fSize >= 1.8) {
+            const sc = worldToScreen(tn.position.x, tn.position.y);
+            ctx.save();
+            ctx.translate(sc.x, sc.y);
+            if (tn.rotation) ctx.rotate(-(tn.rotation * Math.PI) / 180);
+            ctx.font = `700 ${fSize}px "Inter", sans-serif`;
+            const lines = (tn.text || 'TEXTO').split('\n');
+            const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width));
+            const totalH = lines.length * fSize * 1.25;
+            ctx.fillStyle = tint;
+            ctx.strokeStyle = accent;
+            ctx.lineWidth = 1.2;
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+            ctx.roundRect(-4, -totalH / 2 - 3, maxW + 8, totalH + 6, 3);
             ctx.fill();
             ctx.stroke();
-          });
-        });
+            ctx.restore();
+          }
+          return;
+        }
 
-        ctx.restore();
+        // 15. Polígonos: Piso, Ambiente, Telhado, Hachura, Terreno
+        const drawPolyHighlight = (poly: Point2D[], customStroke?: string, customFill?: string) => {
+          if (poly.length < 3) return;
+          ctx.save();
+          ctx.beginPath();
+          const first = worldToScreen(poly[0].x, poly[0].y);
+          ctx.moveTo(first.x, first.y);
+          for (let i = 1; i < poly.length; i++) {
+            const pt = worldToScreen(poly[i].x, poly[i].y);
+            ctx.lineTo(pt.x, pt.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = customFill ?? tint;
+          ctx.fill();
+          ctx.strokeStyle = customStroke ?? accent;
+          ctx.lineWidth = strokeW;
+          ctx.stroke();
+          ctx.restore();
+        };
+
+        const fl = levelFloors.find((f) => f.id === targetId);
+        if (fl) {
+          drawPolyHighlight(fl.polygon, accent, isSel ? tint : 'rgba(2, 132, 199, 0.05)');
+          return;
+        }
+        const rm = levelRooms.find((r) => r.id === targetId);
+        if (rm) {
+          drawPolyHighlight(rm.polygon, accent, isSel ? tint : 'rgba(2, 132, 199, 0.06)');
+          return;
+        }
+        const rf = levelRoofs.find((r) => r.id === targetId);
+        if (rf) {
+          const ov = computeRoofOverlay2D(rf);
+          const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
+          drawPolyHighlight(poly);
+          return;
+        }
+        const fr = levelFilledRegions.find((f) => f.id === targetId);
+        if (fr) {
+          drawPolyHighlight(fr.polygon);
+          return;
+        }
+        const sb = allSiteBoundaries.find((s) => s.id === targetId);
+        if (sb) {
+          drawPolyHighlight(sb.polygon);
+        }
+      };
+
+      // 1) Elementos selecionados
+      if (selectedElementIds && selectedElementIds.length > 0) {
+        selectedElementIds.forEach((id) => drawElementShapeHighlight(id, 'selected'));
+      }
+
+      // 2) Pré-destaque Hover + Tab (antes do clique, estilo Autodesk Revit)
+      const hoverList = hoveredCandidatesRef.current;
+      const hoverIdx = hoverList.length > 0 ? Math.min(hoveredTabIndexRef.current, hoverList.length - 1) : -1;
+      const activeHover = hoverIdx >= 0 ? hoverList[hoverIdx] : null;
+      if (
+        activeHover &&
+        !isPanningRef.current &&
+        !dragActionRef.current &&
+        !marqueeBoxRef.current &&
+        !hoveredTempControlRef.current
+      ) {
+        if ((activeHover.kind === 'door_tag' || activeHover.kind === 'window_tag') && activeHover.tagBox) {
+          const tb = activeHover.tagBox;
+          ctx.save();
+          ctx.fillStyle = isMonoPlan ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.22)';
+          ctx.strokeStyle = isMonoPlan ? '#0284c7' : '#38bdf8';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.roundRect(tb.x, tb.y, tb.w, tb.h, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        } else if (activeHover.kind === 'element' && !selectedElementIds.includes(activeHover.id)) {
+          drawElementShapeHighlight(activeHover.id, 'hover');
+        }
+
+        // Etiqueta discreta estilo Revit próxima ao cursor (mostra Tab 1/N quando há itens sobrepostos)
+        if (mouse.x > 0 && mouse.y > 0) {
+          const hintText =
+            hoverList.length > 1
+              ? `${activeHover.label}  •  Tab (${hoverIdx + 1}/${hoverList.length})`
+              : activeHover.label;
+          ctx.save();
+          ctx.font = '600 10.5px "Inter", sans-serif';
+          const tw = ctx.measureText(hintText).width;
+          const bw = tw + 14;
+          const bh = 20;
+          const bx = Math.min(canvas.width - bw - 8, mouse.x + 14);
+          const by = Math.min(canvas.height - bh - 8, mouse.y + 18);
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+          ctx.strokeStyle = hoverList.length > 1 ? '#38bdf8' : 'rgba(148, 163, 184, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#f8fafc';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(hintText, bx + 7, by + bh / 2);
+          ctx.restore();
+        }
       }
 
       // ==========================================
@@ -2171,7 +2528,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ctx.restore();
           }
 
-          // Cotas Temporárias do Revit: distâncias laterais até as extremidades/paredes adjacentes (com desconto da face interna)
+          // Cotas Temporárias do Revit: distâncias laterais até paredes em T, pilares, aberturas vizinhas ou quinas
           const doorHoverTempDims = computeApertureTempDimensions(
             {
               id: '__hover_door__',
@@ -2183,7 +2540,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             levelWalls,
             {},
             false,
-            zoom
+            zoom,
+            {
+              columns: levelColumns,
+              otherApertures: [...levelDoors, ...levelWindows],
+            }
           );
           for (const td of doorHoverTempDims) {
             const s1 = worldToScreen(td.refOrigin.x, td.refOrigin.y);
@@ -2269,7 +2630,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
           ctx.restore();
 
-          // Cotas Temporárias do Revit para Janela (com desconto de face interna nas quinas)
+          // Cotas Temporárias do Revit para Janela (com paredes em T, pilares e aberturas vizinhas)
           const winHoverTempDims = computeApertureTempDimensions(
             {
               id: '__hover_window__',
@@ -2281,7 +2642,11 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             levelWalls,
             {},
             false,
-            zoom
+            zoom,
+            {
+              columns: levelColumns,
+              otherApertures: [...levelDoors, ...levelWindows],
+            }
           );
           for (const td of winHoverTempDims) {
             const s1 = worldToScreen(td.refOrigin.x, td.refOrigin.y);
@@ -3041,13 +3406,20 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           );
         } else {
           const selDoor = levelDoors.find((d) => d.id === selId);
+          const allLevelApertures = [...levelDoors, ...levelWindows];
+          const chosenSideSign = apertureSideOverridesRef.current[selId] ?? 1;
           if (selDoor) {
             activeTempDims = computeApertureTempDimensions(
               selDoor,
               levelWalls,
               witnessOverridesRef.current,
               true,
-              zoom
+              zoom,
+              {
+                columns: levelColumns,
+                otherApertures: allLevelApertures,
+                sideSign: chosenSideSign,
+              }
             );
           } else {
             const selWin = levelWindows.find((w) => w.id === selId);
@@ -3057,7 +3429,12 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
                 levelWalls,
                 witnessOverridesRef.current,
                 true,
-                zoom
+                zoom,
+                {
+                  columns: levelColumns,
+                  otherApertures: allLevelApertures,
+                  sideSign: chosenSideSign,
+                }
               );
             }
           }
@@ -3289,6 +3666,44 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               cx: gs.x,
               cy: gs.y,
               tooltip: `${targetFaceText} • Clique p/ alternar`,
+            });
+          }
+
+          // 5. Botão discreto "⇄" para alternar o lado da cota temporária (esquerda/direita ou interno/externo)
+          if (td.flipSideButtonWorld && td.targetElementId) {
+            const fs = worldToScreen(td.flipSideButtonWorld.x, td.flipSideButtonWorld.y);
+            const flipCtrlKey = `flip-side-${td.targetElementId}`;
+            const isFlipHovered = hoveredCtrl?.controlKey === flipCtrlKey;
+            const fw = 22;
+            const fh = 18;
+            const fx = fs.x - fw / 2;
+            const fy = fs.y - fh / 2;
+
+            ctx.fillStyle = isFlipHovered ? '#0284c7' : 'rgba(15, 23, 42, 0.92)';
+            ctx.strokeStyle = isFlipHovered ? '#ffffff' : 'rgba(56, 189, 248, 0.85)';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.roundRect(fx, fy, fw, fh, 5);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = isFlipHovered ? '#ffffff' : '#7dd3fc';
+            ctx.font = '700 12px "Inter", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('⇄', fs.x, fs.y + 0.5);
+
+            nextTempHitBoxes.push({
+              dim: td,
+              controlKey: flipCtrlKey,
+              type: 'flip_side',
+              x: fx - 2,
+              y: fy - 2,
+              w: fw + 4,
+              h: fh + 4,
+              cx: fs.x,
+              cy: fs.y,
+              tooltip: 'Alternar lado da cota (Esq/Dir) • Clique ou Shift+Espaço',
             });
           }
 
@@ -4039,7 +4454,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
 
       // I. Mira Técnica CAD (Crosshair) - apenas ao desenhar (não na ferramenta Selecionar)
       if (mouse.x > 0 && mouse.y > 0 && !isPanningRef.current && activeTool !== 'select') {
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+        ctx.strokeStyle = isMonoPlan ? 'rgba(15, 23, 42, 0.45)' : 'rgba(255, 255, 255, 0.4)';
         ctx.lineWidth = 1;
 
         ctx.beginPath();
@@ -4076,6 +4491,7 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     levels,
     drawMode,
     witnessOverrides,
+    apertureSideOverrides,
     dimChain,
     railingPoints,
     columnRotation,
@@ -4103,8 +4519,29 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       }
 
       const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
         return;
+      }
+
+      // Tecla Tab / Shift+Tab: cicla entre elementos sobrepostos/próximos sob o cursor (padrão Autodesk Revit)
+      if (
+        e.key === 'Tab' &&
+        (activeTool === 'select' ||
+          ((activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') &&
+            state.selectedElementIds.length === 0))
+      ) {
+        const list = hoveredCandidatesRef.current;
+        if (list.length > 0) {
+          e.preventDefault();
+          if (list.length > 1) {
+            const nextIdx = cycleHitCandidateIndex(hoveredTabIndexRef.current, list.length, e.shiftKey);
+            hoveredTabIndexRef.current = nextIdx;
+            const active = list[nextIdx];
+            setHoveredCursorKind(active.kind === 'element' ? 'element' : 'tag');
+            triggerRender();
+          }
+          return;
+        }
       }
 
       // Tecla Escape: cancela qualquer operação ativa e VAI DIRETO para Modificar / Selecionar (select)
@@ -4236,6 +4673,25 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       }
 
       if (e.code === 'Space') {
+        // Shift + Espaço com porta ou janela selecionada: alterna lado das cotas temporárias (Esq/Dir)
+        if (e.shiftKey && activeTool === 'select' && state.selectedElementIds.length === 1) {
+          const selId = state.selectedElementIds[0];
+          const isAperture =
+            elements.doors.some((d) => d.id === selId) || elements.windows.some((w) => w.id === selId);
+          if (isAperture) {
+            e.preventDefault();
+            const cur = apertureSideOverridesRef.current[selId] ?? 1;
+            const nextSign: 1 | -1 = cur === 1 ? -1 : 1;
+            const updated: Record<string, 1 | -1> = {
+              ...apertureSideOverridesRef.current,
+              [selId]: nextSign,
+            };
+            apertureSideOverridesRef.current = updated;
+            setApertureSideOverrides(updated);
+            triggerRender();
+            return;
+          }
+        }
         if (activeTool === 'door') {
           e.preventDefault();
           if (defaults.door.category === 'Dupla') {
@@ -4433,73 +4889,22 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
     copyMultiple,
   ]);
 
-  // Hit-test reutilizável para clique direito (Menu de Contexto)
-  const hitTestElementAtPoint = (p: Point2D): string | null => {
-    for (const door of levelDoors) {
-      const host = levelWalls.find((w) => w.id === door.wallId);
-      if (!host) continue;
-      const dx = host.end.x - host.start.x;
-      const dy = host.end.y - host.start.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 0.05) continue;
-      const cx = host.start.x + (dx / len) * (door.offsetRatio * len);
-      const cy = host.start.y + (dy / len) * (door.offsetRatio * len);
-      if (distance(p, { x: cx, y: cy }) <= Math.max(0.55, door.width * 0.8)) return door.id;
+  // Hit-test geométrico real reutilizável (Menu de Contexto, Ferramentas de Modificar)
+  const hitTestElementAtPoint = (p: Point2D, screenPt?: Point2D): string | null => {
+    const sc = screenPt || worldToScreen(p.x, p.y);
+    const candidates = collectPlanHitCandidates(p, sc, buildPlanHitContext());
+    if (candidates.length === 0) return null;
+    // Se o usuário já ciclou com Tab nesse mesmo ponto, respeita o candidato ativo
+    const hoverList = hoveredCandidatesRef.current;
+    if (
+      hoverList.length === candidates.length &&
+      hoverList.every((c, idx) => c.key === candidates[idx].key)
+    ) {
+      const chosen = candidates[Math.min(hoveredTabIndexRef.current, candidates.length - 1)];
+      return chosen?.id ?? null;
     }
-    for (const win of levelWindows) {
-      const host = levelWalls.find((w) => w.id === win.wallId);
-      if (!host) continue;
-      const dx = host.end.x - host.start.x;
-      const dy = host.end.y - host.start.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 0.05) continue;
-      const cx = host.start.x + (dx / len) * (win.offsetRatio * len);
-      const cy = host.start.y + (dy / len) * (win.offsetRatio * len);
-      if (distance(p, { x: cx, y: cy }) <= Math.max(0.55, win.width * 0.7)) return win.id;
-    }
-    for (const col of levelColumns) {
-      if (distance(p, col.position) <= Math.max(0.25, Math.max(col.width, col.depth) / 2 + 0.12)) return col.id;
-    }
-    for (const sp of levelSpotElevations) {
-      if (distance(p, sp.position) <= 0.45) return sp.id;
-    }
-    for (const tn of levelTextNotes) {
-      if (distance(p, tn.position) <= 0.65) return tn.id;
-    }
-    for (const na of levelNorthArrows) {
-      if (distance(p, na.position) <= 0.55) return na.id;
-    }
-    for (const blk of levelBlocks) {
-      if (distance(p, blk.position) <= Math.max(0.32, Math.max(blk.width, blk.depth) / 2 + 0.08)) return blk.id;
-    }
-    for (const dl of levelDetailLines) {
-      if (distToSegment(p, dl.start, dl.end) <= 0.25) return dl.id;
-    }
-    for (const wall of levelWalls) {
-      if (distToSegment(p, wall.start, wall.end) <= Math.max(0.22, wall.thickness / 2 + 0.1)) return wall.id;
-    }
-    for (const dim of levelDimensions) {
-      if (distToSegment(p, dim.start, dim.end) <= 0.35) return dim.id;
-    }
-    for (const sec of elements.sections) {
-      if (distToSegment(p, sec.start, sec.end) <= 0.35) return sec.id;
-    }
-    for (const st of levelStairs) {
-      const geom = computeStairGeometry(st, levels);
-      if (geom.blocks.some((b) => isPointInsidePolygon(p, b.corners))) return st.id;
-    }
-    for (const rf of levelRoofs) {
-      const ov = computeRoofOverlay2D(rf);
-      const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
-      if (isPointInsidePolygon(p, poly)) return rf.id;
-    }
-    for (const rm of levelRooms) {
-      if (isPointInsidePolygon(p, rm.polygon)) return rm.id;
-    }
-    for (const fl of levelFloors) {
-      if (isPointInsidePolygon(p, fl.polygon)) return fl.id;
-    }
-    return null;
+    const firstEl = candidates.find((c) => c.kind === 'element') || candidates[0];
+    return firstEl?.id ?? null;
   };
 
   // Manipulação de Ponteiro com setPointerCapture para Pan Confiável com Scroll e Botão Direito
@@ -4659,6 +5064,19 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
               triggerRender();
               return;
             }
+            if (hb.type === 'flip_side' && hb.dim?.targetElementId) {
+              const tid = hb.dim.targetElementId;
+              const cur = apertureSideOverridesRef.current[tid] ?? 1;
+              const nextSign: 1 | -1 = cur === 1 ? -1 : 1;
+              const updated: Record<string, 1 | -1> = {
+                ...apertureSideOverridesRef.current,
+                [tid]: nextSign,
+              };
+              apertureSideOverridesRef.current = updated;
+              setApertureSideOverrides(updated);
+              triggerRender();
+              return;
+            }
             if (hb.type === 'permanent' && hb.dim) {
               makeTempDimensionPermanent(hb.dim);
               return;
@@ -4732,274 +5150,49 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
           }
         }
 
-        // A2. Checa clique direto em Tag de Porta ou Janela para arrastar/reposicionar livremente
-        if (showOpeningTags && !e.ctrlKey && !e.shiftKey) {
-          const TAG_HIT_PX = 18;
-          for (const door of levelDoors) {
-            if (door.showTag === false) continue;
-            const host = levelWalls.find((w) => w.id === door.wallId);
-            if (!host) continue;
-            const tagW = computeDoorTagWorldPos(door, host);
-            if (!tagW) continue;
-            const tagS = worldToScreen(tagW.x, tagW.y);
-            if (Math.hypot(screenClick.x - tagS.x, screenClick.y - tagS.y) <= TAG_HIT_PX) {
-              bimStore.setSelectedElementIds([door.id]);
-              const act = {
-                mode: 'drag_opening_tag' as const,
-                startWorld: rawWorld,
-                currentWorld: rawWorld,
-                targetId: door.id,
-                apertureType: 'door' as const,
-                initialTagOffset: door.tagOffset ? { ...door.tagOffset } : { x: 0, y: 0 },
-              };
-              setDragAction(act);
-              dragActionRef.current = act;
-              try {
-                e.currentTarget.setPointerCapture(e.pointerId);
-              } catch {}
-              return;
-            }
-          }
-          for (const win of levelWindows) {
-            if (win.showTag === false) continue;
-            const host = levelWalls.find((w) => w.id === win.wallId);
-            if (!host) continue;
-            const tagW = computeWindowTagWorldPos(win, host);
-            if (!tagW) continue;
-            const tagS = worldToScreen(tagW.x, tagW.y);
-            if (Math.hypot(screenClick.x - tagS.x, screenClick.y - tagS.y) <= TAG_HIT_PX) {
-              bimStore.setSelectedElementIds([win.id]);
-              const act = {
-                mode: 'drag_opening_tag' as const,
-                startWorld: rawWorld,
-                currentWorld: rawWorld,
-                targetId: win.id,
-                apertureType: 'window' as const,
-                initialTagOffset: win.tagOffset ? { ...win.tagOffset } : { x: 0, y: 0 },
-              };
-              setDragAction(act);
-              dragActionRef.current = act;
-              try {
-                e.currentTarget.setPointerCapture(e.pointerId);
-              } catch {}
-              return;
-            }
+        // A2..K: Hit-test geométrico real + respeito à ciclagem Tab (Revit)
+        const hitCandidates = collectPlanHitCandidates(p, screenClick, buildPlanHitContext());
+        let chosenCandidate: HitCandidate | null = null;
+        if (hitCandidates.length > 0) {
+          const prevList = hoveredCandidatesRef.current;
+          const sameStack =
+            prevList.length === hitCandidates.length &&
+            prevList.every((c, idx) => c.key === hitCandidates[idx].key);
+          const idx = sameStack ? Math.min(hoveredTabIndexRef.current, hitCandidates.length - 1) : 0;
+          chosenCandidate = hitCandidates[idx];
+        }
+
+        // Arraste direto de Tag de Porta ou Janela (sem conflito com seleção da esquadria!)
+        if (
+          chosenCandidate &&
+          (chosenCandidate.kind === 'door_tag' || chosenCandidate.kind === 'window_tag') &&
+          !e.ctrlKey &&
+          !e.shiftKey
+        ) {
+          const isDoorTag = chosenCandidate.kind === 'door_tag';
+          const aperture = isDoorTag
+            ? levelDoors.find((d) => d.id === chosenCandidate.id)
+            : levelWindows.find((w) => w.id === chosenCandidate.id);
+          if (aperture) {
+            bimStore.setSelectedElementIds([aperture.id]);
+            const act = {
+              mode: 'drag_opening_tag' as const,
+              startWorld: rawWorld,
+              currentWorld: rawWorld,
+              targetId: aperture.id,
+              apertureType: isDoorTag ? ('door' as const) : ('window' as const),
+              initialTagOffset: aperture.tagOffset ? { ...aperture.tagOffset } : { x: 0, y: 0 },
+            };
+            setDragAction(act);
+            dragActionRef.current = act;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            return;
           }
         }
 
-        let foundId: string | null = null;
-
-        // B. Checa Portas (nível ativo)
-        for (const door of levelDoors) {
-          const host = levelWalls.find((w) => w.id === door.wallId);
-          if (!host) continue;
-          const dx = host.end.x - host.start.x;
-          const dy = host.end.y - host.start.y;
-          const len = Math.hypot(dx, dy);
-          if (len < 0.05) continue;
-          const cx = host.start.x + (dx / len) * (door.offsetRatio * len);
-          const cy = host.start.y + (dy / len) * (door.offsetRatio * len);
-          if (distance(p, { x: cx, y: cy }) <= Math.max(0.6, door.width)) {
-            foundId = door.id;
-            break;
-          }
-        }
-
-        // C. Checa Janelas (nível ativo)
-        if (!foundId) {
-          for (const win of levelWindows) {
-            const host = levelWalls.find((w) => w.id === win.wallId);
-            if (!host) continue;
-            const dx = host.end.x - host.start.x;
-            const dy = host.end.y - host.start.y;
-            const len = Math.hypot(dx, dy);
-            if (len < 0.05) continue;
-            const cx = host.start.x + (dx / len) * (win.offsetRatio * len);
-            const cy = host.start.y + (dy / len) * (win.offsetRatio * len);
-            if (distance(p, { x: cx, y: cy }) <= Math.max(0.6, win.width)) {
-              foundId = win.id;
-              break;
-            }
-          }
-        }
-
-        // C2. Checa Pilares (nível ativo)
-        if (!foundId) {
-          for (const col of levelColumns) {
-            const hitR = Math.max(0.25, Math.max(col.width, col.depth) / 2 + 0.12);
-            if (distance(p, col.position) <= hitR) {
-              foundId = col.id;
-              break;
-            }
-          }
-        }
-
-        // C3. Checa Cotas de Nível, Textos, Setas de Norte e Blocos (nível ativo)
-        if (!foundId) {
-          for (const sp of levelSpotElevations) {
-            if (distance(p, sp.position) <= 0.45) {
-              foundId = sp.id;
-              break;
-            }
-          }
-        }
-        if (!foundId) {
-          for (const tn of levelTextNotes) {
-            if (distance(p, tn.position) <= 0.65) {
-              foundId = tn.id;
-              break;
-            }
-          }
-        }
-        if (!foundId) {
-          for (const na of levelNorthArrows) {
-            if (distance(p, na.position) <= 0.55) {
-              foundId = na.id;
-              break;
-            }
-          }
-        }
-        if (!foundId) {
-          for (const blk of levelBlocks) {
-            const hitR = Math.max(0.32, Math.max(blk.width, blk.depth) / 2 + 0.08);
-            if (distance(p, blk.position) <= hitR) {
-              foundId = blk.id;
-              break;
-            }
-          }
-        }
-        if (!foundId) {
-          for (const dl of levelDetailLines) {
-            if (distToSegment(p, dl.start, dl.end) <= 0.25) {
-              foundId = dl.id;
-              break;
-            }
-          }
-        }
-
-        // D. Checa Paredes (nível ativo)
-        if (!foundId) {
-          for (const wall of levelWalls) {
-            const d = distToSegment(p, wall.start, wall.end);
-            if (d <= wall.thickness / 2 + 0.25) {
-              foundId = wall.id;
-              break;
-            }
-          }
-        }
-
-        // D2. Checa Guarda-corpos / Muretas (nível ativo)
-        if (!foundId) {
-          for (const rl of levelRailings) {
-            for (let i = 0; i < rl.points.length - 1; i++) {
-              if (distToSegment(p, rl.points[i], rl.points[i + 1]) <= 0.25) {
-                foundId = rl.id;
-                break;
-              }
-            }
-            if (foundId) break;
-          }
-        }
-
-        // E. Checa Separadores de Ambiente (nível ativo)
-        if (!foundId) {
-          for (const sep of levelSeparators) {
-            const d = distToSegment(p, sep.start, sep.end);
-            if (d <= 0.25) {
-              foundId = sep.id;
-              break;
-            }
-          }
-        }
-
-        // F. Checa Ambientes (nível ativo)
-        if (!foundId) {
-          for (const rm of levelRooms) {
-            if (isPointInsidePolygon(p, rm.polygon)) {
-              foundId = rm.id;
-              break;
-            }
-          }
-        }
-
-        // G. Checa Pisos e Hachuras (nível ativo)
-        if (!foundId) {
-          for (const fr of levelFilledRegions) {
-            if (isPointInsidePolygon(p, fr.polygon)) {
-              foundId = fr.id;
-              break;
-            }
-          }
-        }
-        if (!foundId) {
-          for (const fl of levelFloors) {
-            if (isPointInsidePolygon(p, fl.polygon)) {
-              foundId = fl.id;
-              break;
-            }
-          }
-        }
-
-        // H. Checa Telhados (nível ativo)
-        if (!foundId) {
-          for (const rf of levelRoofs) {
-            const ov = computeRoofOverlay2D(rf);
-            const poly = ov.eavesPolygon.length >= 3 ? ov.eavesPolygon : rf.polygon;
-            if (isPointInsidePolygon(p, poly)) {
-              foundId = rf.id;
-              break;
-            }
-          }
-        }
-
-        // I2. Checa Bordas de Terreno / Lote (clique próximo à divisa)
-        if (!foundId) {
-          for (const sb of allSiteBoundaries) {
-            if (sb.polygon.length < 3) continue;
-            for (let i = 0; i < sb.polygon.length; i++) {
-              const a = sb.polygon[i];
-              const b = sb.polygon[(i + 1) % sb.polygon.length];
-              if (distToSegment(p, a, b) < 0.28) {
-                foundId = sb.id;
-                break;
-              }
-            }
-            if (foundId) break;
-          }
-        }
-
-        // I. Checa Escadas (nível ativo — testa todos os lances e patamar)
-        if (!foundId) {
-          for (const st of levelStairs) {
-            const geom = computeStairGeometry(st, levels);
-            if (geom.blocks.some((b) => isPointInsidePolygon(p, b.corners))) {
-              foundId = st.id;
-              break;
-            }
-          }
-        }
-
-        // J. Checa Cotas (nível ativo)
-        if (!foundId) {
-          for (const dim of levelDimensions) {
-            const d = distToSegment(p, dim.start, dim.end);
-            if (d <= 0.35) {
-              foundId = dim.id;
-              break;
-            }
-          }
-        }
-
-        // K. Checa Cortes
-        if (!foundId) {
-          for (const sec of elements.sections) {
-            const d = distToSegment(p, sec.start, sec.end);
-            if (d <= 0.35) {
-              foundId = sec.id;
-              break;
-            }
-          }
-        }
+        const foundId: string | null = chosenCandidate ? chosenCandidate.id : null;
 
         // Modificadores de Seleção (Padrão Revit: Ctrl adiciona, Shift remove)
         if (foundId) {
@@ -5826,6 +6019,38 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
       setIsHoveringTempControl(false);
     }
 
+    // Pré-destaque Hover + fila de candidatos Tab (estilo Autodesk Revit)
+    const canHoverInspect =
+      activeTool === 'select' ||
+      ((activeTool === 'move' || activeTool === 'copy' || activeTool === 'rotate' || activeTool === 'mirror') &&
+        state.selectedElementIds.length === 0);
+    if (canHoverInspect && !hoveredTempControlRef.current) {
+      const nextCandidates = collectPlanHitCandidates(rawWorld, screenPos, buildPlanHitContext());
+      const prevCandidates = hoveredCandidatesRef.current;
+      const sameStack =
+        prevCandidates.length === nextCandidates.length &&
+        prevCandidates.every((c, idx) => c.key === nextCandidates[idx].key);
+      hoveredCandidatesRef.current = nextCandidates;
+      if (!sameStack) {
+        hoveredTabIndexRef.current = 0;
+        const first = nextCandidates[0];
+        const nextKind: 'none' | 'element' | 'tag' = !first
+          ? 'none'
+          : first.kind === 'element'
+            ? 'element'
+            : 'tag';
+        if (nextKind !== hoveredCursorKind) {
+          setHoveredCursorKind(nextKind);
+        }
+        triggerRender();
+      }
+    } else if (hoveredCandidatesRef.current.length > 0) {
+      hoveredCandidatesRef.current = [];
+      hoveredTabIndexRef.current = 0;
+      if (hoveredCursorKind !== 'none') setHoveredCursorKind('none');
+      triggerRender();
+    }
+
     const snap = computeSnap(rawWorld, drawingStart, levelWalls, snapConfig, zoomRef.current, levelColumns);
     setCurrentSnapped(snap);
 
@@ -6155,6 +6380,10 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
             ? 'grabbing'
             : isHoveringTempControl
             ? 'pointer'
+            : hoveredCursorKind === 'tag'
+            ? 'grab'
+            : hoveredCursorKind === 'element'
+            ? 'pointer'
             : activeTool === 'select'
             ? 'default'
             : 'crosshair',
@@ -6162,6 +6391,14 @@ export const CanvasOverlay: React.FC<CanvasOverlayProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerLeave={() => {
+          if (hoveredCandidatesRef.current.length > 0) {
+            hoveredCandidatesRef.current = [];
+            hoveredTabIndexRef.current = 0;
+            setHoveredCursorKind('none');
+            triggerRender();
+          }
+        }}
         onContextMenu={(e) => e.preventDefault()}
         onAuxClick={(e) => e.preventDefault()}
       />

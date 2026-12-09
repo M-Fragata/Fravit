@@ -2411,7 +2411,12 @@ export const SheetView: React.FC<SheetViewProps> = ({ onOpenProjectInfo }) => {
                       const p1Y = -(winCy - uy * halfW) * mmPerMeter;
                       const p2X = (winCx + ux * halfW) * mmPerMeter;
                       const p2Y = -(winCy + uy * halfW) * mmPerMeter;
-                      const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+                      const frac = formatOpeningFractionTag(
+                        win.width,
+                        win.height,
+                        win.showSillInTag ? win.sillHeight : undefined,
+                        undefined
+                      );
                       const tagWorld = computeWindowTagWorldPos(win, host) ?? {
                         x: winCx + nx * (host.thickness / 2 + 0.36),
                         y: winCy + ny * (host.thickness / 2 + 0.36),

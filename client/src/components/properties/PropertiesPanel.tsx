@@ -1457,20 +1457,45 @@ export const PropertiesPanel: React.FC = () => {
               </div>
 
               {selectedWindows.length > 0 && (
-                <div>
-                  <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
-                    Código da Tag (ex: J1, J2)
+                <>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      fontSize: '11px',
+                      color: 'var(--text-main)',
+                      cursor: 'pointer',
+                      padding: '4px 2px',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedWindows.every((w) => w.showSillInTag === true)}
+                      onChange={(e) =>
+                        bimStore.updateElements(selectedCategoryIds, 'window', {
+                          showSillInTag: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>Exibir Peitoril na Tag (ex: {selectedWindows[0].sillHeight.toFixed(2)})</span>
                   </label>
-                  <input
-                    type="text"
-                    placeholder="Opcional (ex: J1)"
-                    value={getCommonString(selectedWindows, (w) => w.tagCode || '')}
-                    onChange={(e) =>
-                      bimStore.updateElements(selectedCategoryIds, 'window', { tagCode: e.target.value })
-                    }
-                    style={{ width: '100%', fontSize: '11px', fontFamily: 'var(--font-mono)' }}
-                  />
-                </div>
+
+                  <div>
+                    <label style={{ fontSize: '11px', color: 'var(--text-dim)', display: 'block', marginBottom: 4 }}>
+                      Código da Tag (ex: J1, J2)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Opcional (ex: J1)"
+                      value={getCommonString(selectedWindows, (w) => w.tagCode || '')}
+                      onChange={(e) =>
+                        bimStore.updateElements(selectedCategoryIds, 'window', { tagCode: e.target.value })
+                      }
+                      style={{ width: '100%', fontSize: '11px', fontFamily: 'var(--font-mono)' }}
+                    />
+                  </div>
+                </>
               )}
             </>
           )}

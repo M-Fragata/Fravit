@@ -841,7 +841,12 @@ export const pdfExportService = {
           doc.setLineDashPattern([], 0);
 
           if (showOpeningTags && win.showTag !== false) {
-            const frac = formatOpeningFractionTag(win.width, win.height, win.sillHeight, undefined);
+            const frac = formatOpeningFractionTag(
+              win.width,
+              win.height,
+              win.showSillInTag ? win.sillHeight : undefined,
+              undefined
+            );
             const tagWorld = computeWindowTagWorldPos(win, host) ?? {
               x: winCx + nx * (host.thickness / 2 + 0.36),
               y: winCy + ny * (host.thickness / 2 + 0.36),

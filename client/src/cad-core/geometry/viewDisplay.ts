@@ -55,10 +55,8 @@ export function getDefaultViewSettings(type: ViewportType): ViewSettings {
   if (type === '3d') {
     return { scale: '1:50', visualStyle: 'realistic' };
   }
-  if (type === 'section' || type === 'elevation') {
-    return { scale: '1:50', visualStyle: 'shaded' };
-  }
-  return { scale: '1:50', visualStyle: 'consistentColors' };
+  // Plantas, Cortes e Fachadas abrem em Modo Papel Revit (Linha Oculta P&B) por padrão
+  return { scale: '1:50', visualStyle: 'hiddenLine' };
 }
 
 export function resolveViewSettings(

@@ -1,6 +1,7 @@
 import type {
   Point2D,
   WallElement,
+  ColumnElement,
   DimensionReference,
 } from '../types';
 import { distance } from '../snaps/snapEngine';
@@ -44,6 +45,19 @@ export interface TemporaryDimensionItem {
   permanentOffset?: number;
   permanentStartRef?: DimensionReference;
   permanentEndRef?: DimensionReference;
+  /** Posição mundial opcional do botão discreto "⇄" para inverter o lado da cota temporária */
+  flipSideButtonWorld?: Point2D;
+}
+
+export interface ApertureTempDimOptions {
+  columns?: ColumnElement[];
+  otherApertures?: {
+    id: string;
+    wallId: string;
+    offsetRatio: number;
+    width: number;
+  }[];
+  sideSign?: 1 | -1;
 }
 
 export function cycleWitnessFace(face: WitnessFace = 'inner'): WitnessFace {
@@ -553,9 +567,22 @@ function findCornerWallHalfThickness(
   return maxHalf;
 }
 
+interface HostBoundaryCandidate {
+  s: number;
+  halfThick: number;
+  kind: 'wall' | 'column' | 'aperture';
+  onActiveSide: boolean;
+  refWall?: WallElement;
+}
+
 /**
  * 4. Cotas Temporárias para Portas e Janelas (tanto em hover ao posicionar quanto quando selecionadas):
- * Mostra as distâncias (bonecas) até as duas extremidades/paredes adjacentes da parede hospedeira.
+ * Mede até o obstáculo mais próximo em cada lado ao longo da parede hospedeira:
+ * - Paredes perpendiculares / em T do ambiente (evita atravessar para cômodos vizinhos)
+ * - Pilares inseridos na mesma parede
+ * - Outras portas ou janelas vizinhas no mesmo trecho
+ * - Extremidades / quinas da parede hospedeira (fallback)
+ * Suporta `options.sideSign` (+1 / -1) para alternar o lado (esquerda/direita ou interno/externo).
  */
 export function computeApertureTempDimensions(
   aperture: {
@@ -568,7 +595,8 @@ export function computeApertureTempDimensions(
   walls: WallElement[],
   overrides: Record<string, WitnessFaceOverride>,
   interactive: boolean,
-  pixelsPerMeter: number
+  pixelsPerMeter: number,
+  options?: ApertureTempDimOptions
 ): TemporaryDimensionItem[] {
   const host = walls.find((w) => w.id === aperture.wallId);
   if (!host) return [];
@@ -583,43 +611,213 @@ export function computeApertureTempDimensions(
   const uy = dy / wallLen;
   const nx = -uy;
   const ny = ux;
+  const hostHalfT = (host.thickness || 0.15) / 2;
+  const sideSign: 1 | -1 = options?.sideSign === -1 ? -1 : 1;
 
   const centerS = aperture.offsetRatio * wallLen;
   const halfW = aperture.width / 2;
+  const openMinS = Math.max(0, centerS - halfW);
+  const openMaxS = Math.min(wallLen, centerS + halfW);
 
   const startCornerHalf = findCornerWallHalfThickness(host.start, host, levelWalls);
   const endCornerHalf = findCornerWallHalfThickness(host.end, host, levelWalls);
 
+  // Coleta obstáculos intermediários ao longo da parede hospedeira (paredes em T, pilares e outras aberturas)
+  const wallObstacles: HostBoundaryCandidate[] = [];
+  for (const w of levelWalls) {
+    if (w.id === host.id) continue;
+    const odx = w.end.x - w.start.x;
+    const ody = w.end.y - w.start.y;
+    const olen = Math.hypot(odx, ody);
+    if (olen < 0.08) continue;
+
+    const dot = Math.abs(ux * (odx / olen) + uy * (ody / olen));
+    if (dot > 0.96) continue; // parede paralela/colinear não forma encontro em T
+
+    const sA = (w.start.x - host.start.x) * ux + (w.start.y - host.start.y) * uy;
+    const pA = (w.start.x - host.start.x) * nx + (w.start.y - host.start.y) * ny;
+    const sB = (w.end.x - host.start.x) * ux + (w.end.y - host.start.y) * uy;
+    const pB = (w.end.x - host.start.x) * nx + (w.end.y - host.start.y) * ny;
+
+    const wHalf = (w.thickness || 0.15) / 2;
+    const touchBand = hostHalfT + wHalf + 0.08;
+
+    let hitS: number | null = null;
+    if (pA * pB <= 0) {
+      const denom = Math.abs(pA) + Math.abs(pB);
+      const t = denom > 1e-6 ? Math.abs(pA) / denom : 0.5;
+      hitS = sA + t * (sB - sA);
+    } else if (Math.min(Math.abs(pA), Math.abs(pB)) <= touchBand) {
+      hitS = Math.abs(pA) <= Math.abs(pB) ? sA : sB;
+    }
+
+    if (hitS === null || hitS < -0.14 || hitS > wallLen + 0.14) continue;
+
+    const sinTheta = Math.sqrt(Math.max(0.08, 1 - dot * dot));
+    const effHalfT = Math.min(w.thickness || 0.15, wHalf / sinTheta);
+    const extendsPos = Math.max(pA, pB) > hostHalfT + 0.05;
+    const extendsNeg = Math.min(pA, pB) < -(hostHalfT + 0.05);
+    const onActiveSide = sideSign > 0 ? extendsPos : extendsNeg;
+
+    wallObstacles.push({
+      s: Math.max(0, Math.min(wallLen, hitS)),
+      halfThick: effHalfT,
+      kind: 'wall',
+      onActiveSide,
+      refWall: w,
+    });
+  }
+
+  const colAndApertureObstacles: HostBoundaryCandidate[] = [];
+
+  if (options?.columns) {
+    for (const col of options.columns) {
+      if (col.levelId !== host.levelId) continue;
+      const s = (col.position.x - host.start.x) * ux + (col.position.y - host.start.y) * uy;
+      const perp = (col.position.x - host.start.x) * nx + (col.position.y - host.start.y) * ny;
+      let halfAlong: number;
+      let halfPerp: number;
+      if (col.shape === 'circular') {
+        const r = (col.width || 0.2) / 2;
+        halfAlong = r;
+        halfPerp = r;
+      } else {
+        const rad = ((col.rotation || 0) * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const hw = (col.width || 0.15) / 2;
+        const hd = (col.depth || 0.15) / 2;
+        halfAlong = Math.abs(cos * ux + sin * uy) * hw + Math.abs(-sin * ux + cos * uy) * hd;
+        halfPerp = Math.abs(cos * nx + sin * ny) * hw + Math.abs(-sin * nx + cos * ny) * hd;
+      }
+      if (Math.abs(perp) <= hostHalfT + halfPerp + 0.06 && s >= -0.05 && s <= wallLen + 0.05) {
+        colAndApertureObstacles.push({
+          s: Math.max(0, Math.min(wallLen, s)),
+          halfThick: halfAlong,
+          kind: 'column',
+          onActiveSide: true,
+        });
+      }
+    }
+  }
+
+  if (options?.otherApertures) {
+    for (const other of options.otherApertures) {
+      if (other.wallId !== host.id || other.id === aperture.id) continue;
+      colAndApertureObstacles.push({
+        s: other.offsetRatio * wallLen,
+        halfThick: other.width / 2,
+        kind: 'aperture',
+        onActiveSide: true,
+      });
+    }
+  }
+
+  // Seleciona o limite mais próximo à esquerda (start) e à direita (end)
+  const pickLeftBoundary = (): HostBoundaryCandidate => {
+    const activeSideWalls = wallObstacles.filter(
+      (o) => o.onActiveSide && o.s < openMinS - 0.02 && o.s + o.halfThick <= openMinS + 0.04
+    );
+    const fallbackWalls =
+      activeSideWalls.length > 0
+        ? activeSideWalls
+        : wallObstacles.filter(
+            (o) => !o.onActiveSide && o.s + o.halfThick < openMinS - 0.02
+          );
+
+    let best: HostBoundaryCandidate = {
+      s: 0,
+      halfThick: startCornerHalf,
+      kind: 'wall',
+      onActiveSide: true,
+    };
+
+    for (const wObs of fallbackWalls) {
+      if (wObs.s + wObs.halfThick > best.s + best.halfThick + 0.005) {
+        best = wObs;
+      }
+    }
+    for (const obs of colAndApertureObstacles) {
+      if (obs.s < openMinS - 0.02 && obs.s + obs.halfThick <= openMinS + 0.02) {
+        if (obs.s + obs.halfThick > best.s + best.halfThick + 0.005) {
+          best = obs;
+        }
+      }
+    }
+    return best;
+  };
+
+  const pickRightBoundary = (): HostBoundaryCandidate => {
+    const activeSideWalls = wallObstacles.filter(
+      (o) => o.onActiveSide && o.s > openMaxS + 0.02 && o.s - o.halfThick >= openMaxS - 0.04
+    );
+    const fallbackWalls =
+      activeSideWalls.length > 0
+        ? activeSideWalls
+        : wallObstacles.filter(
+            (o) => !o.onActiveSide && o.s - o.halfThick > openMaxS + 0.02
+          );
+
+    let best: HostBoundaryCandidate = {
+      s: wallLen,
+      halfThick: endCornerHalf,
+      kind: 'wall',
+      onActiveSide: true,
+    };
+
+    for (const wObs of fallbackWalls) {
+      if (wObs.s - wObs.halfThick < best.s - best.halfThick - 0.005) {
+        best = wObs;
+      }
+    }
+    for (const obs of colAndApertureObstacles) {
+      if (obs.s > openMaxS + 0.02 && obs.s - obs.halfThick >= openMaxS - 0.02) {
+        if (obs.s - obs.halfThick < best.s - best.halfThick - 0.005) {
+          best = obs;
+        }
+      }
+    }
+    return best;
+  };
+
+  const leftBound = pickLeftBoundary();
+  const rightBound = pickRightBoundary();
+
   const visualOffsetM = Math.max(
-    (host.thickness || 0.15) / 2 + 0.35,
+    hostHalfT + 0.35,
     Math.min(1.1, 42 / Math.max(pixelsPerMeter, 15))
   );
+  const signedOffsetM = visualOffsetM * sideSign;
 
   const results: TemporaryDimensionItem[] = [];
 
   // Lado Start (esquerda ao longo de u) e Lado End (direita ao longo de u)
   const sides: {
     side: 'start' | 'end';
-    cornerS: number;
-    cornerHalf: number;
+    bound: HostBoundaryCandidate;
     edgeS: number;
     moveSign: 1 | -1;
   }[] = [
     {
       side: 'start',
-      cornerS: 0,
-      cornerHalf: startCornerHalf,
-      edgeS: Math.max(0, centerS - halfW),
+      bound: leftBound,
+      edgeS: openMinS,
       moveSign: 1, // aumentar distância do start move a porta no sentido +u
     },
     {
       side: 'end',
-      cornerS: wallLen,
-      cornerHalf: endCornerHalf,
-      edgeS: Math.min(wallLen, centerS + halfW),
+      bound: rightBound,
+      edgeS: openMaxS,
       moveSign: -1, // aumentar distância do end move a porta no sentido -u
     },
   ];
+
+  const flipButtonWorld: Point2D | undefined = interactive
+    ? {
+        x: host.start.x + ux * centerS + nx * (signedOffsetM + sideSign * Math.max(0.18, Math.min(0.32, 18 / Math.max(pixelsPerMeter, 15)))),
+        y: host.start.y + uy * centerS + ny * (signedOffsetM + sideSign * Math.max(0.18, Math.min(0.32, 18 / Math.max(pixelsPerMeter, 15)))),
+      }
+    : undefined;
 
   for (const sCfg of sides) {
     const dimId = `aperture-${aperture.id}-${sCfg.side}`;
@@ -627,18 +825,23 @@ export function computeApertureTempDimensions(
     const refFace: WitnessFace = ov.refFace || 'inner';
     const targetFace: WitnessFace = ov.targetFace || 'inner';
 
-    // Posição ao longo de u na referência (quina/parede perpendicular)
-    let refS = sCfg.cornerS;
-    if (sCfg.cornerHalf > 0.001) {
+    // Posição ao longo de u na referência (parede perpendicular / pilar / abertura vizinha / quina)
+    let refS = sCfg.bound.s;
+    if (sCfg.bound.halfThick > 0.001) {
       if (sCfg.side === 'start') {
-        refS = refFace === 'inner' ? sCfg.cornerHalf : refFace === 'outer' ? -sCfg.cornerHalf : 0;
+        refS =
+          refFace === 'inner'
+            ? sCfg.bound.s + sCfg.bound.halfThick
+            : refFace === 'outer'
+            ? sCfg.bound.s - sCfg.bound.halfThick
+            : sCfg.bound.s;
       } else {
         refS =
           refFace === 'inner'
-            ? wallLen - sCfg.cornerHalf
+            ? sCfg.bound.s - sCfg.bound.halfThick
             : refFace === 'outer'
-            ? wallLen + sCfg.cornerHalf
-            : wallLen;
+            ? sCfg.bound.s + sCfg.bound.halfThick
+            : sCfg.bound.s;
       }
     }
 
@@ -658,26 +861,26 @@ export function computeApertureTempDimensions(
     };
 
     const dimP1: Point2D = {
-      x: refOrigin.x + nx * visualOffsetM,
-      y: refOrigin.y + ny * visualOffsetM,
+      x: refOrigin.x + nx * signedOffsetM,
+      y: refOrigin.y + ny * signedOffsetM,
     };
     const dimP2: Point2D = {
-      x: targetOrigin.x + nx * visualOffsetM,
-      y: targetOrigin.y + ny * visualOffsetM,
+      x: targetOrigin.x + nx * signedOffsetM,
+      y: targetOrigin.y + ny * signedOffsetM,
     };
 
     const refGripWorld: Point2D | undefined =
-      interactive && sCfg.cornerHalf > 0.001
+      interactive && sCfg.bound.halfThick > 0.001
         ? {
-            x: refOrigin.x + nx * (visualOffsetM * 0.55),
-            y: refOrigin.y + ny * (visualOffsetM * 0.55),
+            x: refOrigin.x + nx * (signedOffsetM * 0.55),
+            y: refOrigin.y + ny * (signedOffsetM * 0.55),
           }
         : undefined;
 
     const targetGripWorld: Point2D | undefined = interactive
       ? {
-          x: targetOrigin.x + nx * (visualOffsetM * 0.55),
-          y: targetOrigin.y + ny * (visualOffsetM * 0.55),
+          x: targetOrigin.x + nx * (signedOffsetM * 0.55),
+          y: targetOrigin.y + ny * (signedOffsetM * 0.55),
         }
       : undefined;
 
@@ -701,7 +904,11 @@ export function computeApertureTempDimensions(
       apertureSide: sCfg.side,
       permanentStart: refOrigin,
       permanentEnd: targetOrigin,
-      permanentOffset: visualOffsetM,
+      permanentOffset: signedOffsetM,
+      permanentStartRef: sCfg.bound.refWall
+        ? captureDimensionReference(refOrigin, null, [sCfg.bound.refWall])
+        : undefined,
+      flipSideButtonWorld: results.length === 0 ? flipButtonWorld : undefined,
     });
   }
 

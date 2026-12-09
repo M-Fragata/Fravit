@@ -11,6 +11,7 @@ export interface InfiniteGridHandle {
     zoom: number;
     is3D: boolean;
     visible: boolean;
+    lightTheme?: boolean;
     orbitRadius?: number;
     boundsHalfX?: number;
     boundsHalfY?: number;
@@ -32,6 +33,7 @@ const FRAGMENT_SHADER = /* glsl */ `
 
   uniform float uZoom;
   uniform float uIs3D;
+  uniform float uLightTheme;
   uniform vec2 uCenter;
   uniform float uFadeStart;
   uniform float uFadeEnd;
@@ -51,13 +53,13 @@ const FRAGMENT_SHADER = /* glsl */ `
     // Respeita o limite proporcional da prancheta/grid (sem sobra fora das bordas)
     if (abs(p.x) > uBoundsHalf.x + 0.05 || abs(p.y) > uBoundsHalf.y + 0.05) discard;
 
-    // Paleta azul-ardósia técnica harmonizada com o fundo #090d14 do Fravit
-    vec3 colSub = vec3(0.095, 0.145, 0.225);
-    vec3 col1m  = vec3(0.115, 0.175, 0.275);
-    vec3 col5m  = vec3(0.165, 0.245, 0.375);
-    vec3 col10m = vec3(0.210, 0.310, 0.455);
-    vec3 col50m = vec3(0.255, 0.380, 0.560);
-    vec3 colBorder = vec3(0.220, 0.550, 0.850);
+    // Paleta adaptativa: Dark CAD (#090d14) ou Modo Papel Revit (#ffffff ultra-sutil)
+    vec3 colSub = mix(vec3(0.095, 0.145, 0.225), vec3(0.86, 0.89, 0.93), uLightTheme);
+    vec3 col1m  = mix(vec3(0.115, 0.175, 0.275), vec3(0.81, 0.85, 0.90), uLightTheme);
+    vec3 col5m  = mix(vec3(0.165, 0.245, 0.375), vec3(0.73, 0.78, 0.84), uLightTheme);
+    vec3 col10m = mix(vec3(0.210, 0.310, 0.455), vec3(0.65, 0.71, 0.78), uLightTheme);
+    vec3 col50m = mix(vec3(0.255, 0.380, 0.560), vec3(0.58, 0.64, 0.72), uLightTheme);
+    vec3 colBorder = mix(vec3(0.220, 0.550, 0.850), vec3(0.72, 0.77, 0.84), uLightTheme);
 
     vec3 finalColor = vec3(0.0);
     float finalAlpha = 0.0;
@@ -144,6 +146,10 @@ const FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
+    if (uLightTheme > 0.5) {
+      finalAlpha *= 0.34;
+    }
+
     if (finalAlpha <= 0.005) discard;
     gl_FragColor = vec4(finalColor, finalAlpha);
   }
@@ -158,6 +164,7 @@ export function createInfiniteGrid(): InfiniteGridHandle {
   const uniforms = {
     uZoom: { value: 60.0 },
     uIs3D: { value: 0.0 },
+    uLightTheme: { value: 0.0 },
     uCenter: { value: new THREE.Vector2(0, 0) },
     uFadeStart: { value: 35.0 },
     uFadeEnd: { value: 130.0 },
@@ -180,12 +187,13 @@ export function createInfiniteGrid(): InfiniteGridHandle {
 
   return {
     mesh,
-    update: ({ centerX, centerY, zoom, is3D, visible, orbitRadius, boundsHalfX, boundsHalfY }) => {
+    update: ({ centerX, centerY, zoom, is3D, visible, lightTheme, orbitRadius, boundsHalfX, boundsHalfY }) => {
       mesh.visible = visible;
       if (!visible) return;
 
       uniforms.uZoom.value = zoom;
       uniforms.uIs3D.value = is3D ? 1.0 : 0.0;
+      uniforms.uLightTheme.value = lightTheme ? 1.0 : 0.0;
       uniforms.uCenter.value.set(centerX, centerY);
       uniforms.uBoundsHalf.value.set(
         boundsHalfX ?? WORLD_GRID_HALF,

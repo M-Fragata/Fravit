@@ -233,11 +233,11 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           ctx.save();
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillStyle = '#f8fafc';
+          ctx.fillStyle = secIsMono ? '#0f172a' : '#f8fafc';
           ctx.font = `700 ${titleFs}px "Inter", sans-serif`;
           ctx.fillText(title, sc.x, sc.y - lineGap * 0.45);
 
-          ctx.fillStyle = secIsMono ? '#cbd5e1' : '#4ade80';
+          ctx.fillStyle = secIsMono ? '#475569' : '#4ade80';
           ctx.font = `700 ${areaFs}px "JetBrains Mono", monospace`;
           ctx.fillText(areaStr, sc.x, sc.y + lineGap * 0.5);
           ctx.restore();
@@ -252,6 +252,7 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           selected: selectedElementIds.includes(sp.id),
           label: sp.label,
           pxPerMm,
+          paperMode: secIsMono,
         });
       });
 
@@ -281,8 +282,8 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
 
         drawRevitDimension(ctx, p1Screen, p2Screen, sc1, sc2, len, {
           pxPerMm,
-          color: isSelected ? '#f59e0b' : secIsMono ? '#e2e8f0' : '#38bdf8',
-          textColor: isSelected ? '#f59e0b' : '#f8fafc',
+          color: isSelected ? (secIsMono ? '#0284c7' : '#f59e0b') : secIsMono ? '#0f172a' : '#38bdf8',
+          textColor: isSelected ? (secIsMono ? '#0284c7' : '#f59e0b') : secIsMono ? '#0f172a' : '#f8fafc',
           staggerIndex: dimIdx,
         });
       });
@@ -295,6 +296,7 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
           selected: true,
           alpha: 0.85,
           pxPerMm,
+          paperMode: secIsMono,
         });
       }
 
@@ -376,6 +378,8 @@ export const SectionOverlay: React.FC<SectionOverlayProps> = ({
 
           drawRevitDimension(ctx, s1, s2, sc1, sc2, len, {
             pxPerMm,
+            color: secIsMono ? '#0284c7' : '#38bdf8',
+            textColor: secIsMono ? '#0f172a' : '#f8fafc',
             extraNote: 'Clique para fixar posição da cota',
           });
         }

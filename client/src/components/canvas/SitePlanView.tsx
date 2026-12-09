@@ -11,10 +11,25 @@ import {
   getViewVisibilityKey,
   countHiddenInView,
   isElementHiddenInView,
+  resolveViewSettings,
 } from '../../cad-core/geometry/viewDisplay';
 import { computeElementsCentroid } from '../../cad-core/geometry/modifyTransforms';
+import {
+  cycleHitCandidateIndex,
+  distToSegment2D,
+  isPointInPolygon2D,
+} from '../../cad-core/geometry/selectionHitTest';
 import { ContextMenu, type ContextMenuState } from './ContextMenu';
-import type { Point2D, DimensionElement } from '../../cad-core/types';
+import type { Point2D, DimensionElement, VisualStyle } from '../../cad-core/types';
+
+type SiteHoverCandidate =
+  | { key: string; kind: 'auto_dim'; lotId: string; dimKey: string; dim: SitePlanAutoDim; label: string }
+  | { key: string; kind: 'manual_dim'; id: string; dim: DimensionElement; label: string }
+  | { key: string; kind: 'block'; id: string; label: string }
+  | { key: string; kind: 'north'; id: string; label: string }
+  | { key: string; kind: 'text'; id: string; label: string }
+  | { key: string; kind: 'roof'; id: string; label: string }
+  | { key: string; kind: 'lot'; id: string; label: string };
 
 type SiteDragState =
   | {
@@ -71,12 +86,16 @@ export const SitePlanView: React.FC = () => {
     activeTool,
     selectedElementIds,
     defaults,
+    viewSettings,
     viewVisibility,
     revealHiddenMode,
   } = useBIM();
   const containerRef = useRef<HTMLDivElement>(null);
   const siteVisKey = getViewVisibilityKey('sitePlan');
   const hiddenCount = countHiddenInView(siteVisKey, viewVisibility);
+  const siteViewCfg = resolveViewSettings(viewSettings, 'sitePlan');
+  const isPaper = siteViewCfg.visualStyle === 'hiddenLine';
+  const isWire = siteViewCfg.visualStyle === 'wireframe';
 
   const siteData = useMemo(
     () => computeSitePlanData(elements, levels, viewVisibility, revealHiddenMode),
@@ -109,6 +128,135 @@ export const SitePlanView: React.FC = () => {
   const [selectedAutoDim, setSelectedAutoDim] = useState<{ lotId: string; key: string } | null>(null);
   const [dragState, setDragState] = useState<SiteDragState | null>(null);
   const dragStateRef = useRef<SiteDragState | null>(null);
+  const [hoveredCandidates, setHoveredCandidates] = useState<SiteHoverCandidate[]>([]);
+  const [hoveredTabIdx, setHoveredTabIdx] = useState<number>(0);
+  const [hoverScreenPos, setHoverScreenPos] = useState<{ x: number; y: number } | null>(null);
+  const hoveredCandidatesRef = useRef<SiteHoverCandidate[]>([]);
+
+  const activeHover: SiteHoverCandidate | null =
+    hoveredCandidates.length > 0
+      ? hoveredCandidates[Math.min(hoveredTabIdx, hoveredCandidates.length - 1)]
+      : null;
+
+  const collectSiteCandidates = useCallback(
+    (w: Point2D): SiteHoverCandidate[] => {
+      const list: SiteHoverCandidate[] = [];
+      const tolM = Math.max(0.25, 10 / Math.max(zoomRef.current, 5));
+
+      // 1. Cotas manuais
+      for (const dim of siteData.manualDimensions) {
+        const dx = dim.end.x - dim.start.x;
+        const dy = dim.end.y - dim.start.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 0.05) continue;
+        const nx = -dy / len;
+        const ny = dx / len;
+        const c1 = { x: dim.start.x + nx * dim.offset, y: dim.start.y + ny * dim.offset };
+        const c2 = { x: dim.end.x + nx * dim.offset, y: dim.end.y + ny * dim.offset };
+        if (distToSegment2D(w, c1, c2) <= tolM) {
+          list.push({
+            key: `manual_dim:${dim.id}`,
+            kind: 'manual_dim',
+            id: dim.id,
+            dim,
+            label: `Cota Manual (${len.toFixed(2)}m)`,
+          });
+        }
+      }
+
+      // 2. Cotas automáticas (divisas + recuos)
+      for (const ad of siteData.autoDimensions) {
+        const dx = ad.end.x - ad.start.x;
+        const dy = ad.end.y - ad.start.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 0.05) continue;
+        const nx = -dy / len;
+        const ny = dx / len;
+        const c1 = { x: ad.start.x + nx * ad.offset, y: ad.start.y + ny * ad.offset };
+        const c2 = { x: ad.end.x + nx * ad.offset, y: ad.end.y + ny * ad.offset };
+        if (distToSegment2D(w, c1, c2) <= tolM) {
+          list.push({
+            key: `auto_dim:${ad.lotId}:${ad.key}`,
+            kind: 'auto_dim',
+            lotId: ad.lotId,
+            dimKey: ad.key,
+            dim: ad,
+            label: `${ad.kind === 'lotEdge' ? 'Cota Divisa' : 'Recuo'} (${len.toFixed(2)}m)`,
+          });
+        }
+      }
+
+      // 3. Blocos de infraestrutura (Fossa, Filtro, Sumidouro, Caixa d'Água)
+      for (const b of siteData.infraBlocks) {
+        const r = Math.max(0.55, b.width / 2 + tolM * 0.4);
+        if (Math.hypot(w.x - b.position.x, w.y - b.position.y) <= r) {
+          const cat = getBlockCatalogItem(b.blockType);
+          list.push({
+            key: `block:${b.id}`,
+            kind: 'block',
+            id: b.id,
+            label: b.label || cat.name,
+          });
+        }
+      }
+
+      // 4. Rosa dos Ventos
+      if (siteData.northArrow.id) {
+        if (
+          Math.hypot(w.x - siteData.northArrow.position.x, w.y - siteData.northArrow.position.y) <=
+          Math.max(0.85, 0.7 * siteData.northArrow.scale + tolM * 0.5)
+        ) {
+          list.push({
+            key: `north:${siteData.northArrow.id}`,
+            kind: 'north',
+            id: siteData.northArrow.id,
+            label: 'Rosa dos Ventos (Norte)',
+          });
+        }
+      }
+
+      // 5. Textos Livres
+      for (const tn of siteData.siteTextNotes) {
+        if (Math.hypot(w.x - tn.position.x, w.y - tn.position.y) <= Math.max(0.75, tolM * 2)) {
+          list.push({
+            key: `text:${tn.id}`,
+            kind: 'text',
+            id: tn.id,
+            label: `Texto: "${(tn.text || '').slice(0, 20)}"`,
+          });
+        }
+      }
+
+      // 6. Coberturas / Telhados (de cima para baixo)
+      for (let ri = siteData.roofOverlays.length - 1; ri >= 0; ri--) {
+        const { id, overlay } = siteData.roofOverlays[ri];
+        if (isPointInPolygon2D(w, overlay.eavesPolygon)) {
+          const rf = elements.roofs.find((r) => r.id === id);
+          list.push({
+            key: `roof:${id}`,
+            kind: 'roof',
+            id,
+            label: rf?.typeName || `Telhado (${rf?.pitch ?? 30}%)`,
+          });
+        }
+      }
+
+      // 7. Terreno / Lote
+      for (const lot of siteData.lots) {
+        if (isPointInPolygon2D(w, lot.polygon)) {
+          list.push({
+            key: `lot:${lot.id}`,
+            kind: 'lot',
+            id: lot.id,
+            label: lot.streetName ? `Lote (${lot.streetName})` : 'Terreno / Lote',
+          });
+        }
+      }
+
+      return list;
+    },
+    [siteData, elements.roofs]
+  );
 
   const fitView = useCallback(() => {
     const el = containerRef.current;
@@ -261,6 +409,17 @@ export const SitePlanView: React.FC = () => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
+      if (e.key === 'Tab' && activeTool === 'select') {
+        const list = hoveredCandidatesRef.current;
+        if (list.length > 0) {
+          e.preventDefault();
+          if (list.length > 1) {
+            setHoveredTabIdx((prev) => cycleHitCandidateIndex(prev, list.length, e.shiftKey));
+          }
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (dimP1 || dimP2) {
           setDimP1(null);
@@ -318,6 +477,7 @@ export const SitePlanView: React.FC = () => {
     options: {
       color: string;
       isSelected?: boolean;
+      isHovered?: boolean;
       isPreview?: boolean;
       onPointerDown?: (e: React.PointerEvent) => void;
     }
@@ -341,7 +501,15 @@ export const SitePlanView: React.FC = () => {
     const extUx = hasExt ? extDx / extLen : -(c2.sy - c1.sy) / (Math.hypot(c2.sx - c1.sx, c2.sy - c1.sy) || 1);
     const extUy = hasExt ? extDy / extLen : (c2.sx - c1.sx) / (Math.hypot(c2.sx - c1.sx, c2.sy - c1.sy) || 1);
 
-    const strokeColor = options.isSelected ? '#38bdf8' : options.color;
+    const strokeColor = options.isSelected
+      ? isPaper
+        ? '#0284c7'
+        : '#38bdf8'
+      : options.isHovered
+        ? isPaper
+          ? '#0284c7'
+          : '#7dd3fc'
+        : options.color;
     const dimFs = PAPER_MM_SPEC.dimFont * pxPerMm;
     const tickPx = PAPER_MM_SPEC.dimTick * pxPerMm;
     const extOver = PAPER_MM_SPEC.dimExtOvershoot * pxPerMm;
@@ -406,7 +574,7 @@ export const SitePlanView: React.FC = () => {
           x2={c2.sx + mainUx * overPx}
           y2={c2.sy + mainUy * overPx}
           stroke={strokeColor}
-          strokeWidth={options.isSelected ? lineW * 1.6 : lineW}
+          strokeWidth={options.isSelected ? lineW * 1.6 : options.isHovered ? lineW * 1.35 : lineW}
           strokeDasharray={options.isPreview ? '4,3' : undefined}
         />
 
@@ -461,7 +629,7 @@ export const SitePlanView: React.FC = () => {
             dominantBaseline="central"
             fontSize={dimFs}
             fontWeight="700"
-            fill={options.isSelected ? '#7dd3fc' : strokeColor}
+            fill={options.isSelected ? (isPaper ? '#0284c7' : '#7dd3fc') : strokeColor}
             fontFamily="JetBrains Mono, monospace"
           >
             {labelStr}
@@ -712,8 +880,29 @@ export const SitePlanView: React.FC = () => {
     if (activeTool === 'dimension' || activeTool === 'block' || activeTool === 'northArrow' || activeTool === 'textNote') {
       const snap = computeSiteSnap(raw, dimP1, e.shiftKey);
       setSnappedPt(snap.point);
-    } else if (snappedPt) {
-      setSnappedPt(null);
+      if (hoveredCandidatesRef.current.length > 0) {
+        hoveredCandidatesRef.current = [];
+        setHoveredCandidates([]);
+        setHoveredTabIdx(0);
+      }
+    } else {
+      if (snappedPt) setSnappedPt(null);
+      if (activeTool === 'select') {
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (rect) {
+          setHoverScreenPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+        }
+        const nextList = collectSiteCandidates(raw);
+        const prevList = hoveredCandidatesRef.current;
+        const sameStack =
+          prevList.length === nextList.length &&
+          prevList.every((c, idx) => c.key === nextList[idx].key);
+        if (!sameStack) {
+          hoveredCandidatesRef.current = nextList;
+          setHoveredCandidates(nextList);
+          setHoveredTabIdx(0);
+        }
+      }
     }
   };
 
@@ -828,12 +1017,25 @@ export const SitePlanView: React.FC = () => {
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={handleCanvasPointerMove}
       onPointerUp={handleCanvasPointerUp}
+      onPointerLeave={() => {
+        if (hoveredCandidatesRef.current.length > 0) {
+          hoveredCandidatesRef.current = [];
+          setHoveredCandidates([]);
+          setHoveredTabIdx(0);
+        }
+        setHoverScreenPos(null);
+      }}
       style={{
         width: '100%',
         height: '100%',
         position: 'relative',
         overflow: 'hidden',
-        background: '#0b1120',
+        backgroundColor: isPaper ? '#ffffff' : '#0b1120',
+        backgroundImage: isPaper
+          ? 'linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px)'
+          : undefined,
+        backgroundSize: isPaper ? `${Math.max(16, zoom)}px ${Math.max(16, zoom)}px` : undefined,
+        backgroundPosition: isPaper ? `${pan.x}px ${pan.y}px` : undefined,
         userSelect: 'none',
         cursor: dragState ? 'grabbing' : activeTool === 'select' ? 'default' : 'crosshair',
       }}
@@ -995,7 +1197,27 @@ export const SitePlanView: React.FC = () => {
           + Novo Terreno
         </button>
 
-        <div style={{ display: 'flex', gap: 3 }}>
+        <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
+          <select
+            value={siteViewCfg.visualStyle}
+            onChange={(e) => bimStore.setViewVisualStyle('sitePlan', undefined, e.target.value as VisualStyle)}
+            title="Estilo Visual da Situação e Cobertura (Modo Papel Revit / CAD Escuro)"
+            style={{
+              background: 'rgba(30, 41, 59, 0.9)',
+              border: '1px solid var(--border-color)',
+              color: '#e2e8f0',
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '2px 6px',
+              borderRadius: 4,
+              cursor: 'pointer',
+              marginRight: 4,
+            }}
+          >
+            <option value="hiddenLine">Papel (P&amp;B)</option>
+            <option value="consistentColors">CAD Escuro</option>
+            <option value="wireframe">Arame</option>
+          </select>
           <button
             onClick={() => {
               const nz = Math.max(5, zoomRef.current / 1.2);
@@ -1113,10 +1335,82 @@ export const SitePlanView: React.FC = () => {
         const outerLabelOffPx = (maxEdgeOffM + 1.25) * zoom;
 
         return (
-          <svg style={{ width: '100%', height: '100%', display: 'block' }}>
+          <svg
+            style={{ width: '100%', height: '100%', display: 'block' }}
+            onPointerDownCapture={(e) => {
+              // Se o usuário ciclou com Tab para um elemento abaixo, o clique seleciona/arrasta exatamente ele!
+              if (e.button !== 0 || activeTool !== 'select' || hoveredTabIdx <= 0 || !activeHover) return;
+              e.stopPropagation();
+              const w = screenToWorld(e.clientX, e.clientY);
+              if (activeHover.kind === 'auto_dim') {
+                bimStore.clearSelection();
+                setSelectedAutoDim({ lotId: activeHover.lotId, key: activeHover.dimKey });
+                startDrag({
+                  mode: 'drag_auto_dim',
+                  lotId: activeHover.lotId,
+                  key: activeHover.dimKey,
+                  start: activeHover.dim.start,
+                  end: activeHover.dim.end,
+                  initialOffset: activeHover.dim.offset,
+                  currentOffset: activeHover.dim.offset,
+                });
+              } else if (activeHover.kind === 'manual_dim') {
+                setSelectedAutoDim(null);
+                bimStore.setSelectedElementIds([activeHover.id]);
+                startDrag({
+                  mode: 'drag_manual_dim',
+                  dimId: activeHover.id,
+                  start: activeHover.dim.start,
+                  end: activeHover.dim.end,
+                  initialOffset: activeHover.dim.offset,
+                  currentOffset: activeHover.dim.offset,
+                });
+              } else if (activeHover.kind === 'block') {
+                const blk = siteData.infraBlocks.find((b) => b.id === activeHover.id);
+                setSelectedAutoDim(null);
+                bimStore.setSelectedElementIds([activeHover.id]);
+                if (blk) {
+                  startDrag({
+                    mode: 'drag_block',
+                    elementId: blk.id,
+                    startWorld: w,
+                    initialPos: { ...blk.position },
+                    currentPos: { ...blk.position },
+                  });
+                }
+              } else if (activeHover.kind === 'north') {
+                setSelectedAutoDim(null);
+                bimStore.setSelectedElementIds([activeHover.id]);
+                startDrag({
+                  mode: 'drag_north',
+                  elementId: activeHover.id,
+                  startWorld: w,
+                  initialPos: { ...siteData.northArrow.position },
+                  currentPos: { ...siteData.northArrow.position },
+                });
+              } else if (activeHover.kind === 'text') {
+                const tn = siteData.siteTextNotes.find((t) => t.id === activeHover.id);
+                setSelectedAutoDim(null);
+                bimStore.setSelectedElementIds([activeHover.id]);
+                if (tn) {
+                  startDrag({
+                    mode: 'drag_text',
+                    elementId: tn.id,
+                    startWorld: w,
+                    initialPos: { ...tn.position },
+                    currentPos: { ...tn.position },
+                  });
+                }
+              } else {
+                setSelectedAutoDim(null);
+                bimStore.setSelectedElementIds([activeHover.id]);
+              }
+            }}
+          >
             {/* Terrenos / Divisas (clicável para editar nome da rua e vizinhos no Painel de Propriedades) */}
             {siteData.lots.map((lot) => {
               const isLotSel = selectedElementIds.includes(lot.id);
+              const isLotHover = !isLotSel && activeHover?.kind === 'lot' && activeHover.id === lot.id;
               const pts = lot.polygon.map((p) => {
                 const s = toScreen(p.x, p.y);
                 return `${s.sx},${s.sy}`;
@@ -1140,9 +1434,31 @@ export const SitePlanView: React.FC = () => {
                 <g key={lot.id}>
                   <polygon
                     points={pts.join(' ')}
-                    fill={isLotSel ? 'rgba(56, 189, 248, 0.1)' : 'rgba(16, 185, 129, 0.06)'}
-                    stroke={isLotSel ? '#38bdf8' : '#10b981'}
-                    strokeWidth={Math.max(0.9, (isLotSel ? 0.65 : 0.45) * pxPerMm)}
+                    fill={
+                      isWire
+                        ? 'none'
+                        : isPaper
+                          ? isLotSel
+                            ? 'rgba(2, 132, 199, 0.08)'
+                            : isLotHover
+                              ? 'rgba(2, 132, 199, 0.04)'
+                              : '#ffffff'
+                          : isLotSel
+                            ? 'rgba(56, 189, 248, 0.1)'
+                            : isLotHover
+                              ? 'rgba(56, 189, 248, 0.07)'
+                              : 'rgba(16, 185, 129, 0.06)'
+                    }
+                    stroke={
+                      isLotSel || isLotHover
+                        ? isPaper
+                          ? '#0284c7'
+                          : '#38bdf8'
+                        : isPaper
+                          ? '#0f172a'
+                          : '#10b981'
+                    }
+                    strokeWidth={Math.max(0.9, (isLotSel ? 0.65 : isLotHover ? 0.56 : 0.45) * pxPerMm)}
                     strokeDasharray={`${3.2 * pxPerMm},${1.4 * pxPerMm},${0.6 * pxPerMm},${1.4 * pxPerMm}`}
                     style={{ cursor: activeTool === 'select' ? 'pointer' : undefined }}
                     onPointerDown={(e) => {
@@ -1160,7 +1476,7 @@ export const SitePlanView: React.FC = () => {
                       dominantBaseline="central"
                       fontSize={streetFs}
                       fontWeight="bold"
-                      fill="#e2e8f0"
+                      fill={isPaper ? '#0f172a' : '#e2e8f0'}
                     >
                       {lot.streetName.toUpperCase()}
                     </text>
@@ -1172,7 +1488,7 @@ export const SitePlanView: React.FC = () => {
                       textAnchor="end"
                       dominantBaseline="central"
                       fontSize={neighborFs}
-                      fill="#94a3b8"
+                      fill={isPaper ? '#475569' : '#94a3b8'}
                       fontWeight="600"
                     >
                       {lot.leftNeighbor}
@@ -1185,7 +1501,7 @@ export const SitePlanView: React.FC = () => {
                       textAnchor="start"
                       dominantBaseline="central"
                       fontSize={neighborFs}
-                      fill="#94a3b8"
+                      fill={isPaper ? '#475569' : '#94a3b8'}
                       fontWeight="600"
                     >
                       {lot.rightNeighbor}
@@ -1216,6 +1532,7 @@ export const SitePlanView: React.FC = () => {
             {/* Coberturas / Telhados com cumeeiras, espigões e triângulos % (clicável para editar no Painel de Propriedades) */}
             {siteData.roofOverlays.map(({ id, overlay }) => {
               const isRoofSel = selectedElementIds.includes(id);
+              const isRoofHover = !isRoofSel && activeHover?.kind === 'roof' && activeHover.id === id;
               return (
                 <g
                   key={id}
@@ -1234,9 +1551,31 @@ export const SitePlanView: React.FC = () => {
                         return `${s.sx},${s.sy}`;
                       })
                       .join(' ')}
-                    fill={isRoofSel ? 'rgba(56, 189, 248, 0.24)' : 'rgba(13, 32, 54, 0.86)'}
-                    stroke={isRoofSel ? '#7dd3fc' : '#38bdf8'}
-                    strokeWidth={Math.max(0.8, (isRoofSel ? 0.6 : 0.4) * pxPerMm)}
+                    fill={
+                      isWire
+                        ? 'none'
+                        : isPaper
+                          ? isRoofSel
+                            ? 'rgba(2, 132, 199, 0.14)'
+                            : isRoofHover
+                              ? 'rgba(2, 132, 199, 0.07)'
+                              : '#f8fafc'
+                          : isRoofSel
+                            ? 'rgba(56, 189, 248, 0.24)'
+                            : isRoofHover
+                              ? 'rgba(56, 189, 248, 0.14)'
+                              : 'rgba(13, 32, 54, 0.86)'
+                    }
+                    stroke={
+                      isPaper
+                        ? isRoofSel || isRoofHover
+                          ? '#0284c7'
+                          : '#0f172a'
+                        : isRoofSel || isRoofHover
+                          ? '#7dd3fc'
+                          : '#38bdf8'
+                    }
+                    strokeWidth={Math.max(0.8, (isRoofSel ? 0.6 : isRoofHover ? 0.52 : 0.4) * pxPerMm)}
                   />
                   {[...overlay.ridgeLines, ...overlay.hipLines].map((ln, li) => {
                     const a = toScreen(ln.start.x, ln.start.y);
@@ -1248,7 +1587,7 @@ export const SitePlanView: React.FC = () => {
                         y1={a.sy}
                         x2={b.sx}
                         y2={b.sy}
-                        stroke="#7dd3fc"
+                        stroke={isPaper ? '#0f172a' : '#7dd3fc'}
                         strokeWidth={Math.max(0.6, 0.28 * pxPerMm)}
                       />
                     );
@@ -1261,7 +1600,10 @@ export const SitePlanView: React.FC = () => {
                     const [tip, b1, b2] = sym.triangle;
                     return (
                       <g key={ai}>
-                        <polygon points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`} fill="#f59e0b" />
+                        <polygon
+                          points={`${tip.x},${tip.y} ${b1.x},${b1.y} ${b2.x},${b2.y}`}
+                          fill={isPaper ? '#0f172a' : '#f59e0b'}
+                        />
                         {sym.fontSizeMm >= 2.2 && (
                           <text
                             transform={`translate(${sym.textPos.x}, ${sym.textPos.y}) rotate(${sym.svgRotateDeg})`}
@@ -1269,7 +1611,7 @@ export const SitePlanView: React.FC = () => {
                             dominantBaseline="central"
                             fontSize={sym.fontSizeMm}
                             fontWeight="700"
-                            fill="#fbbf24"
+                            fill={isPaper ? '#0f172a' : '#fbbf24'}
                           >
                             {sym.label}
                           </text>
@@ -1286,6 +1628,7 @@ export const SitePlanView: React.FC = () => {
               const isDragging = dragState?.mode === 'drag_block' && dragState.elementId === b.id;
               const pos = isDragging ? dragState.currentPos : b.position;
               const isSel = selectedElementIds.includes(b.id);
+              const isBlkHover = !isSel && activeHover?.kind === 'block' && activeHover.id === b.id;
               const c = toScreen(pos.x, pos.y);
               const r = Math.max(1.4 * pxPerMm, (b.width / 2) * zoom);
               const cat = getBlockCatalogItem(b.blockType);
@@ -1323,34 +1666,46 @@ export const SitePlanView: React.FC = () => {
                     fill={
                       isElementHiddenInView(b.id, siteVisKey, viewVisibility)
                         ? 'rgba(236, 72, 153, 0.28)'
-                        : isSel
-                          ? 'rgba(56, 189, 248, 0.25)'
-                          : 'rgba(15, 23, 42, 0.88)'
+                        : isSel || isBlkHover
+                          ? isPaper
+                            ? isSel
+                              ? 'rgba(2, 132, 199, 0.14)'
+                              : 'rgba(2, 132, 199, 0.08)'
+                            : isSel
+                              ? 'rgba(56, 189, 248, 0.25)'
+                              : 'rgba(56, 189, 248, 0.14)'
+                          : isPaper
+                            ? '#ffffff'
+                            : 'rgba(15, 23, 42, 0.88)'
                     }
                     stroke={
                       isElementHiddenInView(b.id, siteVisKey, viewVisibility)
                         ? '#ec4899'
-                        : isSel
-                          ? '#38bdf8'
-                          : b.blockType === 'water_tank'
-                            ? '#38bdf8'
-                            : '#f59e0b'
+                        : isSel || isBlkHover
+                          ? isPaper
+                            ? '#0284c7'
+                            : '#38bdf8'
+                          : isPaper
+                            ? '#0f172a'
+                            : b.blockType === 'water_tank'
+                              ? '#38bdf8'
+                              : '#f59e0b'
                     }
-                    strokeWidth={Math.max(0.7, (isSel ? 0.48 : 0.3) * pxPerMm)}
+                    strokeWidth={Math.max(0.7, (isSel ? 0.48 : isBlkHover ? 0.42 : 0.3) * pxPerMm)}
                     strokeDasharray={b.blockType === 'water_tank' ? `${1.1 * pxPerMm},${0.7 * pxPerMm}` : undefined}
                   />
                   {fs >= 2.0 &&
                     (isTwoLine ? (
                       <>
-                        <text textAnchor="middle" dominantBaseline="central" y={-fs * 0.52} fontSize={fs} fontWeight="bold" fill="#f8fafc">
+                        <text textAnchor="middle" dominantBaseline="central" y={-fs * 0.52} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
                           {parts[0]}
                         </text>
-                        <text textAnchor="middle" dominantBaseline="central" y={fs * 0.55} fontSize={fs} fontWeight="bold" fill="#f8fafc">
+                        <text textAnchor="middle" dominantBaseline="central" y={fs * 0.55} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
                           {parts[1]}
                         </text>
                       </>
                     ) : (
-                      <text textAnchor="middle" dominantBaseline="central" y={0} fontSize={fs} fontWeight="bold" fill="#f8fafc">
+                      <text textAnchor="middle" dominantBaseline="central" y={0} fontSize={fs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
                         {rawTag}
                       </text>
                     ))}
@@ -1364,6 +1719,11 @@ export const SitePlanView: React.FC = () => {
                 dragState?.mode === 'drag_auto_dim' && dragState.lotId === ad.lotId && dragState.key === ad.key;
               const effOffset = isDragging ? dragState.currentOffset : ad.offset;
               const isSel = selectedAutoDim?.lotId === ad.lotId && selectedAutoDim?.key === ad.key;
+              const isHover =
+                !isSel &&
+                activeHover?.kind === 'auto_dim' &&
+                activeHover.lotId === ad.lotId &&
+                activeHover.dimKey === ad.key;
               return renderSiteDimension(
                 `auto-${ad.lotId}-${ad.key}`,
                 ad.start,
@@ -1372,8 +1732,9 @@ export const SitePlanView: React.FC = () => {
                 pxPerMm,
                 idx,
                 {
-                  color: ad.kind === 'lotEdge' ? '#34d399' : '#38bdf8',
+                  color: isPaper ? '#0f172a' : ad.kind === 'lotEdge' ? '#34d399' : '#38bdf8',
                   isSelected: isSel,
+                  isHovered: isHover,
                   onPointerDown: (e) => {
                     if (e.button !== 0 || activeTool !== 'select') return;
                     e.stopPropagation();
@@ -1399,6 +1760,7 @@ export const SitePlanView: React.FC = () => {
               const isDragging = dragState?.mode === 'drag_manual_dim' && dragState.dimId === dim.id;
               const effOffset = isDragging ? dragState.currentOffset : dim.offset;
               const isSel = selectedElementIds.includes(dim.id);
+              const isHover = !isSel && activeHover?.kind === 'manual_dim' && activeHover.id === dim.id;
               return renderSiteDimension(
                 dim.id,
                 dim.start,
@@ -1407,8 +1769,9 @@ export const SitePlanView: React.FC = () => {
                 pxPerMm,
                 siteData.autoDimensions.length + idx,
                 {
-                  color: '#f8fafc',
+                  color: isPaper ? '#0f172a' : '#f8fafc',
                   isSelected: isSel,
+                  isHovered: isHover,
                   onPointerDown: (e) => {
                     if (e.button !== 0 || activeTool !== 'select') return;
                     e.stopPropagation();
@@ -1462,6 +1825,7 @@ export const SitePlanView: React.FC = () => {
               const isDragging = dragState?.mode === 'drag_text' && dragState.elementId === tn.id;
               const pos = isDragging ? dragState.currentPos : tn.position;
               const isSel = selectedElementIds.includes(tn.id);
+              const isTnHover = !isSel && activeHover?.kind === 'text' && activeHover.id === tn.id;
               const sc = toScreen(pos.x, pos.y);
               const fs = PAPER_MM_SPEC.textNoteBaseFont * ((tn.fontSize || 12) / 12) * pxPerMm;
               if (fs < 2.0) return null;
@@ -1474,7 +1838,7 @@ export const SitePlanView: React.FC = () => {
                   dominantBaseline="central"
                   fontSize={fs}
                   fontWeight="700"
-                  fill={isSel ? '#38bdf8' : '#e2e8f0'}
+                  fill={isSel || isTnHover ? (isPaper ? '#0284c7' : '#38bdf8') : isPaper ? '#0f172a' : '#e2e8f0'}
                   style={{ cursor: activeTool === 'select' ? 'grab' : undefined }}
                   onPointerDown={(e) => {
                     if (e.button !== 0 || activeTool !== 'select') return;
@@ -1503,6 +1867,7 @@ export const SitePlanView: React.FC = () => {
               const isDragging = Boolean(na.id && dragState?.mode === 'drag_north' && dragState.elementId === na.id);
               const pos = isDragging && dragState?.mode === 'drag_north' ? dragState.currentPos : na.position;
               const isSel = Boolean(na.id && selectedElementIds.includes(na.id));
+              const isNaHover = Boolean(na.id && !isSel && activeHover?.kind === 'north' && activeHover.id === na.id);
               const sc = toScreen(pos.x, pos.y);
               const r = PAPER_MM_SPEC.siteNorthRadius * na.scale * pxPerMm;
               return (
@@ -1529,14 +1894,27 @@ export const SitePlanView: React.FC = () => {
                     cx={0}
                     cy={0}
                     r={r}
-                    fill={isSel ? 'rgba(56, 189, 248, 0.22)' : 'rgba(15,23,42,0.9)'}
-                    stroke={isSel ? '#38bdf8' : '#e2e8f0'}
-                    strokeWidth={Math.max(0.6, (isSel ? 0.45 : 0.28) * pxPerMm)}
+                    fill={
+                      isSel || isNaHover
+                        ? isPaper
+                          ? 'rgba(2, 132, 199, 0.14)'
+                          : 'rgba(56, 189, 248, 0.22)'
+                        : isPaper
+                          ? '#ffffff'
+                          : 'rgba(15,23,42,0.9)'
+                    }
+                    stroke={isSel || isNaHover ? (isPaper ? '#0284c7' : '#38bdf8') : isPaper ? '#0f172a' : '#e2e8f0'}
+                    strokeWidth={Math.max(0.6, (isSel ? 0.45 : isNaHover ? 0.38 : 0.28) * pxPerMm)}
                   />
-                  <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill="#38bdf8" />
-                  <polygon points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`} fill="none" stroke="#e2e8f0" strokeWidth={Math.max(0.5, 0.24 * pxPerMm)} />
+                  <polygon points={`0,${-r} ${r * 0.45},${r * 0.35} 0,0`} fill={isPaper ? '#0f172a' : '#38bdf8'} />
+                  <polygon
+                    points={`0,${-r} ${-r * 0.45},${r * 0.35} 0,0`}
+                    fill="none"
+                    stroke={isPaper ? '#0f172a' : '#e2e8f0'}
+                    strokeWidth={Math.max(0.5, 0.24 * pxPerMm)}
+                  />
                   {northFs >= 2.2 && (
-                    <text x={0} y={-r - 1.1 * pxPerMm} textAnchor="middle" fontSize={northFs} fontWeight="bold" fill="#f8fafc">
+                    <text x={0} y={-r - 1.1 * pxPerMm} textAnchor="middle" fontSize={northFs} fontWeight="bold" fill={isPaper ? '#0f172a' : '#f8fafc'}>
                       N
                     </text>
                   )}
@@ -1563,6 +1941,32 @@ export const SitePlanView: React.FC = () => {
           </svg>
         );
       })()}
+
+      {/* Etiqueta discreta Hover + Tab estilo Revit */}
+      {activeHover && hoverScreenPos && !dragState && activeTool === 'select' && (
+        <div
+          style={{
+            position: 'absolute',
+            left: Math.min((containerRef.current?.clientWidth || 800) - 240, hoverScreenPos.x + 14),
+            top: Math.min((containerRef.current?.clientHeight || 600) - 34, hoverScreenPos.y + 18),
+            zIndex: 35,
+            pointerEvents: 'none',
+            padding: '3px 8px',
+            borderRadius: 5,
+            background: 'rgba(15, 23, 42, 0.92)',
+            border: `1px solid ${hoveredCandidates.length > 1 ? '#38bdf8' : 'rgba(148, 163, 184, 0.55)'}`,
+            color: '#f8fafc',
+            fontSize: 10.5,
+            fontWeight: 600,
+            whiteSpace: 'nowrap',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.35)',
+          }}
+        >
+          {hoveredCandidates.length > 1
+            ? `${activeHover.label}  •  Tab (${Math.min(hoveredTabIdx, hoveredCandidates.length - 1) + 1}/${hoveredCandidates.length})`
+            : activeHover.label}
+        </div>
+      )}
 
       {/* Borda Magenta quando o modo Lâmpada (Revelar Ocultos) está ativo na Situação */}
       {revealHiddenMode && (

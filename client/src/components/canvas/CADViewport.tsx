@@ -83,6 +83,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const currentViewConfig = resolveViewSettings(viewSettings, currentViewType, currentViewTargetId);
   const currentVisualStyle: VisualStyle = currentViewConfig.visualStyle;
   const currentViewScale: ViewportScale = currentViewConfig.scale;
+  const isPaperRevit = currentVisualStyle === 'hiddenLine' && activeView !== '3d';
+  const isPaperRevitRef = useRef(isPaperRevit);
   const [showStyleMenu, setShowStyleMenu] = useState(false);
   const activeElevationDirRef = useRef(activeElevationDir);
   useEffect(() => {
@@ -103,6 +105,17 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
   const orthoCameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const perspCameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const wallGroupRef = useRef<THREE.Group | null>(null);
+  const axisGroupRef = useRef<THREE.Group | null>(null);
+
+  useEffect(() => {
+    isPaperRevitRef.current = isPaperRevit;
+    if (sceneRef.current) {
+      sceneRef.current.background = new THREE.Color(isPaperRevit ? 0xffffff : 0x090d14);
+    }
+    if (axisGroupRef.current) {
+      axisGroupRef.current.visible = !isPaperRevit;
+    }
+  }, [isPaperRevit]);
 
   // Estados de navegação 3D (Orbit)
   const orbitRef = useRef({
@@ -351,7 +364,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
     // Scene
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x090d14);
+    scene.background = new THREE.Color(isPaperRevitRef.current ? 0xffffff : 0x090d14);
     sceneRef.current = scene;
 
     // Câmera Ortográfica 2D (Top-Down)
@@ -412,6 +425,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     const yMat = new THREE.LineBasicMaterial({ color: 0x10b981, linewidth: 2 });
     axisGroup.add(new THREE.Line(yGeom, yMat));
 
+    axisGroup.visible = !isPaperRevitRef.current;
+    axisGroupRef.current = axisGroup;
     scene.add(axisGroup);
 
     // Loop de Renderização com sincronização ativa de refs
@@ -550,6 +565,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           zoom,
           is3D: false,
           visible: true,
+          lightTheme: isPaperRevitRef.current,
           boundsHalfX: curBoundsHalfX,
           boundsHalfY: curBoundsHalfY,
         });
@@ -662,7 +678,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
 
         const lvlGeom = new THREE.BufferGeometry().setFromPoints([p1, p2]);
         const lvlMat = new THREE.LineDashedMaterial({
-          color: 0x38bdf8,
+          color: isPaperRevit ? 0x94a3b8 : 0x38bdf8,
           dashSize: 0.6,
           gapSize: 0.3,
           linewidth: 1.5,
@@ -718,19 +734,22 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       });
     };
 
-    const wall3DMaterial = makeStyleMat(0xededed, { roughness: 0.55, metalness: 0.05, hiddenHex: 0xf8fafc });
+    const wall3DMaterial = makeStyleMat(0xededed, { roughness: 0.55, metalness: 0.05, hiddenHex: 0xffffff });
     const wall2DMaterial = isWire
       ? new THREE.MeshBasicMaterial({ color: 0x223046, transparent: true, opacity: 0.02, depthWrite: false })
-      : new THREE.MeshBasicMaterial({ color: isHidden ? 0x18181b : 0x223046 });
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0x223046 });
     const edgeMaterial3D = new THREE.LineBasicMaterial({
       color: isWire ? 0x38bdf8 : isHidden ? 0x0f172a : 0x1e293b,
       linewidth: 1.5,
     });
     const edgeMaterial2D = new THREE.LineBasicMaterial({
-      color: isHidden ? 0xf8fafc : isWire ? 0x7dd3fc : 0x38bdf8,
+      color: isHidden ? 0x0f172a : isWire ? 0x7dd3fc : 0x38bdf8,
       linewidth: 2,
     });
-    const sillMaterial = makeStyleMat(0xd4d4d8, { roughness: 0.7, hiddenHex: 0xf1f5f9 });
+    const floorEdgeMaterial2D = isHidden
+      ? new THREE.LineBasicMaterial({ color: 0xcbd5e1, linewidth: 1 })
+      : edgeMaterial2D;
+    const sillMaterial = makeStyleMat(0xd4d4d8, { roughness: 0.7, hiddenHex: 0xf8fafc });
     const glassMaterial = makeStyleMat(0x7dd3fc, {
       roughness: 0.08,
       metalness: 0.12,
@@ -738,27 +757,27 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       hiddenHex: 0xe2e8f0,
     });
     const frameMaterial = makeStyleMat(0x0f172a, { roughness: 0.4, hiddenHex: 0x334155 });
-    const doorLeafMaterial = makeStyleMat(0xc27803, { roughness: 0.58, hiddenHex: 0xf1f5f9 });
-    const floorMaterial = makeStyleMat(0x334155, { roughness: 0.88, hiddenHex: 0xe2e8f0 });
-    const roofTileMaterial = makeStyleMat(0x9c4a32, { roughness: 0.65, metalness: 0.05, hiddenHex: 0xf8fafc });
-    const roofMetalMaterial = makeStyleMat(0x52657a, { roughness: 0.55, metalness: 0.15, hiddenHex: 0xf1f5f9 });
-    const column3DMaterial = makeStyleMat(0xcbd5e1, { roughness: 0.5, metalness: 0.08, hiddenHex: 0xf1f5f9 });
+    const doorLeafMaterial = makeStyleMat(0xc27803, { roughness: 0.58, hiddenHex: 0xffffff });
+    const floorMaterial = makeStyleMat(0x334155, { roughness: 0.88, hiddenHex: 0xffffff });
+    const roofTileMaterial = makeStyleMat(0x9c4a32, { roughness: 0.65, metalness: 0.05, hiddenHex: 0xffffff });
+    const roofMetalMaterial = makeStyleMat(0x52657a, { roughness: 0.55, metalness: 0.15, hiddenHex: 0xf8fafc });
+    const column3DMaterial = makeStyleMat(0xcbd5e1, { roughness: 0.5, metalness: 0.08, hiddenHex: 0xf8fafc });
     const column2DMaterial = isWire
       ? new THREE.MeshBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.02, depthWrite: false })
-      : new THREE.MeshBasicMaterial({ color: isHidden ? 0x0f172a : 0x1e293b });
-    const stairMaterial = makeStyleMat(0x64748b, { roughness: 0.5, hiddenHex: 0xf1f5f9 });
+      : new THREE.MeshBasicMaterial({ color: isHidden ? 0xe2e8f0 : 0x1e293b });
+    const stairMaterial = makeStyleMat(0x64748b, { roughness: 0.5, hiddenHex: 0xffffff });
     const handrailMaterial = makeStyleMat(0x94a3b8, { roughness: 0.3, metalness: 0.65, hiddenHex: 0x64748b });
-    const parapetMaterial = makeStyleMat(0xe2e8f0, { roughness: 0.65, hiddenHex: 0xf8fafc });
+    const parapetMaterial = makeStyleMat(0xe2e8f0, { roughness: 0.65, hiddenHex: 0xffffff });
     const underlayFillMaterial = new THREE.MeshBasicMaterial({
-      color: 0x334155,
+      color: isPaperRevit ? 0x94a3b8 : 0x334155,
       transparent: true,
-      opacity: 0.18,
+      opacity: isPaperRevit ? 0.10 : 0.18,
       depthWrite: false,
     });
     const underlayEdgeMaterial = new THREE.LineBasicMaterial({
-      color: 0x64748b,
+      color: isPaperRevit ? 0x94a3b8 : 0x64748b,
       transparent: true,
-      opacity: 0.45,
+      opacity: isPaperRevit ? 0.35 : 0.45,
     });
 
     const tagElementObj = (obj: THREE.Object3D, elementId?: string) => {
@@ -844,7 +863,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
     // 0. SUBJACÊNCIA (UNDERLAY) NA PLANTA 2D — Exibe o pavimento inferior em cinza translúcido (não selecionável)
     const resolvedUnderlayId = !is3D ? resolveUnderlayLevelId(underlayLevelId, activeLevelId, levels) : null;
     if (resolvedUnderlayId) {
-      const uZ = -0.04;
+      const uZ = -0.004;
       elements.walls
         .filter((w) => w.levelId === resolvedUnderlayId)
         .forEach((wall) => {
@@ -852,7 +871,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
           const dy = wall.end.y - wall.start.y;
           const len = Math.hypot(dx, dy);
           if (len < 0.02) return;
-          const geom = new THREE.BoxGeometry(len, wall.thickness, 0.01);
+          const geom = new THREE.BoxGeometry(len, wall.thickness, 0.002);
           const mesh = new THREE.Mesh(geom, underlayFillMaterial);
           mesh.position.set((wall.start.x + wall.end.x) / 2, (wall.start.y + wall.end.y) / 2, uZ);
           mesh.rotation.z = Math.atan2(dy, dx);
@@ -865,8 +884,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         .forEach((col) => {
           const geom =
             col.shape === 'circular'
-              ? new THREE.CylinderGeometry(col.width / 2, col.width / 2, 0.01, 16)
-              : new THREE.BoxGeometry(col.width, col.depth, 0.01);
+              ? new THREE.CylinderGeometry(col.width / 2, col.width / 2, 0.002, 16)
+              : new THREE.BoxGeometry(col.width, col.depth, 0.002);
           const mesh = new THREE.Mesh(geom, underlayFillMaterial);
           mesh.position.set(col.position.x, col.position.y, uZ);
           if (col.shape === 'circular') {
@@ -883,7 +902,7 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         .forEach((st) => {
           const computed = computeStairGeometry(st, levels);
           computed.blocks.forEach((b) => {
-            const geom = new THREE.BoxGeometry(b.length, b.width, 0.01);
+            const geom = new THREE.BoxGeometry(b.length, b.width, 0.002);
             const mesh = new THREE.Mesh(geom, underlayFillMaterial);
             mesh.position.set(b.cx, b.cy, uZ);
             mesh.rotation.z = b.angle;
@@ -930,17 +949,21 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       shape.closePath();
 
       const thickness = fl.thickness || 0.15;
-      const extrudeSettings = { depth: thickness, bevelEnabled: false };
+      const extrudeDepth = is3D ? thickness : 0.004;
+      const extrudeSettings = { depth: extrudeDepth, bevelEnabled: false };
       const geom = new THREE.ExtrudeGeometry(shape, extrudeSettings);
       const baseElev = is3D ? getLevelElevation(fl.levelId) : 0;
-      const elev = baseElev + (fl.elevationOffset || 0) - (is3D ? thickness : 0.02);
+      // Em Planta 2D, pisos ficam estritamente abaixo de z=0 (-0.014..-0.006) para nunca encobrir paredes (z=0..0.044)
+      const elev = is3D
+        ? baseElev + (fl.elevationOffset || 0) - thickness
+        : -0.012 + Math.max(-0.002, Math.min(0.002, (fl.elevationOffset || 0) * 0.002));
 
       const mesh = new THREE.Mesh(geom, floorMaterial);
       mesh.position.set(0, 0, elev);
       mesh.receiveShadow = is3D;
 
       const edges = new THREE.EdgesGeometry(geom);
-      const line = new THREE.LineSegments(edges, is3D ? edgeMaterial3D : edgeMaterial2D);
+      const line = new THREE.LineSegments(edges, is3D ? edgeMaterial3D : floorEdgeMaterial2D);
       mesh.add(line);
       tagElementObj(mesh, fl.id);
       group.add(mesh);
@@ -1028,8 +1051,8 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
       const baseElev = is3D ? getLevelElevation(st.levelId) + (st.baseOffset || 0) : 0;
 
       computed.blocks.forEach((b) => {
-        const bh = is3D ? Math.max(0.06, b.topZ - b.bottomZ) : 0.04;
-        const bz = is3D ? baseElev + (b.bottomZ + b.topZ) / 2 : 0.02;
+        const bh = is3D ? Math.max(0.06, b.topZ - b.bottomZ) : 0.02;
+        const bz = is3D ? baseElev + (b.bottomZ + b.topZ) / 2 : 0.01;
         const stepGeom = new THREE.BoxGeometry(b.length, b.width, bh);
         addMeshWithEdges(stepGeom, stairMaterial, b.cx, b.cy, bz, b.angle, 15, st.id);
       });
@@ -1209,8 +1232,9 @@ export const CADViewport: React.FC<CADViewportProps> = ({ onCursorMove }) => {
         group.add(mesh);
 
         // Arestas Técnicas Abertas (recorta tanto por outras paredes quanto por pilares do mesmo nível)
-        const topZ = baseElev + (is3D ? wallHeight : 0.022);
-        const botZ = baseElev + (is3D ? 0.001 : -0.022);
+        // Em 2D, topZ=0.044 fica acima do topo da malha da parede (0.040) para evitar oclusão/Z-fighting
+        const topZ = baseElev + (is3D ? wallHeight : 0.044);
+        const botZ = baseElev + (is3D ? 0.001 : -0.002);
         const edgePoints: THREE.Vector3[] = [];
 
         // Linha longitudinal 1: Lado +halfW (Mundial)
