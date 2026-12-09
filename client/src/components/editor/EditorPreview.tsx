@@ -1121,7 +1121,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
                     color: activeView === '3d' ? 'var(--cad-cyan)' : 'inherit',
                   }}
                 >
-                  {'{3D}'} Vista 3D Padrão
+                  Vista 3D Padrão
                 </span>
                 <Box size={12} style={{ color: activeView === '3d' ? 'var(--cad-cyan)' : 'var(--text-dim)' }} />
               </div>
@@ -1171,7 +1171,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                 <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase' }}>
-                  Fachadas (Elevações)
+                  Fachadas
                 </span>
               </div>
               {(
@@ -1225,7 +1225,7 @@ export const EditorPreview: React.FC<EditorPreviewProps> = ({ projectId, onBack 
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                 <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--cad-cyan)', textTransform: 'uppercase' }}>
-                  Cortes Paramétricos
+                  Cortes
                 </span>
                 <button
                   onClick={() => {
